@@ -79,6 +79,7 @@ class Answer:
     answer: str
     ms: float
     t: float              # when the crop was taken
+    jpeg: bytes = b""     # the exact crop the VLM judged (kept as a training sample)
 
 
 class VlmClient:
@@ -126,7 +127,7 @@ class VlmClient:
             self.consecutive_errors = 0
             self.last_ok = time.time()
             self.lat = (self.lat + [j["ms"]])[-200:]
-            self.results.put(Answer(key, verdict, j.get("answer", ""), j["ms"], t))
+            self.results.put(Answer(key, verdict, j.get("answer", ""), j["ms"], t, jpeg))
         except Exception as e:
             self.errors += 1
             self.consecutive_errors += 1

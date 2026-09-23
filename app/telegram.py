@@ -90,6 +90,7 @@ class Telegram:
         self.polling_alive = False
         self.last_error = ""
         self.sent_count = 0
+        self.on_feedback = None      # set by the app: (event_id, kind, who) -> labels the episode's crops
 
     def _scrub(self, text: str) -> str:
         """Errors may echo the request URL, which carries the token; /health is public."""
@@ -209,6 +210,11 @@ class Telegram:
                 kind, eid = parts[1], int(parts[2])
                 who = cq["from"].get("first_name", "") + f" ({cq['from']['id']})"
                 self.store.set_feedback(eid, kind, who)
+                if self.on_feedback:
+                    try:
+                        self.on_feedback(eid, kind, who)
+                    except Exception:
+                        log.exception("feedback propagation failed")
                 mark = "✅ Confirmed Phone Usage" if kind == "correct" else "❌ Marked False Alarm"
                 self._post("answerCallbackQuery", data={"callback_query_id": cq["id"], "text": "Saved, thanks"})
                 msg = cq.get("message") or {}

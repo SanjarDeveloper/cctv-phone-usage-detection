@@ -48,6 +48,14 @@ alerting:
   send_end_message: true
   telegram_enabled: true
 
+samples:                       # training data: the exact crops the VLM judged, for labelling + fine-tuning
+  enabled: true
+  dir: "data/samples"
+  keep_no_rate: 0.08           # all yes/unknown crops are kept, 8% of the "no" ones
+  min_interval_s: 10           # max one crop per person per 10 s unless the verdict changed
+  max_gb: 20                   # cap for unlabelled crops (labelled ones are never auto-deleted)
+  keep_days: 60
+
 storage:
   db: "/app/data/phonewatch_ds.db"
   events_dir: "/app/data/events"

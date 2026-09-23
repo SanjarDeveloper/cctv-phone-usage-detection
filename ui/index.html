@@ -111,7 +111,10 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
     </div>
   </aside>
 </main>
-<dialog id="dlg"><div class="d-h"><b id="dlg-t"></b><button onclick="dlg.close()">Close</button></div><img id="dlg-img" alt=""></dialog>
+<dialog id="dlg"><div class="d-h"><b id="dlg-t"></b><span>
+  <button id="fb-ok" title="the person was using a phone">✅ Correct</button>
+  <button id="fb-bad" title="no phone use - false alarm">❌ False alarm</button>
+  <button onclick="dlg.close()">Close</button></span></div><img id="dlg-img" alt=""></dialog>
 
 <script type="module">
 const $ = s => document.querySelector(s);
@@ -243,6 +246,13 @@ async function loadEvents(freshId) {
     const e = events.find(x => x.id == el.dataset.id);
     $('#dlg-t').textContent = `#${e.track_id} · ${e.camera} · ${fmtDate(e.started_at)} ${fmtTime(e.started_at)}`;
     $('#dlg-img').src = `/api/events/${e.id}/image`; $('#dlg').showModal();
+    const fb = async kind => {
+      const r = await (await fetch(`/api/events/${e.id}/feedback`, {method: 'POST',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({kind})})).json();
+      $('#dlg-t').textContent += ` · saved (${r.crops_labelled} training crop${r.crops_labelled === 1 ? '' : 's'} labelled)`;
+      loadEvents(); loadStats();
+    };
+    $('#fb-ok').onclick = () => fb('correct'); $('#fb-bad').onclick = () => fb('false_alarm');
   });
 }
 

@@ -44,6 +44,16 @@ SCHEMA = [
     ("Alerts", "alerting.telegram_enabled", "Send Telegram alerts", "bool", {}, True, "off = still logged + shown in the UI"),
     ("Alerts", "alerting.send_end_message", "Send 'resolved' message", "bool", {}, True, ""),
     ("Alerts", "alerting.max_alerts_per_hour", "Max alerts per hour", "int", {"min": 1, "max": 1000}, True, ""),
+    # ---- training data
+    ("Training data", "samples.enabled", "Collect VLM crops for training", "bool", {}, True,
+     "every yes/unknown crop + a share of no; labelled in the Label queue tab"),
+    ("Training data", "samples.keep_no_rate", "Share of 'no' crops kept", "float", {"min": 0, "max": 1, "step": 0.01}, True,
+     "'no' is ~60% of checks; 0.08 keeps enough negatives without flooding the queue"),
+    ("Training data", "samples.min_interval_s", "At most one crop per person every (s)", "float",
+     {"min": 0, "max": 120, "step": 1}, True, "unless the verdict changed - neighbouring crops are near-duplicates"),
+    ("Training data", "samples.max_gb", "Disk cap for UNLABELLED crops (GB)", "float", {"min": 0.5, "max": 500, "step": 0.5}, True,
+     "labelled crops are never deleted automatically"),
+    ("Training data", "samples.keep_days", "Delete unlabelled crops after (days)", "int", {"min": 1, "max": 365}, True, ""),
     # ---- pipeline (restart)
     ("Pipeline (restart)", "video.drop_frame_interval", "Keep every Nth camera frame", "int", {"min": 1, "max": 20}, False,
      "10 at a 20 fps camera = 2 fps detection"),

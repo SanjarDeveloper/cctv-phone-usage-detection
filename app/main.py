@@ -44,6 +44,7 @@ from app.telegram import Alert, Telegram  # noqa: E402
 from app.vlm import Scheduler, VlmClient  # noqa: E402
 from app.settings import Settings  # noqa: E402
 from app.bench import Bench  # noqa: E402
+from app.samples import SampleStore, should_keep  # noqa: E402
 from app import server  # noqa: E402
 
 log = logging.getLogger("phonewatch")
@@ -107,6 +108,10 @@ class App:
         self.store = Store(st["db"])
         self.tg = Telegram(self.store, self.cfg["alerting"]["max_alerts_per_hour"])
         self.bench = Bench("data/bench", j.get("url", "http://127.0.0.1:8765"))
+        # training data: crops the VLM judged + its verdict; labelled in the Configurator / via feedback
+        self.samples = SampleStore(st["db"], self.cfg.get("samples", {}).get("dir", "data/samples"))
+        self._last_kept: dict = {}          # (camera_idx, track_id) -> (t, verdict) of the last kept sample
+        self.tg.on_feedback = self.on_feedback
         self._bench_pause = False          # live VLM checks pause while a bench run owns the VLM
         self._snap_req: dict | None = None  # /api/bench/snapshot: next frame of that camera -> bench items
         self.apply_live()
@@ -374,6 +379,15 @@ class App:
             if a.verdict is None:
                 continue
             cam.vlm_last[tid] = (a.verdict, a.t, a.answer)
+            sc = self.cfg.get("samples", {})
+            if sc.get("enabled", True) and a.jpeg and should_keep(
+                    a.verdict, a.t, self._last_kept.get(a.key), sc.get("min_interval_s", 10.0),
+                    sc.get("keep_no_rate", 0.08)):
+                self._last_kept[a.key] = (a.t, a.verdict)
+                try:
+                    self._jobs.put_nowait((cam, a, None, None, None, a.t, "sample", False))
+                except queue.Full:
+                    pass
             tw = self.trace
             if tw and tw["state"] == "waiting" and tw["camera"] == cam.name and tid in tw.get("sent", {})                     and abs(a.t - tw["t_probe"]) < 0.5 and "answer" not in tw["sent"][tid]:
                 snt = tw["sent"][tid]
@@ -523,6 +537,11 @@ class App:
                 log.exception("event worker failed on %s", job[1].kind)
 
     def _handle(self, cam: Camera, tr, rgba, person_box, phone_box, t, judge, alert):
+        if judge == "sample":                          # tr is the VLM Answer
+            j = self.cfg["judge"]
+            self.samples.add(tr.t, cam.name, tr.key[1], tr.verdict, tr.answer, tr.ms,
+                             j["prompt"], j["crop_margin"], j["crop_max"], tr.jpeg)
+            return
         if judge == "snapshot":                        # bench snapshot: person_box holds the list of boxes
             n = self.bench.add_snapshot(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR), person_box, cam.name)
             if self._snap_req:
@@ -564,8 +583,25 @@ class App:
                                 "duration": round(tr.duration, 1)})
 
     # ------------------------------------------------------------------ housekeeping
+    def on_feedback(self, event_id: int, kind: str, who: str = "") -> int:
+        """✅/❌ on an incident (Telegram or dashboard) -> label that episode's crops."""
+        ev = self.store.get(event_id)
+        if not ev:
+            return 0
+        t1 = (ev.get("ended_at") or time.time()) + 1.0
+        n = self.samples.propagate(ev["camera"], ev["track_id"], ev["started_at"] - 1.0, t1, kind, event_id)
+        log.info("feedback %s on event %d by %s -> %d crop(s) labelled", kind, event_id, who or "?", n)
+        return n
+
     def _purge(self):
         keep = self.cfg["storage"]["retention_days"] * 86400
+        sc = self.cfg.get("samples", {})
+        try:
+            n = self.samples.purge(sc.get("max_gb", 20.0), sc.get("keep_days", 60))
+            if n:
+                log.info("samples: purged %d old unlabelled crops", n)
+        except Exception:
+            log.exception("sample purge failed")
         d = Path(self.cfg["storage"]["events_dir"])
         cut = time.time() - keep
         for f in d.glob("*.jpg"):

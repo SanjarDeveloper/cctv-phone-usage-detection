@@ -172,6 +172,63 @@ def bench_apply(run_id: str):
                                   "judge.crop_margin": v["margin"], "judge.crop_max": v["size"]})
 
 
+# ---------------------------------------------------------------- training data (label queue)
+@app.get("/api/samples")
+def samples(status: str = "unlabelled", verdict: str | None = None, limit: int = 60, offset: int = 0):
+    rows = _core.samples.queue(status, verdict, max(1, min(limit, 300)), max(0, offset))
+    for r in rows:
+        r.pop("path", None)               # never expose server paths
+    return rows
+
+
+@app.get("/api/samples/stats")
+def samples_stats():
+    return _core.samples.stats()
+
+
+@app.get("/api/samples/{sid}/image")
+def sample_image(sid: int):
+    s = _core.samples.get(sid)
+    if not s or not Path(s["path"]).exists():
+        raise HTTPException(404)
+    return FileResponse(s["path"], media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.put("/api/samples/{sid}")
+def sample_label(sid: int, body: dict = Body(...)):
+    try:
+        _core.samples.label(sid, body.get("label"), "manual")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/samples/export")
+def samples_export():
+    p = _core.samples.export("data/exports")
+    return {"file": p.name, "mb": round(p.stat().st_size / 1e6, 1)}
+
+
+@app.get("/api/samples/export/{name}")
+def samples_export_file(name: str):
+    p = Path("data/exports") / Path(name).name          # no path traversal
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="application/gzip", filename=p.name)
+
+
+@app.post("/api/events/{eid}/feedback")
+def event_feedback(eid: int, body: dict = Body(...)):
+    """Same as the Telegram buttons: store feedback on the incident and label its crops."""
+    kind = body.get("kind")
+    if kind not in ("correct", "false_alarm"):
+        raise HTTPException(400, "kind must be correct or false_alarm")
+    if not _core.store.get(eid):
+        raise HTTPException(404)
+    _core.store.set_feedback(eid, kind, "dashboard")
+    return {"ok": True, "crops_labelled": _core.on_feedback(eid, kind, "dashboard")}
+
+
 @app.get("/health")
 def health():
     return _core.health()

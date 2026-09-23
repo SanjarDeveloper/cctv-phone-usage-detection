@@ -85,6 +85,17 @@ stateDiagram-v2
 - **Live settings:** judge (vlm / yolo), prompt, max tokens, crop margin, crop size, check intervals, requests in flight, timer rules, Telegram on/off, pipeline fps. Saved to `data/settings.json` (overrides `config.yaml`), applied without a restart; pipeline-level settings offer a one-click restart.
 - **Test bench:** 📸 snapshot the people currently on camera, label each *Phone / No phone*, run any variant (prompt × margin × size × tokens) over all items and compare **accuracy, precision, recall, false alarms, misses, unknowns and median latency** against your labels. **Apply live** copies the winning variant into production. Live VLM checks pause during a run so timings are clean.
 
+## 🏷️ Training data (collected automatically)
+
+- Every VLM check can store **the exact crop the VLM judged** + its answer, prompt, margin and size
+  (`data/samples/<day>/`, table `samples`). Kept: all *yes* / *unknown*, 8% of *no*, max one crop per person per 10 s
+  unless the answer changed. Only unlabelled crops are ever purged (60 days / 20 GB).
+- **✅ / ❌ feedback** (Telegram or the dashboard incident dialog) labels that incident's crops: ✅ → its *yes/unknown*
+  crops = phone, ❌ → all its crops = no phone. Hand labels are never overwritten.
+- **Label queue** (Configurator → *Label queue*): most informative first, keys **Y / N / U**, live agreement between the
+  VLM and your labels, **⬇ Export** → `tar.gz` with `yes/`, `no/` and `manifest.csv` (includes `day`: split train/test by day).
+- File names end in the **VLM's** verdict, not the label; labels live only in the database (and the export folders).
+
 ## 📊 Measured (RTX 5060 8 GB, office2 only)
 
 | | |
@@ -109,6 +120,7 @@ PHONEWATCH_DS/
 │   ├── logic.py       # pose decode, phone-in-hand, phone ownership, 3 s state machine, ID hand-over
 │   ├── settings.py    # Configurator schema, validation, overrides in data/settings.json
 │   ├── bench.py       # test bench: labelled items, variant runs, metrics
+│   ├── samples.py     # training-data capture, feedback label propagation, label queue, export
 │   ├── server.py      # FastAPI: dashboard, Configurator, REST, WebSocket hub, /api/trace
 │   ├── telegram.py    # Bot API sender + feedback/command poller
 │   └── store.py       # SQLite event log (judge column: vlm / yolo shadow)
@@ -119,7 +131,7 @@ PHONEWATCH_DS/
 ├── ui/index.html      # live dashboard      ui/settings.html  # Configurator + test bench
 ├── docker/Dockerfile  # DeepStream 9.1 + pyds + web deps
 ├── scripts/           # model export, engine build, run
-├── tests/             # 28 unit tests
+├── tests/             # 32 unit tests
 └── config.yaml        # baseline settings (UI overrides live in data/settings.json)
 ```
 
@@ -158,9 +170,9 @@ Dashboard `http://<host>:8020` · Configurator `/settings` · Health `/health` �
 pip install numpy pytest httpx pyyaml opencv-python-headless && python -m pytest -q tests
 ```
 
-28 tests: coordinate mapping, pose NMS, phone-in-hand geometry, one-phone-one-owner, tracker ID hand-over, the 3 s
+32 tests: coordinate mapping, pose NMS, phone-in-hand geometry, one-phone-one-owner, tracker ID hand-over, the 3 s
 timer (threshold, bridging, flicker, one alert per episode, regressions), the VLM scheduler (priority, in-flight,
-unknown), settings validation/persistence and bench metrics.
+unknown), settings validation/persistence, bench metrics, and the sample keep policy / feedback propagation / export.
 
 ## 🔒 Privacy & security
 
