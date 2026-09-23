@@ -1,0 +1,13 @@
+.env
+data/
+*.db
+*.db-*
+*.engine
+*.onnx
+*.pt
+*.so
+models/labels.txt
+models/nvdsinfer_custom_impl_Yolo/
+__pycache__/
+.pytest_cache/
+.venv/

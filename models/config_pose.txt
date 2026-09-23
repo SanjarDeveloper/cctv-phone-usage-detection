@@ -1,0 +1,17 @@
+# Full-frame pose: raw tensor goes to the Python probe (output-tensor-meta)
+[property]
+gpu-id=0
+net-scale-factor=0.0039215697906911373
+model-color-format=0
+onnx-file=/app/models/yolo11s-pose.onnx
+model-engine-file=/app/models/yolo11s-pose_640_b2_fp16.engine
+infer-dims=3;640;640
+batch-size=2
+network-mode=2
+gie-unique-id=2
+process-mode=1
+network-type=100
+output-tensor-meta=1
+maintain-aspect-ratio=1
+symmetric-padding=1
+scaling-filter=1

@@ -1,0 +1,51 @@
+# PhoneWatch-DS: DeepStream phone-usage detection
+go2rtc:
+  rtsp: "rtsp://127.0.0.1:8554"
+  api: "http://127.0.0.1:1984"
+  public_port: 1984            # browser connects to go2rtc on the same host, this port
+
+cameras:
+  - name: "office2"            # desk area
+    stream: "cam2_2k"
+    out_stream: "cam2_2k_detect"   # annotated H.264 pushed back into go2rtc
+    alerts: true
+  - name: "office1"            # C302 lounge - films people from behind, so no alerts
+    stream: "c302_2k"
+    out_stream: "c302_2k_detect"
+    alerts: false
+
+video:
+  width: 2304
+  height: 1296
+  out_width: 1280              # annotated preview stream for the web UI
+  out_height: 720
+  out_bitrate: 3000000
+
+detector:                      # yolo11s COCO, person=0, cell phone=67
+  person_class: 0
+  phone_class: 67
+pose:
+  net_size: 640
+  conf: 0.30
+  kp_conf: 0.30
+
+rules:
+  max_wrist_dist_sw: 1.2       # phone must be within 1.2 shoulder-widths of a wrist
+  usage_seconds: 3.0           # continuous phone-in-hand before it counts as USAGE (alert)
+  window_s: 1.0                # smoothing window
+  on_ratio: 0.5                # >=50% of frames in the window must be positive
+  gap_s: 1.5                   # short occlusions under this don't reset the 3 s clock
+  end_s: 6.0                   # no evidence for this long -> episode over (next one alerts again); shorter splits one use into several alerts
+  min_person_area: 0.004       # fraction of frame; ignore tiny far-away people
+
+alerting:
+  max_alerts_per_hour: 60      # safety cap only; every episode alerts otherwise
+  send_end_message: true
+
+storage:
+  db: "/app/data/phonewatch_ds.db"
+  events_dir: "/app/data/events"
+  retention_days: 30
+
+api:
+  port: 8020
