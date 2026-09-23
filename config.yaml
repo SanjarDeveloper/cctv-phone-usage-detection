@@ -13,19 +13,23 @@ cameras:
     stream: "c302_2k"
     out_stream: "c302_2k_detect"
     alerts: false
+    enabled: false             # single-camera phase: office2 only until the system is accurate
 
 video:
+  drop_frame_interval: 10      # decoder keeps every 10th frame: 20 fps camera -> 2 fps detection
+  jitter_ms: 50                # RTSP jitter buffer; go2rtc is local over TCP
+  publish_annotated: false     # UI plays the raw go2rtc stream and draws boxes itself (no OSD/NVENC)
   width: 2304
   height: 1296
   out_width: 1280              # annotated preview stream for the web UI
   out_height: 720
   out_bitrate: 3000000
 
-detector:                      # yolo11s COCO, person=0, cell phone=67
+detector:                      # yolo26s COCO: person=0 (full frame), cell phone=67 (person crops)
   person_class: 0
   phone_class: 67
 pose:
-  net_size: 640
+  net_size: 640                # MUST equal infer-dims in models/config_pose.txt (keypoint un-letterboxing)
   conf: 0.30
   kp_conf: 0.30
 
@@ -36,11 +40,13 @@ rules:
   on_ratio: 0.5                # >=50% of frames in the window must be positive
   gap_s: 1.5                   # short occlusions under this don't reset the 3 s clock
   end_s: 6.0                   # no evidence for this long -> episode over (next one alerts again); shorter splits one use into several alerts
+  handover_s: 2.0              # new track id where an active one vanished <2 s ago = same person
   min_person_area: 0.004       # fraction of frame; ignore tiny far-away people
 
 alerting:
   max_alerts_per_hour: 60      # safety cap only; every episode alerts otherwise
   send_end_message: true
+  telegram_enabled: true
 
 storage:
   db: "/app/data/phonewatch_ds.db"
@@ -49,3 +55,20 @@ storage:
 
 api:
   port: 8020
+
+judge:                         # who decides "using a phone"
+  mode: "vlm"                  # "vlm" = moondream2 answers drive alerts (YOLO+pose logged as shadow, and
+                               #  takes over automatically if vlm-service is down); "yolo" = old behaviour
+  url: "http://127.0.0.1:8765" # vlm-service (moondream2 on Photon/kestrel, systemd user unit on the host)
+  max_inflight: 1              # one request at a time: no queueing, answers never mix people
+  cold_s: 1.0                  # every person is checked once per second (1 fps per person)
+  hot_s: 1.0                   # same for people with a phone hint / recent "yes" (they only go first)
+  crop_margin: 0.50            # person box +50% each side: more context, fewer false "yes" (40-person test)
+  crop_max: 756                # crops scaled to this long side (small people enlarged); judged most accurate
+  window_s: 2.0                # smoothing over answers (they arrive 0.6-2 s apart, not per frame)
+  on_ratio: 0.5
+  gap_s: 2.5                   # one "no" between "yes" answers does not reset the clock (answers ~1 s apart)
+  prompt: "Is this person using a mobile phone right now? Answer with one word: yes, no, or unknown."
+  max_tokens: 4
+# Everything above can also be changed live in the web UI (/settings); UI changes are stored in
+# data/settings.json and override this file.

@@ -2,14 +2,16 @@
 
 # 📵 PhoneWatch-DS
 
-**Real-time phone-usage detection on office CCTV, built on NVIDIA DeepStream.**
+**Real-time phone-usage detection on office CCTV: DeepStream finds the people, a vision-language model decides.**
 
 Detects a person using a phone for more than **3 seconds**, sends a **Telegram alert** with a photo and shows
-the result on a **live web dashboard**. All processing stays on one GPU.
+it on a **live web dashboard**. A built-in **Configurator + test bench** lets you tune the prompt, crop and
+timing against your own labelled examples. Everything runs locally on one GPU.
 
 ![DeepStream](https://img.shields.io/badge/NVIDIA-DeepStream%209.1-76B900?logo=nvidia&logoColor=white)
 ![TensorRT](https://img.shields.io/badge/TensorRT-FP16-76B900?logo=nvidia&logoColor=white)
-![YOLO11](https://img.shields.io/badge/Ultralytics-YOLO11s%20%2B%20Pose-111F68)
+![YOLO26](https://img.shields.io/badge/Ultralytics-YOLO26s%20%2B%20Pose-111F68)
+![Moondream](https://img.shields.io/badge/VLM-moondream2%20on%20Photon-8A2BE2)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket-009688?logo=fastapi&logoColor=white)
 ![go2rtc](https://img.shields.io/badge/go2rtc-RTSP%20%2F%20WebRTC-2F80ED)
@@ -22,169 +24,154 @@ the result on a **live web dashboard**. All processing stays on one GPU.
 
 | | |
 |---|---|
-| ⚡ **Real time** | 20 fps per 2K camera (the camera maximum), about 3 s from phone pick-up to Telegram alert |
-| 🎯 **Phone *in hand*, not phone *in view*** | A phone must be within 1.2 shoulder-widths of a detected wrist, so phones lying on desks are ignored |
-| ⏱️ **Sustained use only** | Alerts after 3 s of continuous use; brief occlusions are bridged; one alert per episode |
-| 📲 **Telegram with feedback** | Annotated photo, ✅ Correct / ❌ False alarm buttons, "resolved" message with total duration |
-| 🖥️ **Live dashboard** | Boxes drawn into the video (never out of sync), live "Right now" panel, incident history |
-| 📈 **Scales on one GPU** | NVDEC decode, cameras batched into one TensorRT pass. 2 cameras use 27% of an RTX 5060 |
+| 🧠 **A VLM is the judge** | moondream2 (via Moondream's Photon/kestrel engine) looks at each person and answers *yes / no / unknown*. YOLO only finds people, fast |
+| 🎯 **Context, not a phone box** | Crops include 50% margin around the person, so phones on the desk, at the ear or in the lap are judged in context |
+| ⏱️ **Sustained use only** | "yes" in ≥50% of answers over 3 s → alert; one "no" in between does not reset the clock; one alert per episode |
+| 🛟 **Safe fallback** | A YOLO phone-near-wrist rule runs as a logged *shadow* judge and takes over automatically if the VLM service is down |
+| 🖥️ **Live dashboard** | Raw go2rtc video with boxes drawn on a canvas, live VLM answer per person, incident history with judge labels |
+| ⚙️ **Configurator + test bench** | Change any setting live; label real snapshots; run prompt / margin / resolution variants and compare accuracy, false alarms, misses and latency; apply the winner in one click |
+| 📲 **Telegram with feedback** | Annotated photo, ✅ Correct / ❌ False alarm buttons, "resolved" message with the total duration |
 
 ## 🏗️ Architecture
 
 ```mermaid
 flowchart LR
-    subgraph CAMS["📷 Cameras"]
-        C1["Xiaomi C302<br/>office2 · 2K HEVC"]
-        C2["Xiaomi C302<br/>office1 · 2K HEVC"]
-    end
+    CAM["📷 Xiaomi C302<br/>office2 · 2K HEVC 20 fps"] -->|Xiaomi P2P| G2R["go2rtc<br/>RTSP :8554 · WebRTC/MSE :1984"]
 
-    subgraph G2R["go2rtc (gateway)"]
-        IN["cam2_2k / c302_2k<br/>RTSP :8554"]
-        OUT["*_detect streams<br/>H.264 720p"]
-        WEB["WebRTC / MSE<br/>:1984"]
-    end
-
-    subgraph DS["🟩 DeepStream container · one GPU"]
+    subgraph DS["🟩 phonewatch-ds container (DeepStream 9.1)"]
         direction TB
-        SRC["nvurisrcbin ×N<br/>NVDEC hardware decode"]
-        MUX["nvstreammux<br/>batch N · 2304×1296"]
-        DET["nvinfer · YOLO11s @1280<br/>person + cell phone"]
+        SRC["nvurisrcbin · NVDEC<br/>keeps every 10th frame → 2 fps"]
+        DET["nvinfer · YOLO26s @960<br/>person only"]
         TRK["nvtracker · NvDCF<br/>stable person IDs"]
-        POSE["nvinfer · YOLO11s-pose @640<br/>raw keypoint tensor"]
-        PROBE["🐍 Python probe<br/>phone near wrist → 3 s rule"]
-        OSD["nvstreamdemux → nvdsosd<br/>→ NVENC H.264"]
-        SRC --> MUX --> DET --> TRK --> POSE --> PROBE --> OSD
+        HINT["YOLO26s @640 on person crops (phone)<br/>+ YOLO26s-pose → wrist rule<br/><i>hint + shadow / fallback judge</i>"]
+        PROBE["🐍 probe<br/>scheduler → crop (+50%, 756 px)"]
+        TIMER["3 s timer on VLM answers"]
+        SRC --> DET --> TRK --> HINT --> PROBE
     end
 
-    subgraph APP["Services (same process)"]
-        API["FastAPI :8020<br/>REST + WebSocket"]
-        TG["Telegram sender<br/>+ feedback poller"]
-        DB[("SQLite<br/>events + images")]
+    subgraph VLM["vlm-service (systemd, own venv)"]
+        MD["moondream2 · kestrel/Photon<br/>POST /check → yes / no / unknown"]
     end
 
-    C1 & C2 -->|Xiaomi P2P| IN
-    IN -->|RTSP| SRC
-    OSD -->|rtspclientsink| OUT --> WEB
-    PROBE -->|events| DB
-    PROBE -->|alert| TG -->|📲| USER(("Telegram"))
-    PROBE -->|live state 5 Hz| API
-    WEB -->|video| UI["🖥️ Web dashboard"]
-    API -->|WS + REST| UI
+    G2R -->|RTSP| SRC
+    PROBE -->|"1 crop at a time<br/>HTTP 127.0.0.1:8765"| MD
+    MD -->|verdict| TIMER
+    TIMER -->|alert| TG["📲 Telegram"]
+    TIMER --> DB[("SQLite + event JPEGs")]
+    PROBE -->|boxes + state · WebSocket| UI["🖥️ Dashboard :8020<br/>+ ⚙️ Configurator /settings"]
+    G2R -->|raw video| UI
 ```
 
-### How a detection becomes an alert
+### How one person becomes an alert
+
+1. **Find people** (2 fps). YOLO26s @960 detects persons; NvDCF gives each one a stable ID.
+2. **Schedule.** Every person is due a VLM check every `cold_s` (1 s). People with a YOLO phone hint or a recent *yes/unknown* go first. Only **one** request is in flight, so answers never wait in line or mix people.
+3. **Crop.** Person box + 50% margin, cut from the full 2K frame, scaled to 756 px (small far people are enlarged).
+4. **Ask.** moondream2: *"Is this person using a mobile phone right now? Answer with one word: yes, no, or unknown."*
+5. **Decide over time.** `yes` / `no` feed a per-person timer; `unknown` counts as neither and triggers a sooner re-check.
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE
-    IDLE --> IN_HAND: phone within 1.2 shoulder-widths of a wrist<br/>(≥50% of frames in 1 s)
-    IN_HAND --> IDLE: evidence lost for more than 1.5 s
+    IDLE --> IN_HAND: VLM says yes (≥50% of answers in 2 s)
+    IN_HAND --> IDLE: no yes for 2.5 s
     IN_HAND --> USAGE: 3 s continuous → 🚨 Telegram alert
     USAGE --> USAGE: gaps under 6 s are bridged (no re-alert)
-    USAGE --> IDLE: no phone for 6 s → ✅ "resolved" message
+    USAGE --> IDLE: no yes for 6 s → ✅ "resolved" message
 ```
 
-1. **Detect.** YOLO11s at 1280 px finds `person` and `cell phone`. The other 78 COCO classes are dropped in the nvinfer config. 1280 px matters because phones are small in a 2K ceiling view.
-2. **Track.** NvDCF gives each person a stable ID, so the 3-second timer belongs to one person.
-3. **Pose.** YOLO11s-pose runs on the full frame. Its raw tensor is decoded and non-max suppressed in Python, then matched to tracked people by IoU.
-4. **Phone in hand?** The distance from each wrist to the phone box, divided by shoulder width, must be ≤ 1.2. If no wrist is visible, the answer is **no**: guessing is how phones on desks become false alarms.
-5. **Over time.** A per-track state machine (`IDLE → IN_HAND → USAGE`) applies the 3 s rule, as shown above.
-6. **Act.** The probe grabs the frame from GPU memory, draws the boxes, saves the JPEG, writes an SQLite row and queues the Telegram alert. The network calls happen in their own threads, so the video pipeline never waits on them.
+## ⚙️ Configurator & test bench (`/settings`)
 
-## 📊 Measured performance
+- **Live settings:** judge (vlm / yolo), prompt, max tokens, crop margin, crop size, check intervals, requests in flight, timer rules, Telegram on/off, pipeline fps. Saved to `data/settings.json` (overrides `config.yaml`), applied without a restart; pipeline-level settings offer a one-click restart.
+- **Test bench:** 📸 snapshot the people currently on camera, label each *Phone / No phone*, run any variant (prompt × margin × size × tokens) over all items and compare **accuracy, precision, recall, false alarms, misses, unknowns and median latency** against your labels. **Apply live** copies the winning variant into production. Live VLM checks pause during a run so timings are clean.
 
-RTX 5060 (8 GB), 2 cameras at 2304×1296, 20 fps, H.265:
+## 📊 Measured (RTX 5060 8 GB, office2 only)
 
-| Stage | Cost |
+| | |
 |---|---|
-| NVDEC decode, 2 × 2K HEVC | 2% of the decoder |
-| YOLO11s @1280, batch 2, FP16 | 7.9 ms |
-| YOLO11s-pose @640, batch 2, FP16 | 1.9 ms |
-| Whole pipeline | **19.9 fps per camera · GPU 27% · 2.1 GB VRAM** |
+| DeepStream pipeline | 2.0 fps by design (decoder drops 9 of 10 frames); container CPU ~19% |
+| YOLO26s @960, batch 2, FP16 | 4.3 ms |
+| YOLO26s phone on person crops @640 | 3.9 ms for 4 crops |
+| YOLO26s-pose @640, batch 2 | 2.1 ms |
+| moondream2 check, 378 px crop (one tile) | **~130 ms** (clean, bench) |
+| moondream2 check, 756 px crop (several tiles) | ~480 ms → ~2 checks/s in total |
+| VRAM | ~2 GB DeepStream + ~4.7 GB vlm-service |
 
-For comparison, the earlier PyTorch + VLM version reached 8.5 fps per camera with 5.2 GB of VRAM.
+Findings that shaped the design (all measured on this office): full-frame YOLO misses phones on people < 250 px tall (0/11), person crops fix it; YOLO26m is *worse* than YOLO26s here; crop margin changes the VLM's answers far more than resolution; moondream2 answers are fully repeatable (40/40 at temperature 0).
 
 ## 📁 Project layout
 
 ```
 PHONEWATCH_DS/
 ├── app/
-│   ├── main.py        # DeepStream pipeline, probe, snapshots, event handling
-│   ├── logic.py       # pure logic: pose decode, phone-in-hand, 3 s state machine (unit-tested)
-│   ├── server.py      # FastAPI: dashboard, REST, WebSocket hub
+│   ├── main.py        # DeepStream pipeline, probe, scheduler hook-up, snapshots, events, watchdog
+│   ├── vlm.py         # Scheduler (who to check next) + VlmClient (non-blocking HTTP to vlm-service)
+│   ├── logic.py       # pose decode, phone-in-hand, phone ownership, 3 s state machine, ID hand-over
+│   ├── settings.py    # Configurator schema, validation, overrides in data/settings.json
+│   ├── bench.py       # test bench: labelled items, variant runs, metrics
+│   ├── server.py      # FastAPI: dashboard, Configurator, REST, WebSocket hub, /api/trace
 │   ├── telegram.py    # Bot API sender + feedback/command poller
-│   └── store.py       # SQLite event log
-├── models/
-│   ├── config_det.txt # nvinfer: YOLO11s @1280, person + phone only
-│   └── config_pose.txt# nvinfer: YOLO11s-pose @640, raw tensor output
-├── ui/index.html      # single-file dashboard (dark, responsive)
+│   └── store.py       # SQLite event log (judge column: vlm / yolo shadow)
+├── vlm/
+│   ├── vlm_service.py      # moondream2 on kestrel/Photon, POST /check
+│   └── vlm-service.service # systemd user unit
+├── models/            # nvinfer configs: person det, phone-on-crop, pose
+├── ui/index.html      # live dashboard      ui/settings.html  # Configurator + test bench
 ├── docker/Dockerfile  # DeepStream 9.1 + pyds + web deps
 ├── scripts/           # model export, engine build, run
-├── tests/             # 14 unit tests for the logic
-└── config.yaml        # cameras, rules, alerting
+├── tests/             # 28 unit tests
+└── config.yaml        # baseline settings (UI overrides live in data/settings.json)
 ```
 
 ## 🚀 Deployment
 
-**Requirements:** an NVIDIA GPU with driver ≥ 595, Docker with the NVIDIA Container Toolkit, and go2rtc serving the cameras.
+**Requirements:** NVIDIA GPU with driver ≥ 595, Docker + NVIDIA Container Toolkit, go2rtc serving the cameras,
+Python 3.12 + `uv` for the VLM service.
 
 ```bash
-# 1. image
+# 1. DeepStream image
 docker build -t phonewatch-ds:1 docker/
 
-# 2. models: export ONNX (Ultralytics), fetch the YOLO parser, build TensorRT engines
-bash scripts/export_models.sh          # yolo11s.onnx, yolo11s-pose.onnx
-bash scripts/build_engines.sh          # runs trtexec + builds libnvdsinfer_custom_impl_Yolo.so inside the image
+# 2. models: ONNX export (Ultralytics), YOLO parser, TensorRT engines
+bash scripts/export_models.sh          # yolo26s.onnx, yolo26s-pose.onnx
+bash scripts/build_engines.sh          # parser .so + person@960, phone-crop@640 (b1-16), pose@640
 
-# 3. secrets
+# 3. VLM service (host, own venv; CUDA 12.8 torch for Blackwell)
+uv venv .venv-vlm --python 3.12
+uv pip install --python .venv-vlm/bin/python torch --index-url https://download.pytorch.org/whl/cu128
+uv pip install --python .venv-vlm/bin/python kestrel aiohttp httpx opencv-python-headless
+#    edit paths in vlm/vlm-service.service, then:
+ln -s "$PWD/vlm/vlm-service.service" ~/.config/systemd/user/ && systemctl --user enable --now vlm-service
+
+# 4. secrets
 cp .env.example .env                   # TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
-# 4. go2rtc: declare the annotated output streams so DeepStream can push into them
-#    streams:
-#      cam2_2k_detect: ""
-#      c302_2k_detect: ""
-
 # 5. run
-bash scripts/run.sh                    # docker run --restart unless-stopped --gpus all --network host ...
+bash scripts/run.sh
 ```
 
-Dashboard: `http://<host>:8020` · Health: `/health` · API: `/api/events`, `/api/stats`, `/ws`
-
-## ⚙️ Configuration
-
-The main settings in `config.yaml`:
-
-```yaml
-cameras:
-  - { name: office2, stream: cam2_2k, out_stream: cam2_2k_detect, alerts: true }
-  - { name: office1, stream: c302_2k, out_stream: c302_2k_detect, alerts: false }  # view only
-rules:
-  max_wrist_dist_sw: 1.2   # phone ↔ wrist distance, in shoulder widths
-  usage_seconds: 3.0       # continuous use before an alert
-  gap_s: 1.5               # occlusion tolerance while the 3 s builds up
-  end_s: 6.0               # silence that ends an episode (next one alerts again)
-```
-
-**Adding a camera:** add a go2rtc stream plus an empty `<name>_detect` stream, add an entry under `cameras:`, rebuild the engines with batch = number of cameras, and restart the container.
+Dashboard `http://<host>:8020` · Configurator `/settings` · Health `/health` · Trace one frame `/api/trace`
 
 ## 🧪 Tests
 
 ```bash
-pip install numpy pytest && python -m pytest -q tests
+pip install numpy pytest httpx pyyaml opencv-python-headless && python -m pytest -q tests
 ```
 
-The tests cover letterbox → frame coordinate mapping, pose non-max suppression, phone-in-hand geometry (a phone on a desk, no wrist visible), the 3 s threshold, one alert per episode, occlusion bridging, flicker rejection, and the regression where a gap during use produced repeat alerts.
+28 tests: coordinate mapping, pose NMS, phone-in-hand geometry, one-phone-one-owner, tracker ID hand-over, the 3 s
+timer (threshold, bridging, flicker, one alert per episode, regressions), the VLM scheduler (priority, in-flight,
+unknown), settings validation/persistence and bench metrics.
 
 ## 🔒 Privacy & security
 
-- Only incident frames are stored (30-day retention). No continuous recording.
-- `.env`, the database, event images and model weights are git-ignored.
-- The HTTP client's request logging is disabled, and errors shown on `/health` have the Telegram token removed.
-- go2rtc and the dashboard have **no authentication**. Keep them on the LAN or VPN, or put them behind a reverse proxy with authentication.
+- Only incident frames and bench snapshots are stored; no continuous recording. Event images: 30-day retention.
+- `.env`, `data/` (database, images, bench, settings), engines and weights are git-ignored.
+- HTTP request logging is disabled and `/health` scrubs the Telegram token.
+- go2rtc, the dashboard and the Configurator have **no authentication**: keep them on the LAN / VPN, or put them behind an authenticating reverse proxy. Employee monitoring is regulated in many countries; inform staff as local law requires.
 
 ## 🗺️ Roadmap
 
-- [ ] A phone-use classifier trained on the ✅/❌ feedback crops, as a second-stage model
-- [ ] Exclusion-zone editor in the dashboard (`nvdsanalytics`)
-- [ ] Authentication on the dashboard
-- [ ] Multi-GPU / multi-host sharding for 10+ cameras
+- [ ] Pick the prompt / margin / size from the labelled test bench (in progress)
+- [ ] Swap the phone hint to a YOLO26s fine-tuned on FPI-Det (surveillance-view phones) if it wins on office2 crops
+- [ ] A trigger that does not depend on YOLO (e.g. head down toward hands/desk) so the VLM also sees missed cases
+- [ ] Re-enable more cameras once office2 is accurate; authentication on the dashboard

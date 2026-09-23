@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhoneWatch Configurator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0b0e14; --panel:#121722; --panel2:#171d2a; --line:#232b3b; --text:#e6e9f0; --muted:#8b93a7;
+  --accent:#4f8cff; --ok:#22c55e; --warn:#f5b50b; --bad:#ef4444; --radius:14px; --mono:'JetBrains Mono',ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,system-ui,sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#10151f,#0b0e14);position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+.logo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#4f8cff,#7c3aed);display:grid;place-items:center;font-size:16px}
+.brand small{display:block;font-weight:500;font-size:11px;color:var(--muted);letter-spacing:.4px}
+.spacer{flex:1}
+a{color:var(--accent);text-decoration:none}
+.tabs{display:flex;gap:6px;background:var(--panel);padding:4px;border-radius:10px;border:1px solid var(--line)}
+.tabs button{border:0;background:transparent;color:var(--muted);padding:7px 14px;border-radius:7px;cursor:pointer;font:inherit;font-weight:500}
+.tabs button.on{background:var(--panel2);color:var(--text)}
+main{padding:18px 22px;max-width:1500px;margin:0 auto}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.card h3{margin:0;padding:13px 16px;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
+.f{display:grid;grid-template-columns:1fr 200px;gap:6px 14px;padding:11px 16px;border-bottom:1px solid var(--line);align-items:center}
+.f:last-child{border-bottom:0}
+.f.wide{grid-template-columns:1fr}
+.f label{font-weight:500}
+.f .help{grid-column:1/-1;color:var(--muted);font-size:12px}
+.f .mod{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-left:6px;vertical-align:2px}
+.f .dirty{outline:2px solid var(--warn)}
+input,select,textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit}
+textarea{min-height:70px;resize:vertical;font-family:var(--mono);font-size:12.5px}
+input[type=checkbox]{width:auto;transform:scale(1.25)}
+button.b{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;font-weight:500}
+button.b:hover{border-color:var(--accent)}
+button.p{background:var(--accent);border-color:var(--accent);color:#fff}
+button.w{background:var(--warn);border-color:var(--warn);color:#111}
+button.d{color:var(--bad)}
+button:disabled{opacity:.5;cursor:not-allowed}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+.note{padding:10px 14px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);color:var(--muted);font-size:13px}
+.note.warn{border-color:var(--warn);color:var(--warn)}
+.toast{position:fixed;bottom:20px;right:20px;background:var(--panel2);border:1px solid var(--line);padding:10px 16px;border-radius:10px;display:none;z-index:9}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.4px}
+td.p{white-space:normal;max-width:360px;font-family:var(--mono);font-size:12px;color:var(--muted)}
+tr.best td{background:rgba(34,197,94,.07)}
+.num{font-family:var(--mono)}
+.pct{font-weight:600}
+.items{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-top:14px}
+.it{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden;position:relative}
+.it img{width:100%;aspect-ratio:3/4;object-fit:cover;display:block;background:#05070b;cursor:zoom-in}
+.it .lb{display:flex;gap:4px;padding:6px}
+.it .lb button{flex:1;border:1px solid var(--line);background:var(--panel2);color:var(--muted);border-radius:7px;padding:5px 0;cursor:pointer;font-size:12px}
+.it .lb button.on.y{background:var(--bad);color:#fff;border-color:var(--bad)}
+.it .lb button.on.n{background:var(--ok);color:#06200f;border-color:var(--ok)}
+.it .x{position:absolute;top:6px;right:6px;background:rgba(0,0,0,.6);border:0;color:#fff;border-radius:6px;cursor:pointer;padding:2px 7px}
+.it .ans{display:flex;flex-wrap:wrap;gap:4px;padding:0 6px 7px}
+.chip{font-size:11px;padding:2px 6px;border-radius:5px;background:var(--panel2);font-family:var(--mono)}
+.chip.yes{color:var(--bad)} .chip.no{color:var(--ok)} .chip.unknown{color:var(--warn)}
+.chip.wrong{outline:1.5px solid var(--bad)}
+.progress{height:6px;background:var(--bg);border-radius:4px;overflow:hidden;width:220px}
+.progress i{display:block;height:100%;background:var(--accent);width:0}
+dialog{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);color:var(--text);padding:0;max-width:min(900px,94vw)}
+dialog::backdrop{background:rgba(0,0,0,.7)}
+dialog img{display:block;max-width:100%;max-height:80vh}
+.hide{display:none}
+@media (max-width:700px){header{flex-wrap:wrap;padding:12px 16px}main{padding:14px 16px}.f{grid-template-columns:1fr}.grid2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="logo">⚙️</div><div>Configurator<small>TUNE · TEST · APPLY</small></div></div>
+  <div class="tabs"><button class="on" data-tab="live">Live settings</button><button data-tab="bench">Test bench</button></div>
+  <div class="spacer"></div>
+  <a href="/">← Live dashboard</a>
+</header>
+
+<main>
+<section id="tab-live">
+  <div class="bar">
+    <button class="b p" id="save" disabled>Save changes</button>
+    <button class="b" id="revert" disabled>Discard</button>
+    <button class="b d" id="reset">Reset all to config.yaml</button>
+    <span class="spacer"></span>
+    <span class="note">Live settings apply immediately. <b style="color:var(--accent)">●</b> = changed from config.yaml.</span>
+  </div>
+  <div class="note warn hide" id="restart-note" style="margin-bottom:14px">
+    Pipeline settings were changed and need a restart. <button class="b w" id="restart">Restart pipeline now</button>
+  </div>
+  <div class="grid2" id="groups"></div>
+</section>
+
+<section id="tab-bench" class="hide">
+  <div class="grid2">
+    <div class="card">
+      <h3>New test run <span id="bench-live" class="chip"></span></h3>
+      <div class="f wide"><label>Preset</label>
+        <select id="preset">
+          <option value="">— choose a preset or write your own —</option>
+          <option value="Is this person using a mobile phone? Answer yes or no.|4">P1 yes/no</option>
+          <option value="Is this person using a mobile phone right now? Answer with one word: yes, no, or unknown.|4">P2 yes/no/unknown</option>
+          <option value="Look at the person's hands and where they are looking. Is the person holding or looking at a smartphone? Answer yes, no, or unknown if the hands are not visible.|4">P3 hands + gaze</option>
+          <option value="Is this person using a smartphone (not a laptop, keyboard, mouse, cup or paper)? Answer yes, no, or unknown.|4">P4 not-laptop</option>
+          <option value="What is this person doing? Answer with one option: using a phone, typing on a laptop, writing, talking, other.|8">P5 activity choice</option>
+        </select></div>
+      <div class="f wide"><label>Prompt</label><textarea id="v-prompt"></textarea></div>
+      <div class="f"><label>Name</label><input id="v-name" placeholder="e.g. P3 m50 756"></div>
+      <div class="f"><label>Crop margin</label><input id="v-margin" type="number" step="0.05" min="0" max="1" value="0.5"></div>
+      <div class="f"><label>Crop long side (px)</label><select id="v-size"><option>224</option><option>378</option><option>512</option><option selected>756</option><option>1024</option></select></div>
+      <div class="f"><label>Max answer tokens</label><input id="v-tokens" type="number" min="1" max="32" value="4"></div>
+      <div class="f wide">
+        <div class="bar" style="margin:0"><button class="b p" id="run">Run on all bench items</button>
+          <div class="progress"><i id="prog"></i></div><span id="prog-t" class="num"></span></div>
+        <span class="help" style="color:var(--muted);font-size:12px">While a run is going, live VLM checks pause (no VLM alerts for that time, usually well under a minute).</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Bench items <span id="counts" class="chip"></span></h3>
+      <div class="f wide">
+        <div class="bar" style="margin:0">
+          <button class="b" id="snap">📸 Snapshot people now</button>
+          <select id="filter" style="width:auto"><option value="all">All</option><option value="unl">Unlabelled</option><option value="yes">Phone</option><option value="no">No phone</option><option value="wrong">Wrong in selected run</option></select>
+          <label style="display:flex;gap:6px;align-items:center;color:var(--muted)">Preview margin <input id="pv-m" type="number" step="0.1" value="0.5" style="width:70px"></label>
+        </div>
+        <span class="help" style="color:var(--muted);font-size:12px">Label every item as <b>Phone</b> or <b>No phone</b> — the scores below are computed against your labels. Click a picture to enlarge.</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h3>Runs — accuracy against your labels <span class="chip">click a row to show its answers on the items</span></h3>
+    <div style="overflow:auto"><table id="runs"><thead><tr>
+      <th>Name</th><th>Prompt</th><th>Margin</th><th>Px</th><th>Labelled</th><th>Accuracy</th><th>Precision</th><th>Recall</th>
+      <th>False alarm</th><th>Missed</th><th>Unknown</th><th>ms</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+  <div class="items" id="items"></div>
+</section>
+</main>
+<dialog id="dlg"><img id="dlg-img" alt=""></dialog>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const api = async (url, opt = {}) => {
+  const r = await fetch(url, {headers: {'Content-Type': 'application/json'}, ...opt});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || r.statusText);
+  return j;
+};
+const toast = (msg, bad) => { const t = $('#toast'); t.textContent = msg; t.style.borderColor = bad ? 'var(--bad)' : 'var(--line)';
+  t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3500); };
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $('#tab-live').classList.toggle('hide', b.dataset.tab !== 'live');
+  $('#tab-bench').classList.toggle('hide', b.dataset.tab !== 'bench');
+  if (b.dataset.tab === 'bench') loadBench();
+});
+
+/* ------------------------------------------------ live settings */
+let FIELDS = [], dirty = {};
+function input(f) {
+  const v = f.value;
+  if (f.type === 'bool') return `<input type="checkbox" data-k="${f.key}" ${v ? 'checked' : ''}>`;
+  if (f.type === 'select') return `<select data-k="${f.key}">${f.options.map(o => `<option ${o == v ? 'selected' : ''}>${o}</option>`).join('')}</select>`;
+  if (f.type === 'text') return `<textarea data-k="${f.key}">${(v ?? '').replace(/</g, '&lt;')}</textarea>`;
+  return `<input type="number" data-k="${f.key}" value="${v}" ${f.min !== undefined ? `min="${f.min}"` : ''} ${f.max !== undefined ? `max="${f.max}"` : ''} step="${f.step || (f.type === 'int' ? 1 : 0.1)}">`;
+}
+async function loadSettings() {
+  FIELDS = (await api('/api/settings')).fields; dirty = {};
+  const groups = {};
+  for (const f of FIELDS) (groups[f.group] ||= []).push(f);
+  $('#groups').innerHTML = Object.entries(groups).map(([g, fs]) => `<div class="card"><h3>${g}</h3>${fs.map(f => `
+    <div class="f ${f.type === 'text' ? 'wide' : ''}">
+      <label>${f.label}${f.overridden ? '<span class="mod" title="changed from config.yaml (default: ' + f.default + ')"></span>' : ''}${f.live ? '' : ' <span class="chip" style="color:var(--warn)">restart</span>'}</label>
+      ${input(f)}${f.help ? `<div class="help">${f.help}</div>` : ''}</div>`).join('')}</div>`).join('');
+  document.querySelectorAll('[data-k]').forEach(el => el.oninput = el.onchange = () => {
+    const f = FIELDS.find(x => x.key === el.dataset.k);
+    const v = el.type === 'checkbox' ? el.checked : el.value;
+    if (String(v) === String(f.value)) delete dirty[f.key]; else dirty[f.key] = v;
+    el.classList.toggle('dirty', f.key in dirty);
+    $('#save').disabled = $('#revert').disabled = !Object.keys(dirty).length;
+  });
+  $('#save').disabled = $('#revert').disabled = true;
+}
+$('#save').onclick = async () => {
+  try {
+    const r = await api('/api/settings', {method: 'PUT', body: JSON.stringify(dirty)});
+    toast(`Saved ${Object.keys(r.applied).length} setting(s)` + (r.restart_needed ? ' — restart needed' : ' — live now'));
+    if (r.restart_needed) $('#restart-note').classList.remove('hide');
+    loadSettings();
+  } catch (e) { toast(e.message, true); }
+};
+$('#revert').onclick = loadSettings;
+$('#reset').onclick = async () => {
+  if (!confirm('Reset every setting to config.yaml?')) return;
+  await api('/api/settings/reset', {method: 'POST', body: 'null'}); toast('Reset to config.yaml'); loadSettings();
+};
+$('#restart').onclick = async () => {
+  await api('/api/restart', {method: 'POST'}); toast('Restarting… back in ~20 s');
+  $('#restart-note').classList.add('hide');
+  setTimeout(loadSettings, 25000);
+};
+
+/* ------------------------------------------------ bench */
+let ITEMS = [], RUNS = [], SHOW = null;
+$('#preset').onchange = e => { if (!e.target.value) return; const [p, t] = e.target.value.split('|');
+  $('#v-prompt').value = p; $('#v-tokens').value = t; $('#v-name').value = e.target.selectedOptions[0].text; };
+async function loadBench() {
+  [ITEMS, RUNS] = await Promise.all([api('/api/bench/items'), api('/api/bench/runs')]);
+  const lab = ITEMS.filter(i => i.label).length;
+  $('#counts').textContent = `${ITEMS.length} items · ${lab} labelled · ${ITEMS.filter(i => i.label === 'yes').length} phone`;
+  if (!$('#v-prompt').value) {
+    const s = (await api('/api/settings')).fields, g = k => s.find(f => f.key === k).value;
+    $('#v-prompt').value = g('judge.prompt'); $('#v-margin').value = g('judge.crop_margin');
+    $('#v-size').value = g('judge.crop_max'); $('#v-tokens').value = g('judge.max_tokens'); $('#v-name').value = 'current live';
+  }
+  renderRuns(); renderItems();
+}
+const pct = v => v == null ? '–' : Math.round(v * 100) + '%';
+function renderRuns() {
+  const best = Math.max(...RUNS.map(r => r.metrics.accuracy ?? -1));
+  $('#runs tbody').innerHTML = RUNS.slice().reverse().map(r => { const m = r.metrics, v = r.variant;
+    return `<tr data-id="${r.id}" class="${m.accuracy === best && best >= 0 ? 'best' : ''}" style="cursor:pointer;${SHOW === r.id ? 'outline:1px solid var(--accent)' : ''}">
+    <td><b>${v.name}</b></td><td class="p">${v.prompt}</td><td class="num">${v.margin}</td><td class="num">${v.size}</td>
+    <td class="num">${m.labelled}</td><td class="pct">${pct(m.accuracy)}</td><td class="num">${pct(m.precision)}</td><td class="num">${pct(m.recall)}</td>
+    <td class="num" style="color:var(--bad)">${m.fp}</td><td class="num" style="color:var(--warn)">${m.fn}</td><td class="num">${m.unknown}</td>
+    <td class="num">${m.ms_median ?? '–'}</td>
+    <td><button class="b p" data-apply="${r.id}" title="use this prompt/margin/size live">Apply live</button> <button class="b d" data-del="${r.id}">✕</button></td></tr>`; }).join('')
+    || '<tr><td colspan="13" style="color:var(--muted)">No runs yet — label some items, then run a variant.</td></tr>';
+  document.querySelectorAll('#runs tr[data-id]').forEach(tr => tr.onclick = e => {
+    if (e.target.closest('button')) return; SHOW = SHOW === tr.dataset.id ? null : tr.dataset.id; renderRuns(); renderItems(); });
+  document.querySelectorAll('[data-apply]').forEach(b => b.onclick = async () => {
+    if (!confirm('Apply this variant (prompt, margin, size, tokens) to the live system?')) return;
+    await api(`/api/bench/runs/${b.dataset.apply}/apply`, {method: 'POST'}); toast('Applied to live'); loadSettings(); });
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    await api(`/api/bench/runs/${b.dataset.del}`, {method: 'DELETE'}); loadBench(); });
+}
+function renderItems() {
+  const run = RUNS.find(r => r.id === SHOW), f = $('#filter').value, m = $('#pv-m').value;
+  const list = ITEMS.filter(i => f === 'all' || (f === 'unl' && !i.label) || i.label === f ||
+    (f === 'wrong' && run && i.label && run.results[i.id] && (run.results[i.id].verdict === 'yes') !== (i.label === 'yes')));
+  $('#items').innerHTML = list.map(i => { const r = run && run.results[i.id];
+    const wrong = r && i.label && ((r.verdict === 'yes') !== (i.label === 'yes'));
+    return `<div class="it" data-id="${i.id}">
+      <img loading="lazy" src="/api/bench/items/${i.id}/image?margin=${m}&size=378" alt="">
+      <button class="x" title="remove from bench">✕</button>
+      <div class="lb"><button class="y ${i.label === 'yes' ? 'on' : ''}">📱 Phone</button><button class="n ${i.label === 'no' ? 'on' : ''}">No phone</button></div>
+      ${r ? `<div class="ans"><span class="chip ${r.verdict} ${wrong ? 'wrong' : ''}" title="${(r.answer || '').replace(/"/g, '')}">${r.verdict} · ${Math.round(r.ms)}ms</span></div>` : ''}
+    </div>`; }).join('');
+  document.querySelectorAll('.it').forEach(el => { const id = el.dataset.id, it = ITEMS.find(x => x.id === id);
+    const set = async l => { it.label = it.label === l ? null : l; await api(`/api/bench/items/${id}`, {method: 'PUT', body: JSON.stringify({label: it.label})});
+      RUNS = await api('/api/bench/runs'); renderRuns(); renderItems();
+      $('#counts').textContent = `${ITEMS.length} items · ${ITEMS.filter(i => i.label).length} labelled · ${ITEMS.filter(i => i.label === 'yes').length} phone`; };
+    el.querySelector('.y').onclick = () => set('yes'); el.querySelector('.n').onclick = () => set('no');
+    el.querySelector('.x').onclick = async () => { if (!confirm('Remove this item?')) return; await api(`/api/bench/items/${id}`, {method: 'DELETE'}); loadBench(); };
+    el.querySelector('img').onclick = () => { $('#dlg-img').src = `/api/bench/items/${id}/image?margin=${m}&size=756`; $('#dlg').showModal(); };
+  });
+}
+$('#dlg').onclick = () => $('#dlg').close();
+$('#filter').onchange = renderItems; $('#pv-m').onchange = renderItems;
+$('#snap').onclick = async () => { try { const r = await api('/api/bench/snapshot', {method: 'POST'}); toast(`Added ${r.added} people`); loadBench(); } catch (e) { toast(e.message, true); } };
+$('#run').onclick = async () => {
+  const v = {name: $('#v-name').value || 'variant', prompt: $('#v-prompt').value, margin: +$('#v-margin').value,
+             size: +$('#v-size').value, max_tokens: +$('#v-tokens').value};
+  try { await api('/api/bench/run', {method: 'POST', body: JSON.stringify(v)}); poll(); } catch (e) { toast(e.message, true); }
+};
+async function poll() {
+  const s = await api('/api/bench/status');
+  $('#run').disabled = s.running;
+  $('#prog').style.width = s.total ? (100 * s.done / s.total) + '%' : '0';
+  $('#prog-t').textContent = s.running ? `${s.done}/${s.total}` : (s.error ? 'error: ' + s.error : '');
+  $('#bench-live').textContent = s.running ? 'live VLM paused' : '';
+  if (s.running) setTimeout(poll, 700); else if (s.run) { RUNS = await api('/api/bench/runs'); SHOW = s.run; renderRuns(); renderItems(); }
+}
+loadSettings(); poll();
+</script>
+</body>
+</html>

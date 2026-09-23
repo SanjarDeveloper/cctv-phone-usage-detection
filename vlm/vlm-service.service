@@ -1,0 +1,18 @@
+[Unit]
+Description=PhoneWatch VLM judge (moondream2 on Photon/kestrel)
+After=network-online.target
+RequiresMountsFor=/media/egox/42
+
+[Service]
+Type=simple
+WorkingDirectory=/media/egox/42/VLM_TEST
+Environment=HF_HOME=/media/egox/42/VLM_TEST/hf_home
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+Environment=VLM_BATCH=8
+ExecStart=/media/egox/42/VLM_TEST/.venv/bin/python /media/egox/42/VLM_TEST/vlm_service.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

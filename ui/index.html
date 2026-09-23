@@ -42,6 +42,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;padding:18p
 .tag.off{color:var(--warn)}
 .video{position:relative;aspect-ratio:16/9;background:#05070b}
 .video video-stream,.video video{position:absolute;inset:0;width:100%;height:100%}
+.video canvas.ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .video video{object-fit:contain}
 .banner{position:absolute;left:12px;top:12px;display:none;gap:8px;align-items:center;background:rgba(239,68,68,.92);color:#fff;padding:7px 12px;border-radius:9px;font-weight:600;font-size:13px}
 .cam.alarm .banner{display:flex}
@@ -67,6 +68,10 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;padding:18p
 .badge.ok{background:rgba(34,197,94,.15);color:var(--ok)}
 .badge.bad{background:rgba(239,68,68,.15);color:var(--bad)}
 .badge.mute{background:var(--panel2);color:var(--muted)}
+.badge.vlm{background:rgba(79,140,255,.16);color:var(--accent)}
+.ev.shadow{opacity:.55}
+.person .ans{font-family:var(--mono);font-size:11px;padding:2px 6px;border-radius:5px;background:#0b0e14;color:var(--muted)}
+.person .ans.yes{color:var(--bad)}
 .ev.fresh{animation:flash 2s}
 @keyframes flash{0%{background:rgba(239,68,68,.35)}100%{background:transparent}}
 dialog{border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);color:var(--text);padding:0;max-width:min(1100px,94vw)}
@@ -85,9 +90,11 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
   <div class="brand"><div class="logo">📵</div><div>PhoneWatch Live<small>DEEPSTREAM · REAL-TIME PHONE-USAGE DETECTION</small></div></div>
   <div class="spacer"></div>
   <span class="chip"><span class="dot" id="d-pipe"></span><span id="t-pipe">Pipeline</span></span>
+  <span class="chip" title="who decides 'using a phone'"><span class="dot" id="d-vlm"></span><span id="t-vlm">Judge</span></span>
   <span class="chip"><span class="dot" id="d-tg"></span><span id="t-tg">Telegram</span></span>
   <span class="chip"><span class="dot" id="d-ws"></span>Live link</span>
   <span class="chip" id="clock">--:--:--</span>
+  <a class="chip" href="/settings" style="color:var(--text);text-decoration:none">⚙️ Configurator</a>
 </header>
 <main>
   <section class="stats">
@@ -135,6 +142,11 @@ async function init() {
     v.background = true;
     v.src = new URL(`ws://${host}:${CFG.go2rtc_port}/api/ws?src=${encodeURIComponent(c.stream)}`);
     el.querySelector('.video').prepend(v);
+    if (CFG.overlay) {
+      const cv = document.createElement('canvas');
+      cv.className = 'ov'; cv.id = 'ov-' + c.name;
+      el.querySelector('.video').appendChild(cv);
+    }
   }
   await loadEvents(); await loadStats(); await loadHealth();
   setInterval(loadStats, 15000); setInterval(loadHealth, 5000);
@@ -153,8 +165,35 @@ function connect() {
   };
 }
 
+// Boxes arrive over the WebSocket (2 per second); they are drawn over the raw go2rtc video.
+// Map normalised frame coords into the letterboxed video rectangle (object-fit: contain).
+const OV_COL = {usage: '#ef4444', in_hand: '#f5b50b', idle: 'rgba(160,175,195,.85)'};
+function drawOverlay(d) {
+  const cv = document.getElementById('ov-' + d.camera);
+  if (!cv) return;
+  const box = cv.parentElement.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  cv.width = box.width * dpr; cv.height = box.height * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, box.width, box.height);
+  const vid = cv.parentElement.querySelector('video');
+  const vw = (vid && vid.videoWidth) || 2304, vh = (vid && vid.videoHeight) || 1296;
+  const s = Math.min(box.width / vw, box.height / vh), ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
+  for (const t of d.tracks) {
+    const [x1, y1, x2, y2] = t.box, col = OV_COL[t.state] || OV_COL.idle;
+    const X = ox + x1 * vw * s, Y = oy + y1 * vh * s, W = (x2 - x1) * vw * s, H = (y2 - y1) * vh * s;
+    g.lineWidth = t.state === 'usage' ? 4 : t.state === 'in_hand' ? 3 : 1.5; g.strokeStyle = col;
+    g.strokeRect(X, Y, W, H);
+    const label = t.state === 'usage' ? `PHONE ${t.dur.toFixed(1)}s` : t.state === 'in_hand' ? `phone ${t.dur.toFixed(1)}s`
+                : `#${t.id}` + (t.vlm && t.vlm !== 'no' ? ` vlm:${t.vlm}` : '');
+    g.font = '600 12px Inter, sans-serif';
+    const tw = g.measureText(label).width + 10;
+    g.fillStyle = col; g.fillRect(X, Math.max(0, Y - 18), tw, 18);
+    g.fillStyle = t.state === 'idle' ? '#0b0e14' : '#fff'; g.fillText(label, X + 5, Math.max(13, Y - 5));
+  }
+}
+
 function onTracks(d) {
   camState[d.camera] = d;
+  if (CFG.overlay) drawOverlay(d);
   $('#fps-' + d.camera).textContent = d.fps + ' fps';
   $('#ppl-' + d.camera).textContent = d.people;
   const ih = d.tracks.filter(t => t.state !== 'idle');
@@ -171,13 +210,14 @@ function renderNow() {
   const rows = [];
   for (const [cam, d] of Object.entries(camState))
     if (Date.now() / 1000 - d.t < 3)
-      for (const t of d.tracks) if (t.state !== 'idle') rows.push({cam, ...t});
+      for (const t of d.tracks) if (t.state !== 'idle' || (t.vlm === 'yes' && t.vlm_age < 5)) rows.push({cam, ...t});
   rows.sort((a, b) => b.dur - a.dur);
   $('#v-active').textContent = rows.filter(r => r.state === 'usage').length;
   $('#s-active').classList.toggle('hot', rows.some(r => r.state === 'usage'));
   $('#now-count').textContent = rows.length ? rows.length : '';
   $('#now').innerHTML = rows.length ? rows.map(r => `
     <div class="person ${r.state}"><b>#${r.id}</b><span class="meta" style="color:var(--muted);font-size:12px">${r.cam}</span>
+      <span class="ans ${r.vlm === 'yes' ? 'yes' : ''}" title="last moondream2 answer">vlm ${r.vlm ?? '–'}</span>
       <div class="bar"><i style="width:${Math.min(100, r.dur / CFG.usage_seconds * 100)}%"></i></div>
       <span class="t">${r.dur.toFixed(1)}s</span></div>`).join('')
     : '<div class="now-empty">Nobody is holding a phone.</div>';
@@ -192,9 +232,11 @@ async function loadEvents(freshId) {
              : e.feedback === 'false_alarm' ? '<span class="badge bad">❌ false alarm</span>' : '';
     const tg = e.alerted ? '<span class="badge ok">sent</span>' : (cam && !cam.alerts ? '<span class="badge mute">view only</span>' : '');
     const dur = e.duration ? e.duration.toFixed(1) + 's' : '<span style="color:var(--bad)">ongoing</span>';
-    return `<div class="ev ${e.id === freshId ? 'fresh' : ''}" data-id="${e.id}">
+    const shadow = CFG.judge === 'vlm' && e.judge === 'yolo' && !e.alerted;
+    const jb = e.judge === 'vlm' ? '<span class="badge vlm">VLM</span>' : `<span class="badge mute">YOLO${shadow ? ' · shadow' : ''}</span>`;
+    return `<div class="ev ${e.id === freshId ? 'fresh' : ''} ${shadow ? 'shadow' : ''}" data-id="${e.id}">
       <img loading="lazy" src="/api/events/${e.id}/image" alt="">
-      <div><div class="ttl">#${e.track_id} · ${e.camera}${tg}${fb}</div>
+      <div><div class="ttl">#${e.track_id} · ${e.camera}${jb}${tg}${fb}</div>
       <div class="meta">${fmtDate(e.started_at)} ${fmtTime(e.started_at)} · ${dur}</div></div></div>`;
   }).join('') || '<div class="now-empty" style="padding:16px">No incidents yet.</div>';
   document.querySelectorAll('.ev').forEach(el => el.onclick = () => {
@@ -220,6 +262,13 @@ async function loadHealth() {
     $('#t-pipe').textContent = h.status === 'ok' ? `Pipeline · ${h.cameras.map(c => c.fps).join(' / ')} fps` : 'Pipeline degraded';
     $('#d-tg').className = 'dot ' + (h.telegram.configured && h.telegram.polling_alive ? 'ok' : 'bad');
     $('#t-tg').textContent = h.telegram.configured ? `Telegram · ${h.telegram.sent} sent` : 'Telegram off';
+    if (h.judge) {
+      const j = h.judge, fallback = j.mode === 'vlm' && j.active !== 'vlm';
+      $('#d-vlm').className = 'dot ' + (fallback ? 'bad' : 'ok');
+      $('#t-vlm').textContent = j.active === 'vlm'
+        ? `Judge · moondream2 · ${j.vlm.ms_median ? Math.round(j.vlm.ms_median) + ' ms' : 'warming up'}`
+        : (fallback ? 'Judge · VLM DOWN → YOLO fallback' : 'Judge · YOLO');
+    }
   } catch { $('#d-pipe').className = 'dot bad'; }
 }
 init();

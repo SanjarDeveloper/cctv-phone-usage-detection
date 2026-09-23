@@ -120,3 +120,49 @@ def test_build_up_still_resets_after_gap_s():
     tr = UsageTracker(usage_seconds=3.0, gap_s=1.5, end_s=6.0)
     ev = run(tr, [True] * 20 + [False] * 20 + [True] * 20)   # 2+2+2 s, never 3 s continuous
     assert ev == []
+
+
+# ---------------------------------------------------------------- one phone, one owner
+from app.logic import assign_phones, dedupe_phones  # noqa: E402
+
+
+def test_phone_goes_to_nearest_wrist_only():
+    a = ((80, 60, 180, 400), kp(lw=(120, 200)))                         # holding it
+    b = ((150, 60, 250, 400), kp(lw=(175, 200), ls=(170, 100), rs=(230, 100)))  # neighbour, 1 sw away
+    phone = [(115, 195, 128, 210)]
+    ra, rb = assign_phones([a, b], phone)
+    assert ra.in_hand and not rb.in_hand and rb.reason == "phone_taken"
+
+
+def test_two_people_two_phones_both_counted():
+    a = ((80, 60, 180, 400), kp(lw=(120, 200)))
+    b = ((400, 60, 500, 400), kp(lw=(440, 200), ls=(420, 100), rs=(480, 100)))
+    r = assign_phones([a, b], [(115, 195, 128, 210), (435, 195, 448, 210)])
+    assert r[0].in_hand and r[1].in_hand and r[0].phone_idx != r[1].phone_idx
+
+
+def test_dedupe_merges_same_phone_seen_in_two_crops():
+    kept = dedupe_phones([((100, 100, 120, 130), 0.6), ((101, 101, 121, 131), 0.8), ((300, 300, 320, 330), 0.5)])
+    assert len(kept) == 2 and kept[0] == (101, 101, 121, 131)
+
+
+# ---------------------------------------------------------------- tracker id switch
+def test_id_switch_inherits_timer_no_second_alert():
+    tr = UsageTracker(usage_seconds=3.0, handover_s=2.0)
+    box = (100, 100, 200, 400)
+    ev = []
+    for i in range(40):                                  # 4 s as id 1 -> alert
+        ev += tr.update(1, True, i / 10, box)
+    for i in range(45, 100):                             # 0.5 s later reappears as id 2
+        ev += tr.update(2, True, i / 10, (105, 102, 205, 402))
+    kinds = [e.kind for e in ev]
+    assert kinds == ["usage_start", "handover"] and ev[1].old_id == 1 and ev[1].track_id == 2
+    assert tr.tracks[2].state == USAGE and 1 not in tr.tracks
+
+
+def test_no_handover_to_someone_elsewhere():
+    tr = UsageTracker(usage_seconds=3.0)
+    for i in range(40):
+        tr.update(1, True, i / 10, (100, 100, 200, 400))
+    ev = tr.update(2, False, 4.2, (900, 100, 1000, 400))
+    assert ev == [] and 1 in tr.tracks

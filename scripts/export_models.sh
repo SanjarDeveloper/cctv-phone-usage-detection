@@ -1,8 +1,9 @@
 #!/bin/bash
 # Export Ultralytics weights to ONNX (dynamic batch). Run anywhere with `pip install ultralytics onnx onnxslim`.
+# YOLO26 with dynamic=True exports the classic [84|56, anchors] layout, so NVIDIA's NvDsInferParseYoloV11 works as-is.
 set -e
 cd "$(dirname "$0")/../models"
-for m in yolo11s yolo11s-pose; do
+for m in yolo26s yolo26s-pose; do
   yolo export model=$m.pt format=onnx dynamic=True imgsz=640 simplify=True opset=17
 done
 # YOLO parser from NVIDIA/DeepStream tools/yolo_deepstream

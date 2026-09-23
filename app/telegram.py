@@ -229,7 +229,7 @@ class Telegram:
                        "👋 <b>PhoneWatch Bot Active</b>\nReal-time employee smartphone detection "
                        "(DeepStream edition).\n\nCommands:\n/stats — 24h detection summary"})
         elif text.startswith("/stats"):
-            s = self.store.stats(time.time() - 86400)
+            s = self.store.stats(time.time() - 86400, os.environ.get('PW_JUDGE') or None)
             self._post("sendMessage", data={"chat_id": chat, "parse_mode": "HTML", "text":
                        f"📊 <b>24-Hour Statistics</b>\n\nTotal Incidents: {s['events']}\n"
                        f"Alerts sent: {s['alerts']}\nAverage Duration: {_fmt_dur(s['avg_duration'])}\n"

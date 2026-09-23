@@ -114,6 +114,46 @@ def phone_in_hand(person_box, kpts, phones: list, kp_conf: float = 0.30,
     return best
 
 
+def dedupe_phones(phones: list, iou: float = 0.5) -> list:
+    """Phones arrive from every person crop they fall into -> merge duplicates.
+
+    phones: [(box, conf)], returns the kept boxes, highest confidence first.
+    """
+    kept = []
+    for box, conf in sorted(phones, key=lambda p: -p[1]):
+        b = np.asarray(box, np.float32)
+        if kept and (_iou(b, np.asarray(kept, np.float32)) > iou).any():
+            continue
+        kept.append(tuple(float(v) for v in box))
+    return kept
+
+
+def assign_phones(people: list, phones: list, kp_conf: float = 0.30,
+                  max_wrist_dist_sw: float = 1.2) -> list:
+    """Give each phone to at most ONE person: the one whose wrist is closest.
+
+    people: [(person_box, kpts or None)], phones: [box] (already de-duplicated).
+    Returns one HandCheck per person. Without this, a neighbour sitting within
+    1.2 shoulder-widths of someone else's phone was credited with it too.
+    """
+    checks = [phone_in_hand(b, k, phones, kp_conf, max_wrist_dist_sw) for b, k in people]
+    pairs = []                                  # (distance, person, phone) for every candidate
+    for pi, (b, k) in enumerate(people):
+        for fi, ph in enumerate(phones):
+            hc = phone_in_hand(b, k, [ph], kp_conf, max_wrist_dist_sw)
+            if hc.in_hand:
+                pairs.append((hc.dist_sw, pi, fi))
+    out = [HandCheck(False, reason=c.reason if c.reason != "phone_in_hand" else "phone_taken")
+           for c in checks]
+    used_p, used_f = set(), set()
+    for d, pi, fi in sorted(pairs):
+        if pi in used_p or fi in used_f:
+            continue
+        used_p.add(pi); used_f.add(fi)
+        out[pi] = HandCheck(True, fi, d, "phone_in_hand")
+    return out
+
+
 # --------------------------------------------------------------------------- temporal
 IDLE, IN_HAND, USAGE = "idle", "in_hand", "usage"
 
@@ -124,6 +164,7 @@ class TrackState:
     first_pos: float = 0.0       # start of the current continuous episode
     last_pos: float = 0.0        # last frame with phone in hand
     last_seen: float = 0.0
+    last_box: tuple | None = None
     alerted: bool = False
     episode_id: int = 0
     hits: list = field(default_factory=list)   # (t, bool) sliding window
@@ -131,10 +172,11 @@ class TrackState:
 
 @dataclass
 class Transition:
-    kind: str                     # "usage_start" | "usage_end"
+    kind: str                     # "usage_start" | "usage_end" | "handover"
     track_id: int
     started_at: float
     duration: float
+    old_id: int = -1              # handover only: the id this track replaced
 
 
 class UsageTracker:
@@ -148,20 +190,47 @@ class UsageTracker:
     """
 
     def __init__(self, usage_seconds=3.0, window_s=1.0, on_ratio=0.5,
-                 gap_s=1.0, end_s=2.0, forget_s=10.0):
+                 gap_s=1.0, end_s=2.0, forget_s=10.0, handover_s=2.0, handover_iou=0.3):
         self.usage_seconds, self.window_s, self.on_ratio = usage_seconds, window_s, on_ratio
         self.gap_s, self.end_s, self.forget_s = gap_s, end_s, forget_s
+        self.handover_s, self.handover_iou = handover_s, handover_iou
         self.tracks: dict[int, TrackState] = {}
 
-    def update(self, track_id: int, hit: bool, now: float) -> list[Transition]:
+    def _handover(self, track_id: int, box, now: float) -> list[Transition]:
+        """A NEW id appearing where an active track just vanished is the same person
+        (tracker id switch after occlusion / standing up): inherit the timer instead of
+        restarting it, so one phone use never produces two alerts."""
+        if box is None:
+            return []
+        best, best_iou = None, self.handover_iou
+        for tid, st in self.tracks.items():
+            if st.state == IDLE or st.last_box is None or tid == track_id:
+                continue
+            if not (0 < now - st.last_seen <= self.handover_s):
+                continue
+            iou = float(_iou(np.asarray(box, np.float32), np.asarray([st.last_box], np.float32))[0])
+            if iou >= best_iou:
+                best, best_iou = tid, iou
+        if best is None:
+            return []
+        old = self.tracks.pop(best)
+        self.tracks[track_id] = TrackState(old.state, old.first_pos, old.last_pos, now, box,
+                                           old.alerted, old.episode_id, old.hits)
+        return [Transition("handover", track_id, old.first_pos, old.last_pos - old.first_pos, best)]
+
+    def update(self, track_id: int, hit: bool, now: float, box=None) -> list[Transition]:
+        out: list[Transition] = []
+        if track_id not in self.tracks:
+            out += self._handover(track_id, box, now)
         st = self.tracks.setdefault(track_id, TrackState())
         st.last_seen = now
+        if box is not None:
+            st.last_box = tuple(box)
         st.hits.append((now, hit))
         while st.hits and st.hits[0][0] < now - self.window_s:
             st.hits.pop(0)
         ratio = sum(h for _, h in st.hits) / len(st.hits)
         positive = hit and ratio >= self.on_ratio
-        out: list[Transition] = []
         if positive:
             # an active USAGE episode survives gaps up to end_s (one use = one alert);
             # only the 3 s build-up is reset by the shorter gap_s

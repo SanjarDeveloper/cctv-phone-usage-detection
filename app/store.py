@@ -28,13 +28,16 @@ class Store:
         );
         CREATE INDEX IF NOT EXISTS ix_events_started ON events(started_at);
         """)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(events)")]
+        if "judge" not in cols:           # migrate pre-VLM databases; old rows were all YOLO
+            self.db.execute("ALTER TABLE events ADD COLUMN judge TEXT DEFAULT 'yolo'")
         self.db.commit()
 
-    def open_event(self, camera, track_id, started_at, image_path) -> int:
+    def open_event(self, camera, track_id, started_at, image_path, judge="yolo") -> int:
         with self._lock:
             cur = self.db.execute(
-                "INSERT INTO events(camera, track_id, started_at, alert_at, image_path) VALUES (?,?,?,?,?)",
-                (camera, track_id, started_at, time.time(), image_path))
+                "INSERT INTO events(camera, track_id, started_at, alert_at, image_path, judge) VALUES (?,?,?,?,?,?)",
+                (camera, track_id, started_at, time.time(), image_path, judge))
             self.db.commit()
             return cur.lastrowid
 
@@ -59,20 +62,25 @@ class Store:
             r = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
         return dict(r) if r else None
 
-    def recent(self, limit: int = 50, since: float = 0):
+    def recent(self, limit: int = 50, since: float = 0, judge: str | None = None):
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM events WHERE started_at>=? ORDER BY id DESC LIMIT ?", (since, limit)).fetchall()
+                "SELECT * FROM events WHERE started_at>=? AND (? IS NULL OR judge=?) ORDER BY id DESC LIMIT ?",
+                (since, judge, judge, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    def stats(self, since: float):
+    def stats(self, since: float, judge: str | None = None):
+        """judge=None counts everything; pass the alerting judge to leave shadow episodes out."""
         with self._lock:
             r = self.db.execute("""SELECT COUNT(*) n, COALESCE(SUM(alerted),0) alerts,
                 AVG(duration) avg_dur,
                 SUM(feedback='correct') ok, SUM(feedback='false_alarm') bad
-                FROM events WHERE started_at>=?""", (since,)).fetchone()
-            per = self.db.execute("SELECT camera, COUNT(*) n FROM events WHERE started_at>=? GROUP BY camera",
-                                  (since,)).fetchall()
+                FROM events WHERE started_at>=? AND (? IS NULL OR judge=?)""", (since, judge, judge)).fetchone()
+            per = self.db.execute("SELECT camera, COUNT(*) n FROM events WHERE started_at>=? "
+                                  "AND (? IS NULL OR judge=?) GROUP BY camera", (since, judge, judge)).fetchall()
+            sh = self.db.execute("SELECT judge, COUNT(*) n FROM events WHERE started_at>=? GROUP BY judge",
+                                 (since,)).fetchall()
         return {"events": r["n"], "alerts": r["alerts"], "avg_duration": round(r["avg_dur"] or 0, 1),
                 "feedback": {"correct": r["ok"] or 0, "false_alarm": r["bad"] or 0},
-                "per_camera": {p["camera"]: p["n"] for p in per}}
+                "per_camera": {p["camera"]: p["n"] for p in per},
+                "per_judge": {x["judge"]: x["n"] for x in sh}}

@@ -1,11 +1,11 @@
-# Primary detector: yolo11s COCO at 1280 (phones are small at 2K from the ceiling)
+# Primary: yolo26s person detector on the full frame (phones come from config_phone.txt) (phones come from config_phone.txt)
 [property]
 gpu-id=0
 net-scale-factor=0.0039215697906911373
 model-color-format=0
-onnx-file=/app/models/yolo11s.onnx
-model-engine-file=/app/models/yolo11s_1280_b2_fp16.engine
-infer-dims=3;1280;1280
+onnx-file=/app/models/yolo26s.onnx
+model-engine-file=/app/models/yolo26s_960_b2_fp16.engine
+infer-dims=3;960;960
 batch-size=2
 labelfile-path=/app/models/labels.txt
 network-mode=2
@@ -20,7 +20,7 @@ parse-bbox-func-name=NvDsInferParseYoloV11
 custom-lib-path=/app/models/libnvdsinfer_custom_impl_Yolo.so
 crop-objects-to-roi-boundary=1
 
-# drop every class except person (0) and cell phone (67)
+# keep only person (0)
 [class-attrs-all]
 pre-cluster-threshold=1.1
 nms-iou-threshold=0.5
@@ -29,7 +29,3 @@ topk=300
 [class-attrs-0]
 pre-cluster-threshold=0.35
 nms-iou-threshold=0.5
-
-[class-attrs-67]
-pre-cluster-threshold=0.20
-nms-iou-threshold=0.4

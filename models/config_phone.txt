@@ -1,0 +1,38 @@
+# Secondary: yolo26s run on EVERY tracked person crop, scaled up to 640.
+# Far people's phones are ~8 px after full-frame downscaling (undetectable);
+# in the enlarged crop they are big enough (scale test: 0/11 -> 6-8/11).
+[property]
+gpu-id=0
+net-scale-factor=0.0039215697906911373
+model-color-format=0
+onnx-file=/app/models/yolo26s.onnx
+model-engine-file=/app/models/yolo26s_640_b16_fp16.engine
+infer-dims=3;640;640
+batch-size=16
+labelfile-path=/app/models/labels.txt
+network-mode=2
+num-detected-classes=80
+gie-unique-id=3
+process-mode=2
+operate-on-gie-id=1
+operate-on-class-ids=0
+input-object-min-width=24
+input-object-min-height=48
+network-type=0
+cluster-mode=2
+maintain-aspect-ratio=1
+symmetric-padding=1
+scaling-filter=1
+parse-bbox-func-name=NvDsInferParseYoloV11
+custom-lib-path=/app/models/libnvdsinfer_custom_impl_Yolo.so
+crop-objects-to-roi-boundary=1
+
+# keep only cell phone (67)
+[class-attrs-all]
+pre-cluster-threshold=1.1
+nms-iou-threshold=0.4
+topk=20
+
+[class-attrs-67]
+pre-cluster-threshold=0.20
+nms-iou-threshold=0.4
