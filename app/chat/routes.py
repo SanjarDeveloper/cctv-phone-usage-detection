@@ -106,6 +106,12 @@ def build_router(*, viewer, writer, get_assistant, get_identity) -> APIRouter:
         except ValueError as e:
             raise HTTPException(400, str(e))
 
+    @r.get("/api/assistant/progress/{request_id}")
+    def progress(request_id: str, p=Depends(viewer)):
+        """Stage of the caller's own in-flight request: understanding | retrieving | preparing (no facts)."""
+        a, acc = need_assistant(p)
+        return {"stage": a.progress(acc.username, request_id[:40])}
+
     @r.post("/api/assistant/cancel/{request_id}")
     def cancel(request_id: str, p=Depends(writer)):
         a, acc = need_assistant(p)

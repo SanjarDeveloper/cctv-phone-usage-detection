@@ -159,6 +159,12 @@ class Assistant:
         return {"name": p.name if configured else "rules", "ai": bool(getattr(p, "ai", False) and configured),
                 "provider_unconfigured": bool(getattr(p, "ai", False) and not configured)}
 
+    def _thread_pool(self):
+        if getattr(self, "_threads", None) is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._threads = ThreadPoolExecutor(max_workers=self.report_cap.limit, thread_name_prefix="report")
+        return self._threads
+
     def _pool(self):
         """assistant.isolate_reports (default on in production config): a spawned worker process pool."""
         if not self.cfg.get("isolate_reports", False):
@@ -579,10 +585,14 @@ class Assistant:
             a = simple("busy", t(MSG, "e_busy", lang), code="busy")
             return a, None
         args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
-        pool = self._pool()
-        loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(pool, execute_report, *args)        # pool None -> default thread pool
-        fut.add_done_callback(self.report_cap.release)                  # released when the JOB ends, not the wait
+        pool = self._pool() or self._thread_pool()
+        try:
+            job = pool.submit(execute_report, *args)                      # concurrent.futures.Future of the JOB itself
+        except Exception:
+            self.report_cap.release()
+            raise
+        job.add_done_callback(self.report_cap.release)                  # fires only when the job really ends
+        fut = asyncio.wrap_future(job)
         t1 = time.perf_counter()
         limit = float(self.cfg.get("report_timeout_s", 30))
         if deadline is not None:

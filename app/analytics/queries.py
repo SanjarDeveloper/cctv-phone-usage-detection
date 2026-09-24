@@ -431,9 +431,30 @@ class Reports:
             cs = self._sum([e for e in evs if e.camera == cam], period.windows)
             per[cam] = {"supported_s": cs["supported_s"], "incidents": cs["incidents"]}
         anyone = round(union_of(st["intervals"], period.windows), 1)
+        dedup = 0.0
+        if self.employees is not None:
+            # a person filter: that person's overlapping evidence on several cameras is ONE person's time
+            by: dict = {}
+            for e in evs:
+                v, basis = self._sup(e, period.windows)
+                if v is None or e.employee_id is None:
+                    continue
+                d = by.setdefault(e.employee_id, {"segs": [], "raw": 0.0, "other": 0.0})
+                if basis == "segments":
+                    d["segs"].append(e.segs)
+                    d["raw"] += v
+                else:
+                    d["other"] += v
+            total = 0.0
+            for d in by.values():
+                u = union_of(d["segs"], period.windows)
+                total += min(d["raw"], u) + d["other"]
+                dedup += max(0.0, d["raw"] - u)
+            st["supported_s"] = round(total, 1)
         out["result"] = {
             "supported_s": st["supported_s"], "incidents": st["incidents"], "per_camera": per,
             "anyone_using_s": anyone,     # elapsed time with >= 1 person using (segment-based incidents only)
+            "person_overlap_removed_s": round(dedup, 1),
             "completeness": {k: st[k] for k in ("exact", "total_only", "ambiguous", "missing", "interrupted", "live")},
             "coverage": self.coverage_brief(period, cameras)}
         self._limits(out, evs, period, review, st)

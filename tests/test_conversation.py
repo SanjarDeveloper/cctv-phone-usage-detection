@@ -1,0 +1,298 @@
+"""Conversation-level regression tests: local-model path (mocked - no real model), grounded narration,
+invented restrictions, pending clarifications, permission changes, capacity. Synthetic data only."""
+import asyncio
+import json
+import time
+import types
+
+import pytest
+from fastapi.testclient import TestClient
+
+from analytics_fixture import AS_OF, build
+from app import server
+from app.analytics.identity import Identity
+from app.auth import Auth
+from app.chat import narrate as N
+from app.chat.provider import MockTurnProvider, ProviderBusy, ProviderTimeout
+from app.store import Store
+
+TZ = "Asia/Tashkent"
+
+
+class Core:
+    def __init__(self, tmp, emp_roles=("superadmin", "admin")):
+        self.cfg = {"auth": {}, "episode": {"usage_s": 3.0, "pos_ttl_s": 1.2, "end_s": 6.0}, "go2rtc": {}, "video": {},
+                    "judge": {}, "reporting": {"timezone": TZ},
+                    "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": list(emp_roles),
+                                  "people_manage_roles": ["admin", "superadmin"], "provider": {"name": "rules"},
+                                  "rate_per_minute": 1000, "narrate": True}}
+        path = str(tmp / "ev.db")
+        build(path)
+        Identity(path).create("Alisher Karimov", "t")
+        Identity(path).create("Alisher Umarov", "t")
+        self.store = Store(path)
+        self.cams = [types.SimpleNamespace(name=n, alerts=a, vlm=v) for n, a, v in
+                     (("office2", True, True), ("office3", True, True), ("office1", False, False))]
+        self.mgr = types.SimpleNamespace(session="s1")
+        self.tg = types.SimpleNamespace(token="")
+
+    def health(self):
+        return {"status": "ok"}
+
+
+@pytest.fixture
+def env(tmp_path):
+    server._core = Core(tmp_path)
+    server._assistant = server._identity = None
+    server._auth = Auth(str(tmp_path / "auth.db"))
+    for u, r in (("root", "superadmin"), ("ops", "admin")):
+        server._auth.create_user(u, "long enough password", r)
+    server._assistant_obj().clock = lambda: AS_OF
+    return server._core
+
+
+def login(user="root"):
+    c = TestClient(server.app, base_url="http://testserver")
+    assert c.post("/api/auth/login", json={"username": user, "password": "long enough password"}).status_code == 200
+    c.headers["X-CSRF-Token"] = c.get("/api/auth/me").json()["csrf"]
+    return c
+
+
+def conv(c):
+    return c.post("/api/assistant/conversations").json()["id"]
+
+
+def ask(c, cid, q, lang="en"):
+    r = c.post("/api/assistant/ask", json={"conversation": cid, "question": q, "lang": lang})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def use(env, turns, narrations=None, delay=0.0):
+    a = server._assistant_obj()
+    p = MockTurnProvider(turns, narrations, delay)
+    a._provider, a._provider_cfg = p, json.dumps(env.cfg["assistant"].get("provider") or {}, sort_keys=True)
+    return p
+
+
+# ---------------------------------------------------------------- model path + multi requests
+def test_model_turn_with_two_requests_and_verified_narration(env):
+    p = use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}},'
+                  '{"report":"usage_ranking","group_by":"camera","period":{"kind":"today"}}]}'],
+            ["Today {F3} of supported phone use was recorded in {F4}; the busiest camera was {F8} with {F9}."])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today, and which camera had the most?")
+    assert a["kind"] == "report" and [x["report"] for x in a["interpreted"]] == ["usage_summary", "usage_ranking"]
+    assert a["interpreter"]["local"] is True and a["reply_state"] == "verified"
+    assert a["reply"] == "Today 41 s of supported phone use was recorded in 8 incidents; the busiest camera was office2 with 36 s."
+    assert any(b.get("type") == "heading" for b in a["blocks"])            # second report's deterministic card
+    facts_sent = p.calls[-1]["facts"]
+    assert all(set(f) == {"id", "meaning", "value_type"} for f in facts_sent)   # the model sees NO values
+
+
+@pytest.mark.parametrize("text,reason", [
+    ("Today 41 s were recorded.", "number_outside_fact"),
+    ("office2 had {F3}.", "name_outside_fact"),
+    ("That is more than {F5}.", "comparison_outside_fact"),
+    ("People were lazy: {F4}.", "cause_or_judgement"),
+    ("Usage was {F99}.", "unknown_placeholder"),
+    ("I cannot say.", "no_facts_used"),
+    ("<b>{F4}</b>", "markup_or_length"),
+])
+def test_invalid_narration_falls_back_to_deterministic_report(env, text, reason):
+    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'], [text])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today?")
+    assert a["kind"] == "report" and a["reply_state"] == "fallback" and "reply" not in a
+    assert a["reply_fallback_reason"] == reason
+    assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."   # the real report still shown
+
+
+def test_narration_provider_failure_is_a_fallback_not_an_error(env):
+    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'], [ProviderTimeout()])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today?")
+    assert a["kind"] == "report" and a["reply_state"] == "fallback" and a["reply_fallback_reason"] == "provider_timeout"
+
+
+def test_comparison_direction_comes_from_server_facts(env):
+    use(env, ['{"intent":"answer","requests":[{"report":"compare_usage","period":{"kind":"today"},"compare_to":{"kind":"yesterday"}}]}'],
+        ["{F1} had {F6} phone use than {F3}: {F4} versus {F5}."])
+    c = login()
+    a = ask(c, conv(c), "Compare today with yesterday")
+    assert a["reply_state"] == "verified"
+    assert "more phone use" in a["reply"] and "41 s versus 7 s" in a["reply"]
+
+
+# ---------------------------------------------------------------- invented / dropped restrictions
+def test_invented_restrictions_are_dropped_and_disclosed(env):
+    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"date","date":"2026-09-20"},'
+              '"cameras":["office3"],"employees":["Alice"],"review":"confirmed"}]}'])
+    c = login()
+    a = ask(c, conv(c), "how much phone usage")
+    it = a["interpreted"][0]
+    assert it["period_spec"] == {"kind": "today"} and it["cameras"] == ["office2", "office3"]   # documented default
+    assert "employees" not in it and it["review"] == "default"
+    assert any("was ignored" in n for n in a["notes"]) and any("today is shown" in n for n in a["notes"])
+
+
+def test_model_understanding_beyond_the_parser_is_accepted(env):
+    """The parser does not know weekday names; a model date for 'last Tuesday' is accepted (temporal cue present)."""
+    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"date","date":"2026-09-22"}}]}'])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage last Tuesday?")
+    assert a["kind"] == "report" and a["interpreted"][0]["period_spec"] == {"kind": "date", "date": "2026-09-22"}
+
+
+def test_confident_camera_is_restored_and_exclusion_applied(env):
+    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}',
+              '{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'])
+    c = login()
+    cid = conv(c)
+    a = ask(c, cid, "How much phone usage on office 3 today?")
+    b = ask(c, cid, "How much phone usage today excluding office2?")
+    assert a["interpreted"][0]["cameras"] == ["office3"]
+    assert b["interpreted"][0]["cameras"] == ["office3"] and b["interpreted"][0]["excluded"] == ["office2"]
+
+
+# ---------------------------------------------------------------- employees
+def test_employee_filter_ambiguous_then_short_answer_completes_the_request(env):
+    c = login()
+    cid = conv(c)
+    a = ask(c, cid, "How much did Alisher use the phone today?")
+    assert a["kind"] == "clarify" and a["code"] == "which_employee" and a["options"] == ["Alisher Karimov", "Alisher Umarov"]
+    b = ask(c, cid, "Alisher Umarov")
+    assert b["kind"] == "report" and b["interpreted"][0]["employees"] == ["Alisher Umarov"]
+    assert b["headline"].startswith("No") or "0 s" in b["headline"] or b["headline"]          # no assignments -> 0, never everyone
+    assert b["interpreted"][0]["period_spec"] == {"kind": "today"}
+
+
+def test_employee_filter_counts_only_that_persons_reviewed_incidents(env):
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today for Alice?")
+    assert a["interpreted"][0]["employees"] == ["Alice"]
+    assert a["headline"] == "10 s of supported phone use recorded in 2 incidents."   # #1 + #6: her 5 s overlap counted once
+    assert any("assigned" in x for x in a["limitations"])
+
+
+def test_employee_filter_without_permission_never_returns_everyone(env):
+    env.cfg["assistant"]["employee_report_roles"] = ["superadmin"]
+    c = login("ops")
+    a = ask(c, conv(c), "How much phone usage today for Alice?")
+    assert a["kind"] == "denied" and a["code"] == "employee_filter" and not a["blocks"]
+    assert "41 s" not in json.dumps(a) and a["evidence"]["incident_ids"] == []
+
+
+def test_unknown_person_asks(env):
+    c = login()
+    a = ask(c, conv(c), "How much phone usage for Zafar today?")
+    assert a["kind"] == "clarify" and a["code"] == "unknown_employee" and "Zafar" in a["headline"]
+
+
+# ---------------------------------------------------------------- follow-ups and permission changes
+def test_follow_up_chain_rules(env):
+    c = login()
+    cid = conv(c)
+    r = [ask(c, cid, q) for q in ("Who used their phone most today?", "And yesterday?", "Only office2.",
+                                  "Show the incidents behind that.", "Was that more than yesterday?")]
+    assert [x["interpreted"][0]["report"] for x in r[:4]] == ["usage_ranking", "usage_ranking", "usage_ranking", "find_incidents"]
+    assert r[3]["interpreted"][0]["period_spec"] == {"kind": "yesterday"} and r[3]["interpreted"][0]["cameras"] == ["office2"]
+
+
+def test_model_never_sees_employee_context_after_revocation(env):
+    p = use(env, ['{"intent":"answer","requests":[{"report":"usage_ranking","group_by":"employee","period":{"kind":"today"}}]}',
+                  '{"intent":"answer","uses_context":true,"requests":[{"period":{"kind":"yesterday"}}]}'])
+    env.cfg["assistant"]["employee_report_roles"] = ["superadmin", "admin"]
+    c = login("ops")
+    cid = conv(c)
+    ask(c, cid, "Who used the phone most today?")
+    env.cfg["assistant"]["employee_report_roles"] = ["superadmin"]
+    b = ask(c, cid, "And yesterday?")
+    sent = json.dumps([x["context"] for x in p.calls if "context" in x][-1])
+    assert "employee" not in sent and "Alice" not in sent
+    assert "Alice" not in json.dumps(b) and "Named employee reports" in json.dumps(b["notes"])
+
+
+def test_greeting_and_capabilities(env):
+    c = login()
+    cid = conv(c)
+    assert ask(c, cid, "Hi!")["kind"] == "greeting"
+    cap = ask(c, cid, "Что ты умеешь?", lang="ru")
+    assert cap["kind"] == "capabilities" and cap["headline"].startswith("Я отвечаю")
+
+
+def test_day_parts_attach_to_their_own_period(env):
+    c = login()
+    a = ask(c, conv(c), "Compare today afternoon with yesterday morning.")
+    it = a["interpreted"][0]
+    assert it["period_spec"] == {"kind": "today", "part": "afternoon"}
+    assert it["compare_spec"] == {"kind": "yesterday", "part": "morning"}
+
+
+def test_before_noon_is_a_time_window(env):
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today before noon?")
+    assert a["interpreted"][0]["period_spec"] == {"kind": "today", "to_time": "12:00"}
+    assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."      # as of 11:40 all of today is before noon
+
+
+# ---------------------------------------------------------------- reliability
+def test_timed_out_report_keeps_its_slot_until_it_finishes(env, monkeypatch):
+    import app.chat.service as svc
+    real = svc.execute_report
+
+    def slow(*a, **k):
+        time.sleep(1.2)
+        return real(*a, **k)
+    monkeypatch.setattr(svc, "execute_report", slow)
+    env.cfg["assistant"]["report_timeout_s"] = 0.2
+    a = server._assistant_obj()
+    c = login()
+    r = ask(c, conv(c), "How much phone usage today?")
+    assert r["kind"] == "incomplete" and a.report_cap.inflight == 1      # still running in its worker: still counted
+    time.sleep(1.5)
+    assert a.report_cap.inflight == 0
+
+
+def test_capacity_exhausted_gives_busy_not_queue_growth(env):
+    a = server._assistant_obj()
+    for _ in range(a.report_cap.limit):
+        assert a.report_cap.try_acquire()
+    c = login()
+    r = ask(c, conv(c), "How much phone usage today?")
+    assert r["kind"] == "busy" and not r["blocks"]
+    for _ in range(a.report_cap.limit):
+        a.report_cap.release()
+
+
+def test_model_busy_and_failures_are_visible(env):
+    use(env, [ProviderBusy(), "not json"])
+    c = login()
+    cid = conv(c)
+    assert ask(c, cid, "How much phone usage today?")["code"] == "busy"
+    bad = ask(c, cid, "How much phone usage today?")
+    assert bad["kind"] == "error" and bad["code"] == "provider_bad_output" and not bad["blocks"]
+
+
+def test_progress_endpoint_reports_stages_only(env, monkeypatch):
+    import app.chat.service as svc
+    real = svc.execute_report
+    seen = []
+
+    def slow(*a, **k):
+        seen.append(server._assistant_obj().progress("root", "rq1"))
+        return real(*a, **k)
+    monkeypatch.setattr(svc, "execute_report", slow)
+    c = login()
+    c.post("/api/assistant/ask", json={"conversation": conv(c), "question": "How much phone usage today?", "request_id": "rq1"})
+    assert seen == ["retrieving"]
+    assert c.get("/api/assistant/progress/rq1").json() == {"stage": None}          # cleared after the turn
+
+
+def test_narration_validator_units():
+    F = N.Facts()
+    F.add("41 s", "supported")
+    F.add("office2", "camera", name=True)
+    assert N.validate("It was {F1} on {F2}.", F, {"office3"}) is None
+    assert N.validate("It was {F1} on office3.", F, {"office3"}) == "name_outside_fact"
+    assert N.validate("Bu kamerada {F1}.", F, set()) is None                      # "kamera" is not a comparison

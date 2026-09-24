@@ -118,21 +118,21 @@ def validate(text: str, facts: Facts, forbidden_literals: set) -> str | None:
     known = facts.values()
     if any(i not in known for i in ids):
         return "unknown_placeholder"
-    if facts.items and not ids:
-        return "no_facts_used"
     bare = PLACEHOLDER.sub(" ", text)
-    if re.search(r"\d", bare):
-        return "number_outside_fact"
     low = bare.lower()
-    for lit in forbidden_literals | facts.names:
+    for lit in forbidden_literals | facts.names:          # names first: "office2" is a name, not just a number
         if lit and len(lit) >= 3 and lit.lower() in low:
             return "name_outside_fact"
+    if re.search(r"\d", bare):
+        return "number_outside_fact"
     if re.search(COMPARATIVE, low):
         return "comparison_outside_fact"
     if re.search(CAUSAL_JUDGEMENT, low):
         return "cause_or_judgement"
     if re.search(r"\{[^}]*\}", bare):
         return "malformed_placeholder"
+    if facts.items and not ids:
+        return "no_facts_used"
     return None
 
 

@@ -302,6 +302,10 @@ LIMIT = {
         "en": "Employee totals use only incidents that a person reviewed and assigned; unassigned time is shown separately.",
         "ru": "Итоги по сотрудникам учитывают только проверенные и назначенные вручную инциденты; неназначенное время показано отдельно.",
         "uz": "Xodimlar bo'yicha jami faqat inson tekshirib biriktirgan hodisalardan olinadi; biriktirilmagan vaqt alohida ko'rsatilgan."},
+    "employee_filter_assigned_only": {
+        "en": "Only incidents that a reviewer assigned to this person are counted; unassigned usage is never attributed to anyone, and overlapping time of the same person on several cameras counts once.",
+        "ru": "Учитываются только инциденты, которые проверяющий назначил этому сотруднику; неназначенное использование никому не приписывается, а одновременное время одного человека на нескольких камерах учитывается один раз.",
+        "uz": "Faqat tekshiruvchi shu xodimga biriktirgan hodisalar hisoblanadi; biriktirilmagan foydalanish hech kimga yozilmaydi, bir kishining bir nechta kameradagi bir vaqtdagi vaqti bir marta hisoblanadi."},
     "trend_unallocated": {
         "en": "{n} older incident(s) could not be placed in a time bucket and are not in the chart.",
         "ru": "Старые инциденты ({n}) нельзя отнести к интервалу, поэтому их нет на графике.",
