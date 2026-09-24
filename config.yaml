@@ -68,7 +68,7 @@ watchdog:
 
 # HTTPS address of the console (Tailscale Funnel). Enables the Telegram Mini App button; the session cookie
 # is Secure + SameSite=None on this host so the console also works inside Telegram Desktop/Web.
-public_url: "https://egox.tail34e713.ts.net"
+public_url: ""                  # set at runtime from data/tunnel_url (Cloudflare quick tunnel, numenor-tunnel.service)
 
 alerting:
   max_alerts_per_hour: 60      # overload threshold: beyond it alerts are stored as "suppressed" + one notice/hour

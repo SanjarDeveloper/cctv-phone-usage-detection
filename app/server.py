@@ -569,7 +569,8 @@ async def stream_mse(sock: WebSocket, camera: str):
     api = _core.cfg["go2rtc"].get("api", "http://127.0.0.1:1984").rstrip("/")
     stream = cam.stream if not _core.cfg["video"].get("publish_annotated", False) else cam.out_stream
     # remote viewers get a lighter go2rtc transcode (e.g. "<stream>_720": 720p H.264 via NVENC, on demand)
-    stream += _core.cfg["video"].get("remote_stream_suffix", "") or ""
+    if sock.query_params.get("q") != "orig":   # H.265-capable browsers ask for the untouched camera stream
+        stream += _core.cfg["video"].get("remote_stream_suffix", "") or ""
     url = api.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/api/ws?src=" + stream
     try:
         async with websockets.connect(url, max_size=None, open_timeout=10) as up:
