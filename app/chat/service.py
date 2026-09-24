@@ -16,7 +16,7 @@ import time
 from collections import deque
 
 from app.analytics.periods import local_day
-from app.analytics.queries import Access, Reports, Snapshot
+from app.analytics.queries import Access, Reports, Snapshot, TooLarge
 from app.chat import policy, responses
 from app.chat.provider import Cancelled, ProviderError, RulesProvider, build as build_provider
 from app.chat.responses import MSG, SUGGESTIONS, render, simple, t
@@ -78,6 +78,18 @@ def execute_report(db_path, as_of, session, access, cams_cfg, tz, spec, periods)
         if rep == "monitoring_coverage":
             return R.get_monitoring_coverage(P, cameras=spec.get("cameras"))
         raise ValueError("unsupported report")
+
+
+def answer_scope(out: dict, spec: dict) -> dict:
+    """What a rendered answer reveals, saved with it so history can be re-authorised later."""
+    employee = bool(out.get("ranking", {}).get("group_by") == "employee" and not out.get("denied")
+                    and not out.get("insufficient_identity")) or "employee" in (out.get("incident") or {})
+    cams = list((out.get("cameras") or {}).get("included") or [])
+    if out.get("incident", {}).get("camera"):
+        cams.append(out["incident"]["camera"])
+    if out.get("_fallback"):
+        cams += (out["_fallback"].get("cameras") or {}).get("included") or []
+    return {"employee": employee, "cameras": sorted(set(cams)), "report": spec.get("report")}
 
 
 class Assistant:
@@ -182,17 +194,44 @@ class Assistant:
                 db.close()
         return {"id": cid, "title": None, "created_at": now, "updated_at": now}
 
-    def get_conversation(self, owner: str, conv_id: str) -> dict | None:
+    DATALESS = ("out_of_scope", "error", "metric_help")      # answers that never carry incident/employee data
+
+    @staticmethod
+    def visible(scope: dict | None, kind: str | None, access: Access) -> str | None:
+        """None if the saved answer may be shown to `access` NOW, else the reason it is withheld."""
+        if scope is None:                                       # saved before scope tracking: be conservative
+            return None if kind in Assistant.DATALESS else "legacy_unscoped"
+        if scope.get("employee") and not access.employee_reports:
+            return "permission_revoked"
+        if set(scope.get("cameras") or []) - set(access.cameras):
+            return "permission_revoked"
+        return None
+
+    def get_conversation(self, owner: str, conv_id: str, access: Access | None = None, lang: str = "en") -> dict | None:
+        """History under CURRENT permissions: an answer whose saved scope is no longer allowed is replaced
+        server-side by a withheld notice (no headline, blocks, evidence or ids reach the client)."""
         db = self._adb()
         try:
             c = self._conv(db, conv_id, owner)
             if not c:
                 return None
-            msgs = db.execute("SELECT id, role, created_at, text, answer FROM messages WHERE conversation=? "
+            msgs = db.execute("SELECT id, role, created_at, text, answer, scope FROM messages WHERE conversation=? "
                               "ORDER BY id", (conv_id,)).fetchall()
-            return {"id": c["id"], "title": c["title"], "messages": [
-                {"id": m["id"], "role": m["role"], "created_at": m["created_at"], "text": m["text"],
-                 "answer": json.loads(m["answer"]) if m["answer"] else None} for m in msgs]}
+            out = []
+            for m in msgs:
+                if m["role"] == "user":
+                    out.append({"id": m["id"], "role": "user", "created_at": m["created_at"], "text": m["text"]})
+                    continue
+                ans = json.loads(m["answer"]) if m["answer"] else None
+                scope = json.loads(m["scope"]) if m["scope"] else None
+                why = self.visible(scope, (ans or {}).get("kind"), access) if access is not None else "legacy_unscoped"
+                if why:
+                    ans = simple("withheld", t(MSG, "w_" + why, lang if lang in responses.LANGS else "en"), code=why)
+                elif ans is not None:
+                    ans.pop("_scope", None)
+                out.append({"id": m["id"], "role": "assistant", "created_at": m["created_at"], "text": None,
+                            "answer": ans})
+            return {"id": c["id"], "title": c["title"], "messages": out}
         finally:
             db.close()
 
@@ -209,7 +248,7 @@ class Assistant:
             finally:
                 db.close()
 
-    def _save(self, owner, conv_id, question, answer, context):
+    def _save(self, owner, conv_id, question, answer, context, scope=None):
         now = time.time()
         with self._lock:
             db = self._adb()
@@ -220,8 +259,9 @@ class Assistant:
                         return
                     db.execute("INSERT INTO messages(conversation, role, created_at, text) VALUES (?,?,?,?)",
                                (conv_id, "user", now, question))
-                    db.execute("INSERT INTO messages(conversation, role, created_at, text, answer) VALUES (?,?,?,?,?)",
-                               (conv_id, "assistant", now, answer.get("headline", "")[:500], json.dumps(answer)))
+                    db.execute("INSERT INTO messages(conversation, role, created_at, text, answer, scope) "
+                               "VALUES (?,?,?,?,?,?)", (conv_id, "assistant", now, None, json.dumps(answer),
+                                                        json.dumps(scope or {"employee": False, "cameras": []})))
                     db.execute("UPDATE conversations SET updated_at=?, title=COALESCE(title, ?), context=? WHERE id=?",
                                (now, question[:80], json.dumps(context) if context is not None else c["context"], conv_id))
                     db.execute("DELETE FROM messages WHERE conversation=? AND id NOT IN (SELECT id FROM messages "
@@ -326,10 +366,17 @@ class Assistant:
                 p = self.provider
                 if getattr(p, "ai", False) and not getattr(p, "configured", True):
                     p = RulesProvider()               # never pretend: the answer is labelled "basic matching"
+                today = local_day(self.clock(), self.rcfg.get("timezone", "Asia/Tashkent"))
                 interp, usage = await p.interpret(
-                    question, cameras=list(access.cameras), context=context,
-                    today=local_day(self.clock(), self.rcfg.get("timezone", "Asia/Tashkent")), lang=lang, cancel=cancel)
+                    question, cameras=list(access.cameras), context=context, today=today, lang=lang, cancel=cancel)
                 interpreter = p.name
+                if getattr(p, "ai", False):
+                    # a model may paraphrase; it may not drop, widen or invent explicit constraints
+                    from datetime import date as _d
+                    from app.chat.constraints import extract
+                    code = policy.constraint_conflict(interp, extract(question, list(access.cameras), _d.fromisoformat(today)))
+                    if code:
+                        interp = Interpretation(intent="clarify", clarify=code)
             if cancel.is_set():
                 raise Cancelled()
             answer, new_ctx, outcome, rep_name = await self._execute(interp, context, access, lang, cancel)
@@ -357,8 +404,9 @@ class Assistant:
             spec=json.dumps(new_ctx)[:2000] if new_ctx else None, outcome=outcome, latency_ms=ms,
             provider_ms=usage.ms if usage else None, tokens_in=usage.tokens_in if usage else None,
             tokens_out=usage.tokens_out if usage else None)
+        scope = answer.pop("_scope", None) or {"employee": False, "cameras": []}
         await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer,
-                                new_ctx if outcome == "ok" else None)
+                                new_ctx if outcome == "ok" else None, scope)
         return answer
 
     async def _execute(self, interp: Interpretation, context, access: Access, lang: str, cancel):
@@ -380,7 +428,9 @@ class Assistant:
             return a, None, "ok", "metric_definition"
         if plan.kind == "clarify":
             kw = {"cams": ", ".join(access.cameras)} if plan.code == "which_camera" else {}
-            return simple("clarify", t(MSG, "c_" + plan.code, lang, **kw), code=plan.code), None, "clarify", None
+            a = simple("clarify", t(MSG, "c_" + plan.code, lang, **kw), code=plan.code)
+            a["_scope"] = {"employee": False, "cameras": list(access.cameras) if kw else []}
+            return a, None, "clarify", None
         if plan.kind == "denied":
             fb = policy.plan(Interpretation(intent="report", report=ReportSpec(**plan.fallback)), None, access,
                              as_of=as_of, tz=tz, day_parts=rc.get("day_parts"), work=rc.get("work_schedule"))
@@ -400,10 +450,18 @@ class Assistant:
             args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
             pool = self._pool()
             t1 = time.perf_counter()
-            if pool is None:
-                out = await asyncio.to_thread(execute_report, *args)
-            else:
-                out = await asyncio.get_running_loop().run_in_executor(pool, execute_report, *args)
+            try:
+                job = (asyncio.to_thread(execute_report, *args) if pool is None
+                       else asyncio.get_running_loop().run_in_executor(pool, execute_report, *args))
+                out = await asyncio.wait_for(job, timeout=float(self.cfg.get("report_timeout_s", 30)))
+            except asyncio.TimeoutError:
+                a = simple("incomplete", t(MSG, "e_report_timeout", lang), code="report_timeout")
+                a["_scope"] = {"employee": False, "cameras": []}
+                return a, None, "incomplete", spec["report"]
+            except TooLarge as e:
+                a = simple("incomplete", t(MSG, "e_too_large", lang, n=e.n, limit=e.limit), code="too_large")
+                a["_scope"] = {"employee": False, "cameras": []}
+                return a, None, "incomplete", spec["report"]
             self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
         if cancel.is_set():
             raise Cancelled()
@@ -415,4 +473,5 @@ class Assistant:
             answer["evidence"] = fb["evidence"]
         if plan.declined_unrelated:
             answer["notes"].append(t(MSG, "declined_part", lang))
+        answer["_scope"] = answer_scope(out, spec)
         return answer, spec, "ok", spec["report"]

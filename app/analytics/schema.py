@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS assignments (
 );
 CREATE INDEX IF NOT EXISTS ix_asg_event ON assignments(event_id, superseded_by);
 CREATE INDEX IF NOT EXISTS ix_events_episode ON events(episode);
+CREATE INDEX IF NOT EXISTS ix_events_ended ON events(ended_at);
 """
 
 EVENT_COLUMNS = (("use_status", "TEXT"), ("session", "TEXT"))
@@ -130,4 +131,7 @@ def migrate_main(db: sqlite3.Connection):
 
 def migrate_assistant(db: sqlite3.Connection):
     db.executescript(ASSISTANT)
+    cols = [r[1] for r in db.execute("PRAGMA table_info(messages)")]
+    if "scope" not in cols:            # json: what an answer reveals (employee data, cameras); NULL = legacy
+        db.execute("ALTER TABLE messages ADD COLUMN scope TEXT")
     db.commit()

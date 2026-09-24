@@ -79,9 +79,9 @@ def build_router(*, viewer, writer, get_assistant, get_identity) -> APIRouter:
         return a.create_conversation(acc.username)
 
     @r.get("/api/assistant/conversations/{cid}")
-    def conversation(cid: str, p=Depends(viewer)):
+    def conversation(cid: str, lang: str = "en", p=Depends(viewer)):
         a, acc = need_assistant(p)
-        c = a.get_conversation(acc.username, cid)
+        c = a.get_conversation(acc.username, cid, acc, lang[:5])
         if c is None:
             raise HTTPException(404, "conversation not found")
         return c

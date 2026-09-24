@@ -200,6 +200,26 @@ MSG = {
         "en": "I couldn’t interpret that reliably. Please rephrase it or use a suggested question.",
         "ru": "Не удалось надёжно разобрать вопрос. Переформулируйте его или выберите предложенный вопрос.",
         "uz": "Savolni ishonchli tushunib bo'lmadi. Boshqacha yozing yoki taklif etilgan savolni tanlang."},
+    "w_permission_revoked": {
+        "en": "This earlier answer is hidden because your current access no longer covers it. Ask again to see what you may view now.",
+        "ru": "Этот прежний ответ скрыт: ваш текущий доступ его больше не охватывает. Задайте вопрос снова, чтобы увидеть доступные данные.",
+        "uz": "Bu avvalgi javob yashirildi: joriy ruxsatingiz endi uni qamramaydi. Hozir ko'rishingiz mumkin bo'lgan ma'lumotni ko'rish uchun qaytadan so'rang."},
+    "w_legacy_unscoped": {
+        "en": "This earlier answer was saved before access checks were recorded, so it is hidden. Ask again to see current results.",
+        "ru": "Этот прежний ответ сохранён до того, как стали записываться проверки доступа, поэтому он скрыт. Задайте вопрос снова.",
+        "uz": "Bu avvalgi javob ruxsat tekshiruvlari yozilishidan oldin saqlangan, shuning uchun yashirildi. Qaytadan so'rang."},
+    "e_too_large": {
+        "en": "This period contains too many records to answer completely ({n} > {limit}). No partial total is shown; choose a shorter period or fewer cameras.",
+        "ru": "В этом периоде слишком много записей для полного ответа ({n} > {limit}). Частичный итог не показывается; выберите период короче или меньше камер.",
+        "uz": "Bu davrda to'liq javob berish uchun yozuvlar juda ko'p ({n} > {limit}). Qisman jami ko'rsatilmaydi; qisqaroq davr yoki kamroq kamera tanlang."},
+    "e_report_timeout": {
+        "en": "This report took too long to calculate completely, so no partial numbers are shown. Try a shorter period or fewer cameras.",
+        "ru": "Расчёт этого отчёта занял слишком много времени, поэтому частичные числа не показываются. Выберите период короче или меньше камер.",
+        "uz": "Bu hisobotni to'liq hisoblash juda uzoq davom etdi, shuning uchun qisman raqamlar ko'rsatilmaydi. Qisqaroq davr yoki kamroq kamera tanlang."},
+    "e_busy": {
+        "en": "The assistant is busy right now. Please try again in a moment.",
+        "ru": "Ассистент сейчас занят. Попробуйте ещё раз через минуту.",
+        "uz": "Yordamchi hozir band. Birozdan keyin qaytadan urinib ko'ring."},
     "e_cancelled": {"en": "Cancelled.", "ru": "Отменено.", "uz": "Bekor qilindi."},
     "e_rate_limited": {
         "en": "Too many questions in a short time. Please wait a minute.",
@@ -656,7 +676,13 @@ def _incidents(r, lang, out):
 def _trend(r, lang, out):
     w, res = W[lang], r["result"]
     ser = res["series"]
-    lab = (lambda b: f"{int(b):02d}:00") if res["bucket"] == "hour" else (lambda b: fmt_date(b, r["timezone"], lang))
+    multi = len({str(x["bucket"])[:10] for x in ser}) > 1
+    if res["bucket"] == "hour_of_day":
+        lab = lambda b: f"{int(b):02d}:00"                                      # noqa: E731
+    elif res["bucket"] == "hour":
+        lab = (lambda b: f"{fmt_date(b[:10], r['timezone'], lang)} {b[11:]}") if multi else (lambda b: b[11:])  # noqa: E731
+    else:
+        lab = lambda b: fmt_date(b, r["timezone"], lang)                         # noqa: E731
     peak = max(ser, key=lambda x: (x["supported_s"], -ser.index(x))) if ser else None
     if not peak or peak["supported_s"] == 0:
         out["headline"] = {"en": "No supported phone use recorded in this period.",
