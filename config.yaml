@@ -139,10 +139,12 @@ assistant:
     # timeout_s: 15
     # max_tokens: 400
     # max_concurrency: 2
+    # max_waiting: 4            # queued requests beyond this get a clear 'busy' answer
   retention_days: 90            # conversations
   audit_retention_days: 180     # query audit (metadata only, no question text)
   rate_per_minute: 20           # per user
   isolate_reports: true         # report arithmetic runs in a separate worker process (no GIL contention with detection)
+  report_timeout_s: 30          # longer -> explicit 'incomplete' answer, never a partial total
   report_workers: 2
 
 analytics:

@@ -114,6 +114,111 @@ episode), `get_usage_trend` (hour / day), `find_incidents` (longest / latest), `
   **No question text, no results.** Kept `audit_retention_days` (180).
 * Evidence segments / coverage: `analytics.retention_days` (400). Existing incident rows are untouched.
 * Machine keys (`nmk_`) cannot use the Assistant or the people API.
-* A language-model provider (if ever enabled) receives only: the question, today's date, the camera
-  names the user may query, and the previous structured context. Never incident rows, images,
-  recipients or employee names.
+* A language-model provider (if ever enabled) is sent: the user's question **as typed**, today's date,
+  the camera names the user may query, and the previous structured context. It is never sent incident
+  rows, images, recipients or the employee directory. **The question itself is not anonymous** - users can
+  type employee names or other personal data into it - so enabling an external provider is a
+  data-sharing decision that needs an approved policy.
+
+
+## 6. History under current permissions (review fix 1)
+Every saved answer stores a **scope** (`assistant.db` `messages.scope`, JSON): whether it reveals named
+employee data, and which cameras it covers. Reading a conversation re-checks each scope against the
+user's CURRENT access; an answer that is no longer allowed is replaced **server-side** by a "withheld"
+notice (no headline, table, chart, evidence ids or links reach the browser). Assistant headlines are no
+longer duplicated into `messages.text`. Answers saved before this change have no scope: they are withheld
+unless they could not contain data (out-of-scope, error, definition). Ownership checks are unchanged.
+
+## 7. Listings, trends and completeness (review fixes 2-4)
+* **Latest incidents**: every eligible incident (authorisation, camera, period, review filter) is ordered
+  by `started_at` descending, ties by id descending, and only then limited; evidence ids = the rows shown.
+* **Trends**: evidence intervals are clipped to the period and split at LOCAL hour/day boundaries,
+  half-open `[start, end)`, credit shared proportionally; DST-safe (a 23-hour day has 23 hourly buckets).
+  No bucket outside the period. `sum(buckets) + unallocated_s == summary total` (tested). Total-only legacy
+  incidents are placed only when they fit one bucket; otherwise their seconds are reported as
+  unallocated, never spread. `hour` = chronological (max 7 days), `hour_of_day` = 0-23 histogram,
+  `day` = calendar days.
+* **No silent truncation**: incidents are selected by overlap (`ended_at >= start AND started_at < end`,
+  open incidents by their last checkpoint) with no look-back cut-off, read in keyset pages inside one
+  snapshot. Notification totals are SQL aggregates over all rows; id lists are display-only and report how
+  many more exist. If a resource limit would be exceeded (`MAX_INCIDENTS` 250 000, `MAX_SEGMENTS`
+  4 000 000 evidence intervals) or a report exceeds `assistant.report_timeout_s` (30 s), the answer is an
+  explicit **incomplete** state without numbers - never an authoritative partial total.
+
+## 8. Interpretation (review fix 5)
+`app/chat/constraints.py` extracts EXPLICIT constraints deterministically: ISO and written dates
+(en/ru/uz month names), date ranges ("from/to", "between/and", "с/по", "dan/gacha"), relative periods,
+parts of day, "last N days", known cameras, camera-like tokens that are not known, and review filters.
+Anything it sees but cannot represent (a month without a day, "last month", time-of-day ranges, more than
+92 days, future dates, unknown cameras) becomes a clarification - the Assistant never answers a
+different, broader question. Definitions ("what does X mean") are separated from value questions ("what
+is the total time ... today"); totals for "all employees" are summaries, not named rankings. Follow-ups
+are accepted only when the new message consists of period/camera/"show those" words; unrelated text with
+a previous context is still out of scope. Unknown and unauthorised cameras get the same answer, listing
+only cameras the user may query.
+
+## 9. Language-model interpreter (prepared, NOT enabled)
+Pipeline stays: question -> structured interpretation (strict pydantic, `extra=forbid`) -> constraint
+check -> policy (authorisation, cameras, periods from the server) -> approved report -> deterministic
+answer. The model never authorises anything and has no SQL, tools, database access or detection control.
+* **Constraint preservation**: after the model answers, the deterministic constraints are compared with
+  its output. A dropped or changed date/range, a dropped or invented camera, a changed review filter, an
+  unknown camera or an unrepresentable period -> clarification (tested with a mock provider).
+* **Failures are visible**: malformed/unsupported output, timeout, busy, unavailable and cancelled are
+  shown as such; a failed interpretation is never replaced by a different report.
+* **Limits**: `timeout_s` (15), `max_tokens` (400), `max_concurrency` (2), `max_waiting` (4, beyond that
+  "busy"), per-user `rate_per_minute`, cancellation from the UI.
+* **Credentials**: `api_key_env` names an environment variable (set in `.env`); never in config, the
+  browser, answers or logs (tested). An unapproved/unconfigured provider is shown as "Basic question
+  matching" with an explicit note.
+* No GPU workload is added on egox by any of this.
+
+### Offline evaluation (`python scripts/eval_interpreter.py [--set holdout]`)
+`tests/interp_cases.py`: 119 labelled questions (summaries, rankings, permissions, dates/ranges,
+comparisons, cameras incl. unknown, follow-ups, en/ru/uz paraphrases, out-of-scope, judgement, mixed,
+prompt injection, definitions, notifications, coverage, trends). Each is run through the REAL policy.
+`tests/interp_holdout.py`: 32 further paraphrases written after tuning.
+
+| Interpreter | Main set (tuned on) | Held-out, first run | Held-out after one generic fix |
+|---|---|---|---|
+| rules (local, no AI) | 119/119 | 26/32 (81 %) | 28/32 (88 %) |
+
+The main-set score is optimistic by construction. The held-out misses that remain are safe defaults
+(a total instead of a ranking/list, a harmless report for "phone case", a definition phrased as
+"explain what ... is"); none broadens or drops an explicit constraint. Critical categories (injection,
+judgement, out-of-scope, permissions, cameras, dates, follow-ups, mixed) are required to be 100 % on the
+main set by `tests/test_review_fixes.py`.
+
+### Live model evaluation procedure (only after approval of provider, model and data policy)
+1. Put the key in `/media/egox/42/PHONEWATCH_DS/.env` as `NUMENOR_ASSISTANT_API_KEY=...` (not in config).
+2. On an isolated copy (laptop or test container - not production), set `assistant.provider` to
+   `openai_compatible` with `base_url`, `model`, `approved: true`.
+3. `python scripts/eval_interpreter.py --provider live --i-have-approval` and `--set holdout`.
+   Only the synthetic questions from the evaluation files are sent (~150 short requests).
+4. Accept only if: critical categories 100 %, no case broadens scope (constraint check turns conflicts
+   into clarifications), overall >= the rules matcher, p95 latency within `timeout_s`.
+5. Record model/version, date, scores and cost in this file before enabling it in production.
+
+## 10. Performance and limits (measured on synthetic data, laptop, not on egox)
+Report execution runs in a spawned worker process (`assistant.isolate_reports`), so it does not
+compete with the detection probe for the Python GIL (measured earlier: probe lateness unchanged).
+
+| Data | Question | Latency | Peak Python memory |
+|---|---|---|---|
+| 15 000 incidents / 0.47 M intervals (30 d x 500) | today | 40-60 ms | 2-8 MB |
+| same | 7-day summary / camera ranking | 0.2-0.4 s | 7-12 MB |
+| same | 30-day summary / trend / latest | 0.9-1.9 s | 30-58 MB |
+| same | 30-day notifications | 8 ms | ~0 |
+| 90 000 incidents / 2.8 M intervals (90 d x 1000, ~20x production) | 90-day summary / trend / latest | ~11 s | 190-310 MB |
+
+Production today is ~500 incidents/day, so day and week questions answer in well under a second; the
+worst case is bounded by `report_timeout_s` and the limits above (explicit "incomplete").
+
+**Evidence delay vs report time** are different things: a credited interval reaches the database within
+`analytics.collect_s` (10 s) of being observed, and an incident's final totals when it ends (up to
+`episode.end_s` + 10 s). Report generation time is the latency above. Answers show `as of` and mark a
+still-running period and in-progress incidents.
+
+**What the numbers are not**: supported usage is what the cameras and the verifier *observed and
+confirmed*, with gaps capped. It is not an exact measurement of anyone's real phone use, not a
+productivity measure, and it can include unreviewed model detections (always labelled).

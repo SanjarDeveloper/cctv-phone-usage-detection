@@ -111,3 +111,15 @@ Until then the Assistant uses the local rules matcher and is labelled "Basic que
 **Dev / review server (synthetic data only, 127.0.0.1)**: `python scripts/dev_assistant.py --port 8031`,
 then open `http://127.0.0.1:8031/dev/login/root` (superadmin) or `/dev/login/ops` (admin).
 Benchmarks: `python scripts/bench_analytics.py`, `python scripts/bench_gil.py [--proc]`.
+
+
+### Assistant review fixes (branch `assistant-fixes`) — migration notes
+* `assistant.db`: new nullable column `messages.scope` (added automatically at start). Answers saved by
+  the previous version have `scope = NULL` and are shown as "withheld (saved before access checks)"
+  until asked again - deliberately conservative. Assistant `messages.text` is no longer written.
+* Main DB: new index `ix_events_ended` on `events(ended_at)` (created at start, additive; a few seconds on
+  the current DB size).
+* Config (optional, defaults shown): `assistant.report_timeout_s: 30`; provider `max_waiting: 4`.
+* Rollback compatibility: the previous code ignores `messages.scope` and the new index, so restoring the
+  code tarball is enough; answers saved by the new code render in the old UI unchanged.
+* Deploy = the same procedure as above (backup code + `pre_*` DB copy, extract, `docker restart phonewatch-ds`).
