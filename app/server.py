@@ -68,14 +68,26 @@ def _auth_cfg() -> dict:
     return (_core.cfg.get("auth", {}) if _core else {}) or {}
 
 
+def _public_host() -> str:
+    u = (_core.cfg.get("public_url", "") if _core else "") or ""
+    return urlparse(u).netloc if u.startswith("https://") else ""
+
+
+def _via_public(req) -> bool:
+    """Request came in through the HTTPS public address (Tailscale Funnel proxies it to localhost)."""
+    ph = _public_host()
+    peer = req.client.host if req.client else ""
+    return bool(ph) and req.headers.get("host", "") == ph and peer in ("127.0.0.1", "::1")
+
+
 def _is_https(req) -> bool:
-    if req.url.scheme == "https":
+    if req.url.scheme == "https" or _via_public(req):
         return True
     return bool(_auth_cfg().get("trust_proxy", False)) and req.headers.get("x-forwarded-proto", "") == "https"
 
 
 def _client_ip(req) -> str:
-    if _auth_cfg().get("trust_proxy", False) and req.headers.get("x-forwarded-for"):
+    if (_via_public(req) or _auth_cfg().get("trust_proxy", False)) and req.headers.get("x-forwarded-for"):
         return req.headers["x-forwarded-for"].split(",")[0].strip()
     return req.client.host if req.client else ""
 
@@ -145,9 +157,12 @@ def admin(req: Request) -> Principal:
 
 
 def _page(name: str) -> HTMLResponse:
+    # framing is allowed ONLY for Telegram's own clients (Mini App in Telegram Web / Desktop)
     return HTMLResponse((ROOT / name).read_text(encoding="utf-8"),
-                        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
-                                 "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff"})
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
+                                 "X-Content-Type-Options": "nosniff",
+                                 "Content-Security-Policy": "frame-ancestors 'self' https://web.telegram.org "
+                                                            "https://*.telegram.org"})
 
 
 @app.middleware("http")
@@ -212,8 +227,11 @@ async def login(req: Request, body: dict = Body(...)):
     if not token:
         return JSONResponse({"detail": "Incorrect username or password."}, 401)
     resp = JSONResponse({"ok": True})
-    resp.set_cookie(COOKIE, token, max_age=int(_auth.absolute_s), httponly=True, samesite="lax",
-                    secure=_is_https(req) or _auth_cfg().get("cookie_secure") == "always", path="/")
+    https = _is_https(req) or _auth_cfg().get("cookie_secure") == "always"
+    # over HTTPS: SameSite=None so the session also works inside Telegram's Mini App frame; writes stay
+    # protected by the per-session CSRF token + Origin check. Plain HTTP (office LAN): SameSite=Lax.
+    resp.set_cookie(COOKIE, token, max_age=int(_auth.absolute_s), httponly=True,
+                    samesite="none" if https else "lax", secure=https, path="/")
     return resp
 
 

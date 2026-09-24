@@ -101,7 +101,9 @@ class App:
         st = self.cfg["storage"]
         Path(st["events_dir"]).mkdir(parents=True, exist_ok=True)
         self.store = Store(st["db"])
-        self.tg = Telegram(self.store, self.cfg["alerting"]["max_alerts_per_hour"])
+        al = self.cfg["alerting"]
+        self.tg = Telegram(self.store, al["max_alerts_per_hour"], public_url=self.cfg.get("public_url", ""),
+                           lang=al.get("language", "en"))
         self.tg.on_delivered = self._on_delivered
         self.bench = Bench("data/bench", self.verifier.bench)
         # training data: crops the VLM judged + its verdict; labelled in the Configurator / via feedback

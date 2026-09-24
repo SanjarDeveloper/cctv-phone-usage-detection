@@ -59,37 +59,70 @@ def _fmt_dur(seconds: float) -> str:
     return f"{m}m {sec}s"
 
 
-def format_alert(a: Alert) -> str:
+# ---------------------------------------------------------------- message design
+TEXT = {
+    "en": {"title": "Phone use detected", "unverified": "Possible phone use (not verified)",
+           "note_unverified": "The verifier was offline: detector-only result.",
+           "camera": "Camera", "person": "Person", "track": "track #{id}", "time": "Time",
+           "confirmed": "Confirmed use", "sec": "s", "open": "Open in Numenor",
+           "correct": "Correct", "false": "False alarm", "done_ok": "Confirmed as phone use", "done_bad": "Marked as false alarm",
+           "footer": "Temporary tracking number, not an identity.",
+           "months": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]},
+    "ru": {"title": "Обнаружено использование телефона", "unverified": "Возможное использование телефона (без проверки)",
+           "note_unverified": "Проверка была недоступна: результат только детектора.",
+           "camera": "Камера", "person": "Человек", "track": "трек №{id}", "time": "Время",
+           "confirmed": "Подтверждено", "sec": "с", "open": "Открыть в Numenor",
+           "correct": "Верно", "false": "Ложная тревога", "done_ok": "Подтверждено", "done_bad": "Отмечено как ложная тревога",
+           "footer": "Временный номер трека, а не личность.",
+           "months": ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]},
+    "uz": {"title": "Telefon ishlatilishi aniqlandi", "unverified": "Telefon ishlatilishi ehtimoli (tasdiqlanmagan)",
+           "note_unverified": "Tekshiruv ishlamayotgan edi: faqat detektor natijasi.",
+           "camera": "Kamera", "person": "Shaxs", "track": "trek №{id}", "time": "Vaqt",
+           "confirmed": "Tasdiqlangan", "sec": "s", "open": "Numenorda ochish",
+           "correct": "To'g'ri", "false": "Noto'g'ri signal", "done_ok": "Tasdiqlandi", "done_bad": "Noto'g'ri signal deb belgilandi",
+           "footer": "Vaqtinchalik trek raqami, shaxs emas.",
+           "months": ["yan", "fev", "mar", "apr", "may", "iyun", "iyul", "avg", "sen", "okt", "noy", "dek"]},
+}
+
+
+def _L(lang: str) -> dict:
+    return TEXT.get(lang or "en", TEXT["en"])
+
+
+def format_alert(a: Alert, lang: str = "en") -> str:
+    L = _L(lang)
     t = datetime.fromtimestamp(a.started_at)
-    head = ("🚨 <b>[ALERT] Unauthorized Phone Usage Detected!</b>" if a.verified else
-            "⚠️ <b>[UNVERIFIED] Possible phone usage</b>\n<i>Verifier offline - detector-only result, "
-            "higher false-alarm rate</i>")
-    return "\n".join([
-        head, "",
-        f"📍 <b>Camera:</b> {html.escape(a.camera)}",
-        f"👤 <b>Person:</b> track #{a.track_id} <i>(temporary tracking id)</i>",
-        f"🕒 <b>Detected At:</b> {t:%H:%M:%S} ({t:%d %b %Y})",
-        f"⚠️ <b>Status:</b> ACTIVE USAGE — {a.duration:.1f}s supported use over {a.span_s:.1f}s",
-        "<i>Pilot: screen use only — phone calls are not detected.</i>",
-    ])
+    head = f"🔴 <b>{L['title']}</b>" if a.verified else f"🟠 <b>{L['unverified']}</b>\n<i>{L['note_unverified']}</i>"
+    lines = [head, "",
+             f"📍 <b>{L['camera']}:</b> {html.escape(a.camera)}",
+             f"👤 <b>{L['person']}:</b> {L['track'].format(id=a.track_id)}",
+             f"🕒 <b>{L['time']}:</b> {t:%H:%M:%S} · {t.day} {L['months'][t.month - 1]} {t.year}",
+             f"⏱ <b>{L['confirmed']}:</b> {a.duration:.1f} {L['sec']}",
+             "", f"<i>{L['footer']}</i>"]
+    return "\n".join(lines)
 
 
-def format_end(camera, track_id, started_at, ended_at, active_use_s) -> str:
-    return "\n".join([
-        "✅ <b>[RESOLVED] Phone Usage Ended</b>", "",
-        f"📍 <b>Camera:</b> {html.escape(camera)}",
-        f"👤 <b>Person:</b> track #{track_id} <i>(temporary tracking id)</i>",
-        f"⏳ <b>Confirmed use:</b> <b>{_fmt_dur(active_use_s)}</b> within "
-        f"{datetime.fromtimestamp(started_at):%H:%M:%S} — {datetime.fromtimestamp(ended_at):%H:%M:%S}",
-        "📊 <b>Status:</b> Session logged to database",
-    ])
+def format_end(camera, track_id, started_at, ended_at, active_use_s) -> str:     # kept for old outbox rows
+    return (f"✅ <b>[RESOLVED] Phone Usage Ended</b>\n\n📍 <b>Camera:</b> {html.escape(camera)}\n"
+            f"👤 <b>Person:</b> track #{track_id}\n⏳ <b>Confirmed use:</b> {_fmt_dur(active_use_s)}")
 
 
-def _keyboard(event_id: int) -> str:
-    return json.dumps({"inline_keyboard": [[
-        {"text": "✅ Correct", "callback_data": f"fb:correct:{event_id}"},
-        {"text": "❌ False alarm", "callback_data": f"fb:false_alarm:{event_id}"},
-    ]]})
+def _open_button(public_url: str, event_id: int | None, lang: str) -> dict | None:
+    """Telegram Mini App button (web_app needs an HTTPS URL; private chats only)."""
+    if not public_url or not public_url.startswith("https://"):
+        return None
+    url = public_url.rstrip("/") + (f"/#/incidents/{event_id}" if event_id else "/")
+    return {"text": f"🖥 {_L(lang)['open']}", "web_app": {"url": url}}
+
+
+def _keyboard(event_id: int, public_url: str = "", lang: str = "en") -> str:
+    L = _L(lang)
+    rows = [[{"text": f"✅ {L['correct']}", "callback_data": f"fb:correct:{event_id}"},
+             {"text": f"❌ {L['false']}", "callback_data": f"fb:false_alarm:{event_id}"}]]
+    b = _open_button(public_url, event_id, lang)
+    if b:
+        rows.append([b])
+    return json.dumps({"inline_keyboard": rows})
 
 
 PERMANENT = {400, 401, 403, 404}
@@ -97,7 +130,8 @@ PERMANENT = {400, 401, 403, 404}
 
 class Telegram:
     def __init__(self, store, max_per_hour: int = 60, max_attempts: int = 8, per_chat_gap_s: float = 1.1,
-                 alert_expire_s: float = 900.0):
+                 alert_expire_s: float = 900.0, public_url: str = "", lang: str = "en"):
+        self.public_url, self.lang = public_url, lang
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         ids = [os.environ.get("TELEGRAM_CHAT_ID", "").strip()]
         ids += [p.strip() for p in os.environ.get("TELEGRAM_EXTRA_CHAT_IDS", "").split(",")]
@@ -138,6 +172,7 @@ class Telegram:
             log.warning("Telegram not configured - alerts are logged only")
             return
         self.running = True
+        threading.Thread(target=self._menu_button, daemon=True, name="tg-menu").start()
         threading.Thread(target=self._sender, daemon=True, name="tg-send").start()
         threading.Thread(target=self._poller, daemon=True, name="tg-poll").start()
         log.info("Telegram enabled for %d chat(s)", len(self.chat_ids))
@@ -147,7 +182,8 @@ class Telegram:
         """-> 'queued' | 'suppressed' | 'off'"""
         if not self.configured:
             return "off"
-        payload = {"caption": format_alert(a), "photo": a.image_path, "keyboard": _keyboard(a.event_id)}
+        payload = {"caption": format_alert(a, self.lang), "photo": a.image_path,
+                   "keyboard": _keyboard(a.event_id, self.public_url, self.lang)}
         if self.store.alerts_enqueued_since(time.time() - 3600) >= self.max_per_hour:
             self.store.outbox_add(a.event_id, self.chat_ids, "alert", OUTBOX_ALERT, payload, state="suppressed")
             self.store.update_event(a.event_id, delivered="suppressed", alerted=0)
@@ -268,6 +304,14 @@ class Telegram:
                 log.exception("telegram sender error")
                 time.sleep(1.0)
 
+    def _menu_button(self):
+        """The bot's menu button opens Numenor as a Mini App (for every chat of this bot)."""
+        b = _open_button(self.public_url, None, self.lang)
+        if b:
+            ok = self._post("setChatMenuButton", data={"menu_button": json.dumps(
+                {"type": "web_app", "text": "Numenor", "web_app": b["web_app"]})})
+            log.info("Telegram menu button -> Mini App %s", "set" if ok is not None else "NOT set")
+
     # ---------------------------------------------------------------- polling
     def _post(self, method, **kw):
         ok, result, _, _, err, _ = self._call(method, kw.get("data", {}))
@@ -314,13 +358,18 @@ class Telegram:
                         self.on_feedback(eid, kind, who)
                     except Exception:
                         log.exception("feedback propagation failed")
-                mark = "✅ Confirmed Phone Usage" if kind == "correct" else "❌ Marked False Alarm"
-                self._post("answerCallbackQuery", data={"callback_query_id": cq["id"], "text": "Saved, thanks"})
+                L = _L(self.lang)
+                mark = f"✅ {L['done_ok']}" if kind == "correct" else f"❌ {L['done_bad']}"
+                self._post("answerCallbackQuery", data={"callback_query_id": cq["id"], "text": mark})
                 msg = cq.get("message") or {}
                 if msg:
+                    rows = [[{"text": mark, "callback_data": "none"}]]
+                    b = _open_button(self.public_url, eid, self.lang)
+                    if b:
+                        rows.append([b])
                     self._post("editMessageReplyMarkup", data={
                         "chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
-                        "reply_markup": json.dumps({"inline_keyboard": [[{"text": mark, "callback_data": "none"}]]})})
+                        "reply_markup": json.dumps({"inline_keyboard": rows})})
             else:
                 self._post("answerCallbackQuery", data={"callback_query_id": cq["id"]})
             return

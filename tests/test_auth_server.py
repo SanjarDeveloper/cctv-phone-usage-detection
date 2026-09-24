@@ -290,3 +290,31 @@ def test_weak_password_only_with_explicit_opt_out(tmp_path):
     a.create_user("admin", "admin", "admin", allow_weak=True)
     tok, why = a.login("admin", "admin")
     assert why == "ok" and a.session(tok).role == "admin"
+
+
+# ------------------------------------------------------------------ public HTTPS (Tailscale Funnel) + Telegram Mini App
+def test_public_host_gets_secure_samesite_none_cookie_and_telegram_framing(env):
+    env.cfg["public_url"] = "https://egox.example.ts.net"
+    c = TestClient(server.app, base_url="http://egox.example.ts.net", client=("127.0.0.1", 5000))
+    r = c.post("/api/auth/login", json={"username": "admin", "password": "correct horse battery"})
+    ck = r.headers["set-cookie"].lower()
+    assert "secure" in ck and "samesite=none" in ck
+    page = c.get("/login")
+    assert "frame-ancestors 'self' https://web.telegram.org" in page.headers["content-security-policy"]
+    assert "x-frame-options" not in page.headers
+    # same host name but NOT via the local Funnel proxy -> not trusted as HTTPS
+    c2 = TestClient(server.app, base_url="http://egox.example.ts.net", client=("10.0.0.9", 5000))
+    r2 = c2.post("/api/auth/login", json={"username": "admin", "password": "correct horse battery"})
+    assert "samesite=lax" in r2.headers["set-cookie"].lower()
+
+
+def test_funnel_rate_limit_uses_forwarded_client_ip(env):
+    env.cfg["public_url"] = "https://egox.example.ts.net"
+    c = TestClient(server.app, base_url="http://egox.example.ts.net", client=("127.0.0.1", 5000))
+    for _ in range(10):
+        c.post("/api/auth/login", json={"username": f"guess{_}", "password": "x"}, headers={"X-Forwarded-For": "203.0.113.7"})
+    blocked = c.post("/api/auth/login", json={"username": "admin", "password": "correct horse battery"},
+                     headers={"X-Forwarded-For": "203.0.113.7"})
+    other = c.post("/api/auth/login", json={"username": "admin", "password": "correct horse battery"},
+                   headers={"X-Forwarded-For": "198.51.100.2"})
+    assert blocked.status_code == 429 and other.status_code == 200      # one attacker does not lock everyone out

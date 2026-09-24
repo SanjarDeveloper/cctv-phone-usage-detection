@@ -198,3 +198,16 @@ def test_suppressed_is_persistent_and_distinct_from_delivery(tg, monkeypatch):
     ev = tg.store.get(ids[3].event_id)
     assert res[3] == "suppressed" and ev["delivered"] == "suppressed" and ev["alerted"] == 0
     assert set(tg.store.outbox_delivery(ids[3].event_id).values()) == {"suppressed"}
+
+
+def test_alert_design_languages_and_mini_app_button():
+    import json
+    from app.telegram import Alert, _keyboard, format_alert
+    a = Alert(7, "office2", 30, 1790000000.0, 3.24, "", True)
+    assert "Phone use detected" in format_alert(a, "en") and "track #30" in format_alert(a, "en")
+    assert "Обнаружено использование телефона" in format_alert(a, "ru")
+    assert "Telefon ishlatilishi aniqlandi" in format_alert(a, "uz")
+    assert "3.2" in format_alert(a, "en")
+    rows = json.loads(_keyboard(7, "https://egox.example.ts.net", "ru"))["inline_keyboard"]
+    assert rows[1][0]["web_app"]["url"] == "https://egox.example.ts.net/#/incidents/7"
+    assert len(json.loads(_keyboard(7, "http://192.168.1.2:8020"))["inline_keyboard"]) == 1   # no web_app over http

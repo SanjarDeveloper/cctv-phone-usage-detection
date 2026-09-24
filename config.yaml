@@ -65,9 +65,14 @@ watchdog:
   stall_s: 20                  # ...or when it stops delivering frames for 20 s
   max_source_restarts: 2       # then the process exits and docker restarts everything
 
+# HTTPS address of the console (Tailscale Funnel). Enables the Telegram Mini App button; the session cookie
+# is Secure + SameSite=None on this host so the console also works inside Telegram Desktop/Web.
+public_url: "https://egox.tail34e713.ts.net"
+
 alerting:
   max_alerts_per_hour: 60      # overload threshold: beyond it alerts are stored as "suppressed" + one notice/hour
-  send_end_message: true
+  send_end_message: false     # only "phone use detected" alerts are sent; no "resolved" message
+  language: "ru"               # Telegram message language: en | ru | uz
   telegram_enabled: true
 
 samples:                       # training data: the exact crops the VLM judged, for labelling + fine-tuning

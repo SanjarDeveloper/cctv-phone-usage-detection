@@ -339,14 +339,13 @@ function renderOverlays() {
     const g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, box.width, box.height);
     const tracks = stale ? [] : d.tracks;                        // stale metadata never stays on screen
-    const phones = stale ? [] : (d.phone_boxes || []);
     const activeNow = tracks.filter(p => p.state === 'active');
     c.el.classList.toggle('alarm', activeNow.length > 0);
     c.el.querySelector('[data-k=alarm]').textContent = activeNow.length
       ? `Phone use · ${activeNow.map(p => 'Person ' + p.id).join(', ')}` : 'Phone use';
     c.el.querySelector('[data-k=last]').textContent = stale && c.last ? 'Analysis data stale' : '';
     for (const p of tracks) if (p.state !== 'idle') rows.push({cam: c.name, ...p});
-    if (!overlay || c.vstate === 'offline' || (!tracks.length && !phones.length)) return;
+    if (!overlay || c.vstate === 'offline' || !tracks.length) return;
     const vw = c.video.videoWidth || 2304, vh = c.video.videoHeight || 1296;
     const s = Math.min(box.width / vw, box.height / vh), ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
     const map = b => [ox + b[0] * vw * s, oy + b[1] * vh * s, (b[2] - b[0]) * vw * s, (b[3] - b[1]) * vh * s];
@@ -368,16 +367,6 @@ function renderOverlays() {
       if (small && p.state === 'idle') label(g, String(p.id), X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
       else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
                  p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
-    }
-    // phones: thin blue box; solid when held near a wrist, dashed when not attributed
-    for (const ph of phones) {
-      const [X, Y, W, H] = map(ph.box);
-      g.save();
-      g.lineWidth = 2; g.strokeStyle = COL.phone; g.setLineDash(ph.owner == null ? [3, 3] : []);
-      g.shadowColor = 'rgba(0,0,0,.6)'; g.shadowBlur = 2;
-      g.strokeRect(X - 2, Y - 2, W + 4, H + 4);
-      g.restore();
-      if (!small) label(g, tr('Phone'), X - 2, Y + H + 20, COL.phone, '#06202b', box.width);
     }
   });
   renderNow(rows);
