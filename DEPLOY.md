@@ -31,7 +31,7 @@ still using a phone after the restart starts a new 3 s window and can get **one*
 D=/media/egox/42/PHONEWATCH_DS; cd $D
 TS=$(date +%Y%m%d_%H%M)
 # 1. backup: code, nvinfer configs, config, live overrides + a consistent DB copy
-tar czf backup_v10_$TS.tgz --exclude=__pycache__ app ui scripts models/*.txt config.yaml data/settings.json
+tar czf backup_v10_$TS.tgz --exclude=__pycache__ app ui models/*.txt config.yaml data/settings.json
 docker exec phonewatch-ds python3 -c "import sqlite3; s=sqlite3.connect('/app/data/phonewatch_ds.db'); \
   d=sqlite3.connect('/app/data/phonewatch_ds.pre_v10.db'); s.backup(d); d.close()"
 # 2. new code
@@ -48,7 +48,7 @@ docker exec phonewatch-ds cat /app/data/admin_token                # token for t
 ```bash
 D=/media/egox/42/PHONEWATCH_DS; cd $D
 docker stop phonewatch-ds
-tar xzf backup_v10_<TS>.tgz            # overwrites app/ ui/ scripts/ models/*.txt config.yaml data/settings.json
+tar xzf backup_v10_<TS>.tgz            # overwrites app/ ui/ models/*.txt config.yaml data/settings.json
 docker start phonewatch-ds             # (new-only modules left in app/ are not imported by v9)
 ```
 
