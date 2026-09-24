@@ -18,6 +18,7 @@ export async function mount(el, rest) {
   const q = qs();
   state = {date_from: q.get('date_from') || '', date_to: q.get('date_to') || '', camera: q.get('camera') || '',
            review: q.get('review') || '', delivery: q.get('delivery') || '', status: q.get('status') || '',
+           ids: (q.get('ids') || '').split(',').filter(x => /^\d+$/.test(x)).slice(0, 50).join(','),
            page: +(q.get('page') || 0)};
   el.innerHTML = `
     <button class="btn sm filter-toggle" id="f-toggle" aria-expanded="false" aria-controls="flt">${icon('filter', 'sm')}Filters<span id="f-n"></span></button>
@@ -37,6 +38,9 @@ export async function mount(el, rest) {
         <option value="not_sent">Not sent</option></select></div>
       <button class="btn sm ghost" type="button" id="f-clear">${icon('x', 'sm')}Clear</button>
     </form>
+    <div class="banner" id="ids-banner" hidden style="margin-bottom:12px;background:var(--surface);border-color:var(--border-strong)">
+      ${icon('chat')}<div style="flex:1"><span id="ids-text"></span></div>
+      <button class="btn sm" type="button" id="ids-clear">${icon('x', 'sm')}Show all incidents</button></div>
     <div class="panel">
       <div class="table-wrap" style="overflow-x:auto"><table class="table" aria-describedby="inc-count">
         <thead><tr><th scope="col"><span class="sr-only">Snapshot</span></th><th scope="col">Started</th><th scope="col">Camera</th>
@@ -54,8 +58,9 @@ export async function mount(el, rest) {
     inp.value = state[k];
     inp.addEventListener('change', () => { state[k] = inp.value; state.page = 0; load(); });
   }
+  $('#ids-clear', el).addEventListener('click', () => { state.ids = ''; state.page = 0; load(); });
   $('#f-clear', el).addEventListener('click', () => {
-    Object.assign(state, {date_from: '', date_to: '', camera: '', review: '', delivery: '', status: '', page: 0});
+    Object.assign(state, {date_from: '', date_to: '', camera: '', review: '', delivery: '', status: '', ids: '', page: 0});
     $$('#flt .input', el).forEach(i => { i.value = ''; }); load();
   });
   $('#f-toggle', el).addEventListener('click', e => {
@@ -77,7 +82,10 @@ export function unmount() { closeDrawer(true); }
 async function load() {
   setQs({...state});
   const p = new URLSearchParams({limit: PAGE, offset: state.page * PAGE});
-  for (const k of ['date_from', 'date_to', 'camera', 'review', 'delivery', 'status']) if (state[k]) p.set(k, state[k]);
+  for (const k of ['date_from', 'date_to', 'camera', 'review', 'delivery', 'status', 'ids']) if (state[k]) p.set(k, state[k]);
+  const idsOn = !!state.ids;
+  $('#ids-banner', root).hidden = !idsOn;
+  if (idsOn) $('#ids-text', root).textContent = `Showing the ${state.ids.split(',').length} incidents behind an Assistant answer.`;
   const rows = $('#rows', root), cards = $('#cards', root);
   rows.innerHTML = Array.from({length: 6}, () => `<tr><td colspan="8"><div class="skeleton" style="height:28px"></div></td></tr>`).join('');
   let r;
@@ -112,7 +120,8 @@ async function load() {
 }
 
 const statePill = i => i.ended_at ? `<span class="pill">${icon('check', 'sm')}Resolved</span>`
-                                  : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`;
+  : i.use_status === 'interrupted' ? `<span class="pill warn" title="The service restarted before this incident ended">${icon('warn', 'sm')}Interrupted</span>`
+  : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`;
 const thumb = i => i.has_image ? `<img class="thumb" loading="lazy" alt="" src="/api/events/${i.id}/image">`
                                : `<span class="thumb none" title="No snapshot stored">${icon('image-off', 'sm')}</span>`;
 const supported = i => i.active_use_s != null ? fmtDur(i.active_use_s) : (i.ended_at ? '—' : '<span style="font-family:var(--font)" class="muted">Ongoing</span>');
@@ -207,7 +216,7 @@ function render(d, r) {
     ${i.has_image ? `<img class="snapshot" src="/api/events/${i.id}/image" alt="Snapshot taken when phone use was confirmed">`
       : `<div class="snapshot empty" style="display:flex">${icon('image-off')}<span>No snapshot was stored for this incident.</span></div>`}
     <div style="display:flex;gap:6px;flex-wrap:wrap">
-      ${i.ended_at ? `<span class="pill">${icon('check', 'sm')}Resolved</span>` : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`}
+      ${statePill(i)}
       ${verified ? `<span class="pill accent">${icon('shield-check', 'sm')}Verified</span>` : `<span class="pill warn">${icon('warn', 'sm')}Detector only · not verified</span>`}
       ${pill(REVIEW[i.feedback] || REVIEW.null)}
     </div>
@@ -235,12 +244,13 @@ function render(d, r) {
           : verified ? 'No notification records exist for this incident (sent before delivery tracking was introduced, or notifications were off).'
           : 'Detector-only records are not sent as notifications.'}</p>`}
     </section>
-    <p class="note">Only a single snapshot is stored for each incident. Video recordings and identities are not kept by this system.</p>`;
+    <p class="note">Only a single snapshot is stored for each incident. Video recordings are not kept, and people are linked only through reviewed assignments.</p>`;
   const f = document.createElement('div'); f.className = 'drawer-f';
   f.innerHTML = canReview ? `<span class="faint" style="font-size:12px;flex:1">Was this real phone use?</span>
     <button class="btn" data-kind="false_alarm" aria-pressed="${i.feedback === 'false_alarm'}">${icon('x-circle', 'sm')}False alarm</button>
     <button class="btn" data-kind="correct" aria-pressed="${i.feedback === 'correct'}">${icon('check-circle', 'sm')}Correct</button>` : '';
   d.appendChild(f);
+  assignment(d, i);
   $$('[data-kind]', f).forEach(b => b.addEventListener('click', async () => {
     $$('[data-kind]', f).forEach(x => { x.disabled = true; });
     try {
@@ -255,4 +265,38 @@ function render(d, r) {
       $$('[data-kind]', f).forEach(x => { x.disabled = false; });
     }
   }));
+}
+
+// ------------------------------------------------------------------ reviewed person assignment (optional)
+async function assignment(d, i) {
+  if (!['admin', 'superadmin'].includes(session.role) || i.judge === 'fpi_shadow') return;
+  let cur, people;
+  try {
+    [cur, people] = await Promise.all([api(`/api/incidents/${i.id}/assignment`), api('/api/people')]);
+  } catch { return; }                                    // not permitted for this role: show nothing
+  const box = document.createElement('section');
+  box.innerHTML = `<h3 style="margin-bottom:8px">Person (reviewed assignment)</h3>
+    <p class="note" style="margin:0 0 8px">Assign only after reviewing the snapshot. This applies to this incident only;
+      track numbers are never carried over to other incidents.</p>
+    <div class="assign-row"><label class="sr-only" for="asg">Person</label>
+      <select class="input sm" id="asg" style="width:auto;min-width:200px"><option value="">Not assigned</option></select>
+      <button class="btn sm" id="asg-save" type="button">${icon('save', 'sm')}Save</button></div>
+    <div class="faint" id="asg-hist" style="font-size:12px;margin-top:6px"></div>`;
+  const sel = box.querySelector('#asg');
+  for (const p of people.items) {
+    const o = document.createElement('option'); o.value = p.id; o.textContent = p.display_name; o.setAttribute('translate', 'no');
+    sel.appendChild(o);
+  }
+  if (cur.current) sel.value = String(cur.current.employee_id);
+  const hist = box.querySelector('#asg-hist');
+  const last = cur.history[cur.history.length - 1];
+  if (last) hist.textContent = `Last change by ${last.author}, ${fmtDateTime(last.created_at)} · ${cur.history.length} change(s) recorded`;
+  box.querySelector('#asg-save').addEventListener('click', async () => {
+    try {
+      await api(`/api/incidents/${i.id}/assignment`, {method: 'PUT', body: {employee_id: sel.value ? +sel.value : null}});
+      toast('Assignment saved.');
+    } catch (e) { toast(e.message, 'err'); }
+  });
+  const body = d.querySelector('.drawer-b');
+  if (body) body.insertBefore(box, body.lastElementChild);
 }

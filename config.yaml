@@ -115,3 +115,36 @@ judge:                         # who decides "using a phone"
   max_result_age_s: 3.0        # never apply an answer about a moment older than this
 # Everything above can also be changed live in the web UI (/settings); UI changes are stored in
 # data/settings.json and override this file.
+
+reporting:                      # Assistant / analytics reporting (see REPORTING.md)
+  timezone: "Asia/Tashkent"     # all "today / yesterday / morning" boundaries are computed in this zone
+  day_parts:                    # used for "this morning", "yesterday evening"; disclosed in every answer
+    morning: ["06:00", "12:00"]
+    afternoon: ["12:00", "18:00"]
+    evening: ["18:00", "24:00"]
+  work_schedule: null           # e.g. {days: [0, 1, 2, 3, 4], start: "09:00", end: "18:00"}; null -> "during work" is refused
+
+assistant:
+  enabled: true
+  roles: [admin, superadmin]              # who may use the Assistant (viewers: no)
+  employee_report_roles: [superadmin]     # who may see named employee rankings
+  people_manage_roles: [admin, superadmin]  # who may maintain the people directory / assign reviewed incidents
+  provider:
+    name: rules                 # rules = local matcher, no AI, no data leaves the server
+    # name: openai_compatible   # enable ONLY after an external-data policy is approved:
+    # base_url: "https://..."   #   any /chat/completions endpoint
+    # model: "..."
+    # api_key_env: NUMENOR_ASSISTANT_API_KEY   # the key lives in .env, never here
+    # approved: false           # must be true or the provider is never called
+    # timeout_s: 15
+    # max_tokens: 400
+    # max_concurrency: 2
+  retention_days: 90            # conversations
+  audit_retention_days: 180     # query audit (metadata only, no question text)
+  rate_per_minute: 20           # per user
+  isolate_reports: true         # report arithmetic runs in a separate worker process (no GIL contention with detection)
+  report_workers: 2
+
+analytics:
+  collect_s: 10                 # evidence / coverage checkpoint interval (async writer thread)
+  retention_days: 400           # evidence segments + coverage intervals

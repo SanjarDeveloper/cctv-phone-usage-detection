@@ -270,6 +270,10 @@ LIMIT = {
         "en": "Track numbers are temporary and are not identities.",
         "ru": "Номера треков временные и не являются личностями.",
         "uz": "Trek raqamlari vaqtinchalik va shaxsni bildirmaydi."},
+    "coverage_unrecorded": {
+        "en": "Detection uptime is not recorded for {p} of this period, so it is unknown whether phone use could have been detected then; a low or zero result is not proof of no phone use.",
+        "ru": "Для {p} этого периода нет записей о работе обнаружения, поэтому неизвестно, могло ли использование телефона быть обнаружено; низкий или нулевой результат не доказывает отсутствие использования.",
+        "uz": "Bu davrning {p} qismi uchun aniqlash ishlagani haqida yozuv yo'q, shuning uchun o'sha paytda telefon foydalanishi aniqlanishi mumkin bo'lganmi — noma'lum; past yoki nol natija foydalanish bo'lmaganini isbotlamaydi."},
     "zero_not_monitored": {
         "en": "Detection was running for only {p} of this period, so a low or zero result is not proof of no phone use.",
         "ru": "Обнаружение работало лишь {p} этого периода, поэтому низкий или нулевой результат не доказывает отсутствие использования.",
@@ -363,6 +367,13 @@ SUGGESTIONS = {
 }
 
 
+EN_PLURAL = {'missing_durations': ('1 older incident has no recorded supported duration; it is counted as an incident without time.', '{n} older incidents have no recorded supported duration; they are counted as incidents without time.'),
+              'boundary_ambiguous': ('1 older incident crosses the period boundary and only has a total, so its time is left out rather than guessed.', '{n} older incidents cross the period boundary and only have a total, so their time is left out rather than guessed.'),
+              'interrupted': ('1 incident was interrupted by a restart; its time is known only up to the last saved checkpoint.', '{n} incidents were interrupted by a restart; their time is known only up to the last saved checkpoint.'),
+              'live_in_progress': ('1 incident is still in progress; its time is counted up to now.', '{n} incidents are still in progress; their time is counted up to now.'),
+              'trend_unallocated': ('1 older incident could not be placed in a time bucket and is not in the chart.', '{n} older incidents could not be placed in a time bucket and are not in the chart.')}
+
+
 def t(table: dict, key: str, lang: str, **kw) -> str:
     s = table[key].get(lang) or table[key]["en"]
     return s.format(**kw) if kw else s
@@ -440,9 +451,15 @@ def _limitations(r: dict, lang: str) -> list[str]:
                 kw["d"] = "—"
             else:
                 kw["d"] = fmt_dt(since, tz, lang)
-        out.append(t(LIMIT, code, lang, **kw) if kw else t(LIMIT, code, lang))
+        if lang == "en" and code in EN_PLURAL:
+            out.append(EN_PLURAL[code][0 if kw.get("n") == 1 else 1].format(**kw))
+        else:
+            out.append(t(LIMIT, code, lang, **kw) if kw else t(LIMIT, code, lang))
     cov = (r.get("result") or {}).get("coverage")
-    if cov and cov.get("monitored_share", 1) < 0.95:
+    if cov and cov.get("unknown_share", 0) > 0.05:
+        # uptime simply was not recorded (before analytics existed, or the service was down): unknown, not "off"
+        out.insert(0, t(LIMIT, "coverage_unrecorded", lang, p=pct(cov["unknown_share"], lang)))
+    elif cov and cov.get("monitored_share", 1) < 0.95:
         out.insert(0, t(LIMIT, "zero_not_monitored", lang, p=pct(cov["monitored_share"], lang)))
     return out
 

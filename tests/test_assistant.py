@@ -435,3 +435,22 @@ def test_rules_never_emit_sql_or_unknown_fields():
         i = interpret_rules(q, ["office2"], None)
         assert set(i.model_dump()) == {"intent", "report", "follow_up", "clarify", "term", "out_of_scope_reason",
                                        "declined_unrelated"}
+
+
+def test_reports_in_isolated_worker_process(env):
+    env.cfg["assistant"]["isolate_reports"] = True
+    c = login()
+    try:
+        a = ask(c, conv(c), s="usage_today")
+        assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."
+        assert server._assistant_obj()._proc_pool is not None
+    finally:
+        server._assistant_obj()._proc_pool.shutdown()
+
+
+def test_unrecorded_uptime_is_unknown_not_zero(env):
+    c = login()
+    a = ask(c, conv(c), "How much phone usage on 2026-09-20?")
+    assert a["headline"].startswith("No incidents were recorded, but there is no record of detection running")
+    assert any("not recorded for 100%" in x for x in a["limitations"])
+    assert not any("was running for only" in x for x in a["limitations"])

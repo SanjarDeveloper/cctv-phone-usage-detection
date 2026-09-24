@@ -110,9 +110,7 @@ const D = {
   'No notification records exist for this incident (sent before delivery tracking was introduced, or notifications were off).':
     ['Записей об уведомлениях нет (отправлено до учёта доставки или уведомления были выключены).',
      "Bildirishnoma yozuvlari yo'q (yetkazishni hisobga olishdan oldin yuborilgan yoki bildirishnomalar o'chirilgan)."],
-  'Only a single snapshot is stored for each incident. Video recordings and identities are not kept by this system.':
-    ['Для каждого инцидента хранится только один снимок. Видеозаписи и личности система не хранит.',
-     'Har bir hodisa uchun faqat bitta surat saqlanadi. Tizim video yozuvlar va shaxslarni saqlamaydi.'],
+  'Only a single snapshot is stored for each incident. Video recordings are not kept, and people are linked only through reviewed assignments.': ['Для каждого инцидента хранится только один снимок. Видеозаписи не сохраняются, а сотрудники связываются с инцидентами только через назначение после проверки.', "Har bir hodisa uchun faqat bitta surat saqlanadi. Video yozuvlar saqlanmaydi, xodimlar esa hodisalarga faqat tekshiruvdan keyingi biriktirish orqali bog'lanadi."],
   'Was this real phone use?': ['Это было реальное использование телефона?', 'Bu haqiqatan telefon ishlatishmi?'],
   'Correct': ['Верно', "To'g'ri"], 'Marked as correct.': ['Отмечено как верное.', "To'g'ri deb belgilandi."],
   'Marked as false alarm.': ['Отмечено как ложная тревога.', "Noto'g'ri signal deb belgilandi."], '(view only)': ['(только просмотр)', "(faqat ko'rish)"],
@@ -326,6 +324,45 @@ const D = {
   'Detections cannot be confirmed; alerts are on hold': ['Обнаружения нельзя подтвердить, оповещения приостановлены', "Aniqlashlarni tasdiqlab bo'lmaydi, ogohlantirishlar to'xtatilgan"],
   'Detection and verification running': ['Обнаружение и проверка работают', 'Aniqlash va tekshiruv ishlayapti'],
   'Pilot': ['Пилот', 'Pilot'],
+  // ---- Assistant
+  'Interrupted': ['Прерван', 'Uzilgan'], 'The service restarted before this incident ended': ['Служба перезапустилась до окончания этого инцидента', 'Bu hodisa tugashidan oldin xizmat qayta ishga tushdi'],
+  'Suggested questions': ['Предложенные вопросы', 'Taklif etilgan savollar'],
+  'Assistant': ['Ассистент', 'Yordamchi'], 'Conversations': ['Диалоги', 'Suhbatlar'], 'New': ['Новый', 'Yangi'],
+  'Conversations are private to your account and deleted after 90 days.': ['Диалоги видны только вам и удаляются через 90 дней.', "Suhbatlar faqat sizga ko'rinadi va 90 kundan keyin o'chiriladi."],
+  'History': ['История', 'Tarix'], 'People': ['Сотрудники', 'Xodimlar'],
+  'Ask about phone-usage incidents': ['Вопрос об инцидентах использования телефона', 'Telefon foydalanish hodisalari haqida savol'],
+  'Ask about phone use, incidents, notifications or monitoring…': ['Спросите об использовании телефона, инцидентах, уведомлениях или мониторинге…', "Telefon foydalanish, hodisalar, bildirishnomalar yoki kuzatuv haqida so'rang…"],
+  'Cancel': ['Отмена', 'Bekor qilish'], 'Ask': ['Спросить', "So'rash"],
+  'Questions are interpreted by a language model; all numbers come from Numenor reports.': ['Вопросы разбирает языковая модель; все числа берутся из отчётов Numenor.', 'Savollarni til modeli tahlil qiladi; barcha raqamlar Numenor hisobotlaridan olinadi.'],
+  'AI interpretation': ['Разбор с помощью ИИ', "Sun'iy intellekt tahlili"],
+  'No language model is configured. Questions are matched with simple rules; all numbers come from Numenor reports.': ['Языковая модель не подключена. Вопросы сопоставляются по простым правилам; все числа берутся из отчётов Numenor.', "Til modeli ulanmagan. Savollar oddiy qoidalar bo'yicha aniqlanadi; barcha raqamlar Numenor hisobotlaridan olinadi."],
+  'Basic question matching (no AI model)': ['Простое сопоставление вопросов (без ИИ)', "Savollarni oddiy aniqlash (sun'iy intellektsiz)"],
+  'New conversation': ['Новый диалог', 'Yangi suhbat'], 'Delete conversation': ['Удалить диалог', "Suhbatni o'chirish"],
+  'No conversations yet.': ['Диалогов пока нет.', "Hozircha suhbatlar yo'q."],
+  'Delete this conversation?': ['Удалить этот диалог?', "Bu suhbat o'chirilsinmi?"],
+  'Its questions and answers are removed. This cannot be undone.': ['Вопросы и ответы будут удалены. Это действие нельзя отменить.', "Savol va javoblar o'chiriladi. Buni qaytarib bo'lmaydi."],
+  'Delete': ['Удалить', "O'chirish"],
+  'Ask about recorded phone use': ['Спросите о зафиксированном использовании телефона', "Qayd etilgan telefon foydalanishi haqida so'rang"],
+  'Answers use Numenor’s recorded incidents only. Every number is calculated by Numenor, with its period, cameras and limitations shown.': ['Ответы основаны только на инцидентах, записанных Numenor. Все числа рассчитывает Numenor и показывает период, камеры и ограничения.', "Javoblar faqat Numenor qayd etgan hodisalarga asoslanadi. Barcha raqamlarni Numenor hisoblaydi va davr, kameralar hamda cheklovlarni ko'rsatadi."],
+  'Suggested questions run a fixed report directly, without AI interpretation.': ['Предложенные вопросы сразу запускают готовый отчёт, без разбора с помощью ИИ.', "Taklif etilgan savollar tayyor hisobotni sun'iy intellekt tahlilisiz to'g'ridan-to'g'ri ishga tushiradi."],
+  'Checking the recorded incidents…': ['Проверяю зафиксированные инциденты…', 'Qayd etilgan hodisalar tekshirilmoqda…'],
+  'Checking today’s incidents…': ['Проверяю сегодняшние инциденты…', 'Bugungi hodisalar tekshirilmoqda…'],
+  'Cancelled.': ['Отменено.', 'Bekor qilindi.'], 'Try again': ['Повторить', 'Qayta urinish'],
+  'Period still running': ['Период ещё идёт', 'Davr hali tugamagan'], 'Suggested report': ['Готовый отчёт', 'Tayyor hisobot'],
+  'Basic matching': ['Простое сопоставление', 'Oddiy aniqlash'], 'View incidents': ['Показать инциденты', "Hodisalarni ko'rish"],
+  'How this was calculated': ['Как это посчитано', 'Qanday hisoblangan'], 'Limitations': ['Ограничения', 'Cheklovlar'],
+  'Full name': ['Имя и фамилия', 'Ism va familiya'], 'Inactive': ['Неактивен', 'Faol emas'],
+  'Deactivate': ['Деактивировать', 'Faolsizlantirish'], 'Reactivate': ['Активировать', 'Faollashtirish'],
+  'No people added yet.': ['Сотрудники пока не добавлены.', "Hozircha xodimlar qo'shilmagan."],
+  'People are only linked to an incident when someone reviews it and assigns them in the incident panel. Nothing is assigned automatically, and track numbers are never used as identities.': ['Сотрудник связывается с инцидентом, только если кто-то проверил инцидент и назначил его в карточке инцидента. Автоматически ничего не назначается, а номера треков никогда не считаются личностями.', "Xodim hodisaga faqat kimdir hodisani tekshirib, hodisa panelida biriktirganda bog'lanadi. Hech narsa avtomatik biriktirilmaydi, trek raqamlari hech qachon shaxs sifatida ishlatilmaydi."],
+  'Add a person': ['Добавить сотрудника', "Xodim qo'shish"], 'Add': ['Добавить', "Qo'shish"],
+  'The Assistant is not available for your role': ['Ассистент недоступен для вашей роли', 'Yordamchi sizning rolingiz uchun mavjud emas'],
+  'Ask a super administrator for access.': ['Попросите доступ у главного администратора.', "Bosh administratordan ruxsat so'rang."],
+  'Could not load the Assistant': ['Не удалось загрузить ассистента', "Yordamchini yuklab bo'lmadi"],
+  'Show all incidents': ['Показать все инциденты', "Barcha hodisalarni ko'rsatish"],
+  'Person (reviewed assignment)': ['Сотрудник (назначен после проверки)', 'Xodim (tekshiruvdan keyin biriktirilgan)'],
+  'Assign only after reviewing the snapshot. This applies to this incident only; track numbers are never carried over to other incidents.': ['Назначайте только после просмотра снимка. Назначение действует только для этого инцидента; номера треков не переносятся на другие инциденты.', "Faqat suratni ko'rib chiqqandan keyin biriktiring. Bu faqat shu hodisaga tegishli; trek raqamlari boshqa hodisalarga o'tkazilmaydi."],
+  'Not assigned': ['Не назначен', 'Biriktirilmagan'], 'Save': ['Сохранить', 'Saqlash'], 'Assignment saved.': ['Назначение сохранено.', 'Biriktirish saqlandi.'],
 };
 
 // whole sentences whose word order differs between languages (rendered as HTML, highlight kept)
@@ -335,6 +372,9 @@ export const HTML = {
 };
 
 const P = [
+  [/^Showing the (\d+) incidents behind an Assistant answer\.$/, m => `Показаны инциденты из ответа ассистента: ${m[1]}.`, m => `Yordamchi javobidagi hodisalar ko'rsatilmoqda: ${m[1]} ta.`],
+  [/^Last change by (.+), (.+) · (\d+) change\(s\) recorded$/, m => `Последнее изменение: ${m[1]}, ${m[2]} · всего изменений: ${m[3]}`, m => `Oxirgi o'zgarish: ${m[1]}, ${m[2]} · jami o'zgarishlar: ${m[3]}`],
+  [/^Limitations: (\d+)$/, m => `Ограничения: ${m[1]}`, m => `Cheklovlar: ${m[1]}`],
   [/^(\d+) active incidents?$/, m => `Активных инцидентов: ${m[1]}`, m => `Faol hodisalar: ${m[1]}`],
   [/^System status: (.+)\. Open system page\.$/, m => `Состояние системы: ${t(m[1])}. Открыть страницу «Система».`,
                                                    m => `Tizim holati: ${t(m[1])}. «Tizim» sahifasini ochish.`],
@@ -408,7 +448,10 @@ export function t(s) {
 }
 
 const ATTRS = ['title', 'aria-label', 'placeholder', 'alt'];
+// answers already localized by the server, and anything the user typed, carry translate="no"
+const skipped = n => { const el = n.nodeType === 1 ? n : n.parentElement; return !!(el && el.closest && el.closest('[translate="no"]')); };
 function translateNode(n) {
+  if (skipped(n)) return;
   if (n.nodeType === 3) {
     const v = t(n.nodeValue);
     if (v !== n.nodeValue) n.nodeValue = v;

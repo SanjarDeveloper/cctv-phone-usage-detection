@@ -153,7 +153,18 @@ def resolve(spec: dict, as_of: float, tz_name: str = "Asia/Tashkent", day_parts:
         wins.append((a, b))
     if part:
         label += f":{part}"
-    return Period(kind, label, wins, full, [d.isoformat() for d in days], part, partial, tz_name)
+    return Period(kind, label, _merge(wins), _merge(full), [d.isoformat() for d in days], part, partial, tz_name)
+
+
+def _merge(wins: list) -> list:
+    """Adjacent windows (whole consecutive days) become one: same seconds, far fewer clip operations."""
+    out = []
+    for a, b in wins:
+        if out and abs(out[-1][1] - a) < 1e-6:
+            out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
 
 
 def equivalent_elapsed(ref: Period, other: Period, as_of: float) -> Period:

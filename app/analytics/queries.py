@@ -201,6 +201,13 @@ class Reports:
 
     def __init__(self, s: Snapshot, access: Access, cfg_cams: list[dict], tz: str):
         self.s, self.access, self.cfg_cams, self.tz = s, access, cfg_cams, tz
+        self._memo: dict = {}                     # (incident id, windows) -> supported_in(); one answer = one snapshot
+
+    def _sup(self, e: "Incident", windows: list):
+        k = (e.id, tuple(windows))
+        if k not in self._memo:
+            self._memo[k] = supported_in(e, windows)
+        return self._memo[k]
 
     # ------------------------------------------------------------ helpers
     def _base(self, period: Period, cameras, review, include_detector_only, report: str) -> dict:
@@ -258,7 +265,7 @@ class Reports:
         st = {"supported_s": 0.0, "incidents": 0, "exact": 0, "total_only": 0, "ambiguous": 0, "missing": 0,
               "interrupted": 0, "live": 0, "ids": [], "intervals": []}
         for e in evs:
-            v, basis = supported_in(e, windows)
+            v, basis = self._sup(e, windows)
             started = within(e.started_at, windows)
             if basis == "none" and not started:
                 continue

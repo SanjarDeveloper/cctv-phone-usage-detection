@@ -72,3 +72,42 @@ bash scripts/test_container.sh down
   Current URL: `cat data/tunnel_url`. ~80-120 Mbit/s vs ~3 Mbit/s over Funnel.
 - The configured Funnel URL (`public_url` in config.yaml) keeps working as `public_url_alt`.
 - Remove: `sudo systemctl disable --now numenor-tunnel && rm data/tunnel_url && docker restart phonewatch-ds`.
+
+## Numenor Assistant + analytics (branch `assistant`) — deploy / rollback
+
+Nothing here needs a new image: Python/JS only (pydantic, httpx, zoneinfo+tzdata already in `phonewatch-ds:1`).
+
+**Before deploying**
+1. `cd /media/egox/42/PHONEWATCH_DS && tar czf backup_pre_assistant_$(date +%Y%m%d_%H%M).tgz app ui config.yaml scripts`
+2. Consistent DB backup (safe while running):
+   `python3 -c "import sqlite3;s=sqlite3.connect('file:data/phonewatch_ds.db?mode=ro',uri=True);d=sqlite3.connect('data/phonewatch_ds.pre_assistant.db');s.backup(d)"`
+
+**Deploy**: extract the release over the project dir (keeps `.env`, `data/`, `data/settings.json`), then
+`docker restart phonewatch-ds`. On start the schema migration is additive (new tables + two nullable
+columns `events.use_status`, `events.session`), measured 34 ms on a copy of the production DB; incidents
+left open by earlier restarts are marked `interrupted`. New file: `data/assistant.db` (conversations/audit).
+
+**Verify**: `curl -s 127.0.0.1:8020/healthz`; `docker logs phonewatch-ds | grep -i analytics` (no errors);
+after 1 min `sqlite3 data/phonewatch_ds.db "select camera,kind,state,count(*) from coverage group by 1,2,3"`.
+
+**Rollback**: restore the code tarball and `docker restart phonewatch-ds`. The old code ignores the new
+tables/columns, so the DB does not need restoring and **analytics collected so far are preserved**
+(they resume if the Assistant is redeployed). Only restore `phonewatch_ds.pre_assistant.db` if the DB
+itself is suspected (that discards incidents recorded after the backup).
+To disable only the chat: `assistant.enabled: false` in `config.yaml` + restart (analytics keep collecting).
+
+**Enabling a language model (needs an approved external-data policy first)**
+```yaml
+assistant:
+  provider:
+    name: openai_compatible
+    base_url: "https://<endpoint>/v1"      # any /chat/completions API
+    model: "<model>"
+    api_key_env: NUMENOR_ASSISTANT_API_KEY # put the key in .env, never in config.yaml
+    approved: true                         # false/absent = the provider is never called
+```
+Until then the Assistant uses the local rules matcher and is labelled "Basic question matching (no AI model)".
+
+**Dev / review server (synthetic data only, 127.0.0.1)**: `python scripts/dev_assistant.py --port 8031`,
+then open `http://127.0.0.1:8031/dev/login/root` (superadmin) or `/dev/login/ops` (admin).
+Benchmarks: `python scripts/bench_analytics.py`, `python scripts/bench_gil.py [--proc]`.

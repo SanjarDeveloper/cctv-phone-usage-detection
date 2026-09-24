@@ -37,15 +37,18 @@ export function summarize(h) {
 const ROUTES = {
   live: {title: 'Live', load: () => import('./live.js')},
   incidents: {title: 'Incidents', load: () => import('./incidents.js')},
+  assistant: {title: 'Assistant', load: () => import('./assistant.js')},
   system: {title: 'System', load: () => import('./system.js')},
   settings: {title: 'Settings', load: () => import('./settings.js')},
 };
 let current = null;
+let assistantOn = false;
 
 async function route() {
   const [name, ...rest] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'live').split('/');
   let key = ROUTES[name] ? name : 'live';
   if (key === 'settings' && session.role !== 'superadmin') { history.replaceState(null, '', '#/live'); key = 'live'; }
+  if (key === 'assistant' && !assistantOn) { history.replaceState(null, '', '#/live'); key = 'live'; }
   const r = ROUTES[key];
   $$('#nav a').forEach(a => a.dataset.route === key ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   $('#title').textContent = r.title;
@@ -129,6 +132,8 @@ async function main() {
   $('#who-role').textContent = {superadmin: 'Super administrator', admin: 'Administrator'}[session.role] || 'Viewer';
   $('#tools-link').hidden = session.role !== 'superadmin';
   $('#nav a[data-route=settings]').hidden = session.role !== 'superadmin';
+  try { assistantOn = !!(await api('/api/assistant/meta')).enabled; } catch { assistantOn = false; }
+  $('#nav a[data-route=assistant]').hidden = !assistantOn;
   $('#lang-slot').innerHTML = languagePicker('lang-menu');
   $('#lang-menu').addEventListener('change', e => setLang(e.target.value));
   startTranslation();

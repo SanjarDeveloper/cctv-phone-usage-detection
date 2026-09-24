@@ -48,6 +48,38 @@ class RateLimited(Exception):
     pass
 
 
+def execute_report(db_path, as_of, session, access, cams_cfg, tz, spec, periods) -> dict:
+    """Run one approved report on one read-only snapshot. Module-level so it can run in a separate
+    worker process: report arithmetic then never competes with the detection probe for the GIL."""
+    with Snapshot(db_path, as_of, session) as snap:
+        R = Reports(snap, access, cams_cfg, tz)
+        P = periods.get("period")
+        kw = dict(cameras=spec.get("cameras"), review=spec.get("review", "default"),
+                  include_detector_only=bool(spec.get("include_detector_only")))
+        rep = spec["report"]
+        if rep == "usage_summary":
+            return R.get_usage_summary(P, **kw)
+        if rep == "compare_usage":
+            return R.compare_usage(P, periods["compare_to"], **kw)
+        if rep == "usage_ranking":
+            out = R.get_usage_ranking(P, spec.get("group_by", "camera"), spec.get("metric", "supported_duration"),
+                                      spec.get("limit", 10), **kw)
+            if out.get("insufficient_identity"):
+                out["_fallback"] = R.find_incidents(P, order="longest", limit=10, **kw)
+            return out
+        if rep == "usage_trend":
+            return R.get_usage_trend(P, spec.get("bucket", "hour"), **kw)
+        if rep == "find_incidents":
+            return R.find_incidents(P, order=spec.get("order", "longest"), limit=spec.get("limit", 10), **kw)
+        if rep == "incident_details":
+            return R.get_incident_details(spec["incident_id"])
+        if rep == "notification_summary":
+            return R.get_notification_summary(P, cameras=spec.get("cameras"))
+        if rep == "monitoring_coverage":
+            return R.get_monitoring_coverage(P, cameras=spec.get("cameras"))
+        raise ValueError("unsupported report")
+
+
 class Assistant:
     def __init__(self, get_cfg, db_path: str, assistant_db: str, session_id=lambda: None, get_cams=None):
         self.get_cfg, self.db_path, self.adb_path, self.session_id = get_cfg, db_path, assistant_db, session_id
@@ -88,6 +120,17 @@ class Assistant:
         configured = getattr(p, "configured", True)
         return {"name": p.name if configured else "rules", "ai": bool(getattr(p, "ai", False) and configured),
                 "provider_unconfigured": bool(getattr(p, "ai", False) and not configured)}
+
+    def _pool(self):
+        """assistant.isolate_reports (default on in production config): a spawned worker process pool."""
+        if not self.cfg.get("isolate_reports", False):
+            return None
+        if getattr(self, "_proc_pool", None) is None:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            self._proc_pool = ProcessPoolExecutor(max_workers=int(self.cfg.get("report_workers", 2)),
+                                                  mp_context=multiprocessing.get_context("spawn"))
+        return self._proc_pool
 
     # ------------------------------------------------------------ permissions
     def access_for(self, username: str, role: str) -> Access | None:
@@ -351,42 +394,17 @@ class Assistant:
         spec = plan.spec
         cams_cfg = self.get_cams()
 
-        def work():
-            t1 = time.perf_counter()
-            with Snapshot(self.db_path, as_of, self.session_id()) as snap:
-                R = Reports(snap, access, cams_cfg, tz)
-                P = plan.periods.get("period")
-                kw = dict(cameras=spec.get("cameras"), review=spec.get("review", "default"),
-                          include_detector_only=bool(spec.get("include_detector_only")))
-                rep = spec["report"]
-                if rep == "usage_summary":
-                    out = R.get_usage_summary(P, **kw)
-                elif rep == "compare_usage":
-                    out = R.compare_usage(P, plan.periods["compare_to"], **kw)
-                elif rep == "usage_ranking":
-                    out = R.get_usage_ranking(P, spec.get("group_by", "camera"), spec.get("metric", "supported_duration"),
-                                              spec.get("limit", 10), **kw)
-                    if out.get("insufficient_identity"):
-                        out["_fallback"] = R.find_incidents(P, order="longest", limit=10, **kw)
-                elif rep == "usage_trend":
-                    out = R.get_usage_trend(P, spec.get("bucket", "hour"), **kw)
-                elif rep == "find_incidents":
-                    out = R.find_incidents(P, order=spec.get("order", "longest"), limit=spec.get("limit", 10), **kw)
-                elif rep == "incident_details":
-                    out = R.get_incident_details(spec["incident_id"])
-                elif rep == "notification_summary":
-                    out = R.get_notification_summary(P, cameras=spec.get("cameras"))
-                elif rep == "monitoring_coverage":
-                    out = R.get_monitoring_coverage(P, cameras=spec.get("cameras"))
-                else:
-                    raise ValueError("unsupported report")
-            self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
-            return out
-
         async with self.report_sem:
             if cancel.is_set():
                 raise Cancelled()
-            out = await asyncio.to_thread(work)
+            args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
+            pool = self._pool()
+            t1 = time.perf_counter()
+            if pool is None:
+                out = await asyncio.to_thread(execute_report, *args)
+            else:
+                out = await asyncio.get_running_loop().run_in_executor(pool, execute_report, *args)
+            self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
         if cancel.is_set():
             raise Cancelled()
         out["_focus"] = spec.get("focus")
