@@ -386,9 +386,17 @@ class App:
         for om, b in phone_objs:
             self._style_phone(om, any(u == b or u == tuple(float(x) for x in b) for u in used))
         cam.tracks_view, cam.people, cam.phones = view, len(persons), len(phone_objs)
+        owners = {e.phone_box: tid for tid, e in ev.items() if e.phone_box is not None and e.has_phone}
+        phones_view = []
+        for om, b in phone_objs:
+            bb = tuple(float(x) for x in b)
+            owner = next((t for pb, t in owners.items() if abs(pb[0] - bb[0]) < 2 and abs(pb[1] - bb[1]) < 2), None)
+            phones_view.append({"box": [round(bb[0] / self.W, 4), round(bb[1] / self.H, 4),
+                                        round(bb[2] / self.W, 4), round(bb[3] / self.H, 4)],
+                                "owner": owner, "in_hand": owner is not None and ev[owner].level == NEAR})
         server.hub.publish({"type": "tracks", "camera": cam.name, "fps": round(cam.fps, 1),
                             "people": cam.people, "phones": cam.phones, "t": wall, "frame_ts": frame_ts,
-                            "frame": cam.frames, "tracks": view})
+                            "frame": cam.frames, "tracks": view, "phone_boxes": phones_view[:40]})
 
     def _schedule(self, buf, fm, cam, judged, keys, ev, mono, wall, frame_ts):
         surf = None

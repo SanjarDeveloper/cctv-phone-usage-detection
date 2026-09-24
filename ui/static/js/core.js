@@ -1,5 +1,9 @@
 // Shared plumbing: API client (cookie session + CSRF), live metadata socket, small UI helpers.
+import {current as lang} from './i18n.js';
 export const $ = (s, el = document) => el.querySelector(s);
+const LOCALE = {en: undefined, ru: 'ru-RU', uz: 'uz-Latn-UZ'};
+const UNITS = {en: ['s', 'min', 'h', 'just now', 'ago'], ru: ['с', 'мин', 'ч', 'только что', 'назад'],
+               uz: ['s', 'daq', 'soat', 'hozirgina', 'oldin']};
 export const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 export const icon = (id, cls = '') => `<svg class="icon ${cls}" aria-hidden="true"><use href="/static/img/icons.svg#i-${id}"/></svg>`;
@@ -99,20 +103,22 @@ export function confirmDialog({title, body = '', confirm = 'Confirm', danger = f
 }
 
 // ------------------------------------------------------------------ formatting
-export const fmtTime = t => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false});
-export const fmtDate = t => new Date(t * 1000).toLocaleDateString([], {day: '2-digit', month: 'short', year: 'numeric'});
+export const fmtTime = t => new Date(t * 1000).toLocaleTimeString(LOCALE[lang()], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false});
+export const fmtDate = t => new Date(t * 1000).toLocaleDateString(LOCALE[lang()], {day: '2-digit', month: 'short', year: 'numeric'});
 export const fmtDateTime = t => `${fmtDate(t)}, ${fmtTime(t)}`;
 export function fmtDur(s) {
   if (s == null) return '—';
-  if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)} s`;
+  const [us, um] = UNITS[lang()];
+  const n = v => v.toLocaleString(LOCALE[lang()]);
+  if (s < 60) return `${n(+s.toFixed(s < 10 ? 1 : 0))} ${us}`;
   const m = Math.floor(s / 60), r = Math.round(s % 60);
-  return `${m} min ${r} s`;
+  return `${m} ${um} ${r} ${us}`;
 }
 export function ago(t) {
-  const s = Math.max(0, Date.now() / 1000 - t);
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const s = Math.max(0, Date.now() / 1000 - t), [, um, uh, just, agoW] = UNITS[lang()];
+  if (s < 60) return just;
+  if (s < 3600) return `${Math.floor(s / 60)} ${um} ${agoW}`;
+  if (s < 86400) return `${Math.floor(s / 3600)} ${uh} ${agoW}`;
   return fmtDate(t);
 }
 

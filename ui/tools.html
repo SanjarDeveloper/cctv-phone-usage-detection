@@ -120,7 +120,7 @@ dialog img{display:block;max-width:100%;max-height:80vh}
       <div class="f wide">
         <div class="bar" style="margin:0"><button class="b p" id="run">Run on all bench items</button>
           <div class="progress"><i id="prog"></i></div><span id="prog-t" class="num"></span></div>
-        <span class="help" style="color:var(--muted);font-size:12px">While a run is going, live VLM checks pause (no VLM alerts for that time, usually well under a minute).</span>
+        <span class="help" style="color:var(--muted);font-size:12px">Runs share the verifier at the lowest priority: live checks are never paused.</span>
       </div>
     </div>
     <div class="card">
@@ -174,6 +174,10 @@ dialog img{display:block;max-width:100%;max-height:80vh}
 <dialog id="dlg"><img id="dlg-img" alt=""></dialog>
 <div class="toast" id="toast"></div>
 
+<script type="module">
+import {startTranslation} from '/static/js/i18n.js';
+startTranslation();
+</script>
 <script>
 const $ = s => document.querySelector(s);
 // Signed-in session (HttpOnly cookie) + the session's CSRF token; nothing is stored in the browser.

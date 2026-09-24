@@ -1,7 +1,7 @@
 // Live monitoring: camera grid, WebRTC players, metadata overlays, "now" and recent incidents.
 import {$, $$, api, esc, icon, live, ago, fmtDur, toast} from './core.js';
 import {health} from './app.js';
-import {t} from './i18n.js';
+import {t as tr} from './i18n.js';
 
 let CFG = null, root = null, unsub = [], players = new Map(), cams = new Map(), timers = [], io = null;
 const pref = (k, d) => { try { return localStorage.getItem('nm.live.' + k) ?? d; } catch { return d; } };
@@ -296,8 +296,7 @@ function onHealth() {
   else if (h && h.verification.state === 'down') b.innerHTML = `<div class="banner warn">${icon('warn')}<div><b>Verification unavailable.</b>
       People are still tracked, but phone use cannot be confirmed, so no incidents are raised or sent until it recovers.
       <a href="#/system">System status</a></div></div>`;
-  else b.innerHTML = `<div class="banner info" style="padding:8px 14px;margin-bottom:14px">${icon('phone', 'sm')}<div style="font-size:12.5px">
-      Pilot coverage: <b>screen use only</b> — phone calls are not detected. People are shown as temporary track numbers, not identities.</div></div>`;
+  else b.innerHTML = '';
 }
 
 // ------------------------------------------------------------------ metadata + overlays
@@ -316,7 +315,15 @@ function onMsg(d) {
   }
 }
 
-const COL = {active: '#ff4d4f', candidate: '#ffb020', idle: 'rgba(235,235,235,.7)'};
+const COL = {active: '#ff4d4f', candidate: '#ffb020', idle: '#e8e8e8', phone: '#5cc8ff'};
+
+function label(g, text, x, y, bg, fg, maxX) {
+  g.font = '600 12px Barlow, system-ui, sans-serif';
+  const w = g.measureText(text).width + 10, h = 18;
+  const lx = Math.min(Math.max(0, x), Math.max(0, maxX - w)), ly = y - h < 0 ? y : y - h;   // keep inside the frame
+  g.fillStyle = bg; g.fillRect(lx, ly, w, h);
+  g.fillStyle = fg; g.fillText(text, lx + 5, ly + 9.5);
+}
 
 function renderOverlays() {
   const now = Date.now() / 1000 + (window.__skew || 0), maxAge = (CFG.overlay_max_age_s || 1), delay = (CFG.overlay_delay_ms || 0) / 1000;
@@ -332,31 +339,45 @@ function renderOverlays() {
     const g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, box.width, box.height);
     const tracks = stale ? [] : d.tracks;                        // stale metadata never stays on screen
-    const activeNow = tracks.filter(t => t.state === 'active');
+    const phones = stale ? [] : (d.phone_boxes || []);
+    const activeNow = tracks.filter(p => p.state === 'active');
     c.el.classList.toggle('alarm', activeNow.length > 0);
     c.el.querySelector('[data-k=alarm]').textContent = activeNow.length
-      ? `Phone use · ${activeNow.map(t => 'Person ' + t.id).join(', ')}` : 'Phone use';
+      ? `Phone use · ${activeNow.map(p => 'Person ' + p.id).join(', ')}` : 'Phone use';
     c.el.querySelector('[data-k=last]').textContent = stale && c.last ? 'Analysis data stale' : '';
-    for (const t of tracks) if (t.state !== 'idle') rows.push({cam: c.name, ...t});
-    if (!overlay || !tracks.length || c.vstate === 'offline') return;
+    for (const p of tracks) if (p.state !== 'idle') rows.push({cam: c.name, ...p});
+    if (!overlay || c.vstate === 'offline' || (!tracks.length && !phones.length)) return;
     const vw = c.video.videoWidth || 2304, vh = c.video.videoHeight || 1296;
     const s = Math.min(box.width / vw, box.height / vh), ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
-    g.font = '600 13px Barlow, system-ui, sans-serif'; g.textBaseline = 'middle';
-    for (const t of tracks) {
-      const [x1, y1, x2, y2] = t.box;
-      const X = ox + x1 * vw * s, Y = oy + y1 * vh * s, W = (x2 - x1) * vw * s, H = (y2 - y1) * vh * s;
-      const col = COL[t.state] || COL.idle;
-      g.lineWidth = t.state === 'active' ? 3 : t.state === 'candidate' ? 2 : 1.25;
-      g.strokeStyle = col; g.setLineDash(t.state === 'candidate' ? [6, 4] : []);   // dashed = not confirmed (not colour alone)
-      g.strokeRect(X, Y, W, H); g.setLineDash([]);
-      if (t.state === 'idle' && box.width < 520) continue;          // small tiles: label only people that matter
-      const label = t.state === 'active' ? `Person ${t.id} · phone use ${Math.round(t.use)} s`
-        : t.state === 'candidate' ? `Person ${t.id} · checking ${t.credit.toFixed(1)} s` : `Person ${t.id}`;
-      const txt = t(label), tw = g.measureText(txt).width + 12, ly = Math.max(0, Y - 20);
-      g.fillStyle = t.state === 'idle' ? 'rgba(20,20,20,.8)' : col;
-      g.fillRect(X, ly, tw, 20);
-      g.fillStyle = t.state === 'idle' ? '#ffffff' : t.state === 'candidate' ? '#1a1200' : '#ffffff';
-      g.fillText(txt, X + 6, ly + 10.5);
+    const map = b => [ox + b[0] * vw * s, oy + b[1] * vh * s, (b[2] - b[0]) * vw * s, (b[3] - b[1]) * vh * s];
+    g.textBaseline = 'middle';
+    const small = box.width < 480;
+    // people: idle = white outline (always visible), checking = dashed amber, confirmed = solid red
+    for (const p of [...tracks].sort((a, b) => (a.state === 'idle') - (b.state === 'idle')).reverse()) {
+      const [X, Y, W, H] = map(p.box);
+      const col = COL[p.state] || COL.idle;
+      g.save();
+      g.shadowColor = 'rgba(0,0,0,.65)'; g.shadowBlur = 3;                       // readable on bright footage
+      g.lineWidth = p.state === 'active' ? 3 : 2; g.strokeStyle = col;
+      g.setLineDash(p.state === 'candidate' ? [7, 4] : []);                      // dashed = not confirmed (not colour alone)
+      g.globalAlpha = p.state === 'idle' ? .85 : 1;
+      g.strokeRect(X, Y, W, H);
+      g.restore();
+      const txt = p.state === 'active' ? tr(`Person ${p.id} · phone use ${Math.round(p.use)} s`)
+        : p.state === 'candidate' ? tr(`Person ${p.id} · checking ${p.credit.toFixed(1)} s`) : tr(`Person ${p.id}`);
+      if (small && p.state === 'idle') label(g, String(p.id), X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
+      else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
+                 p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
+    }
+    // phones: thin blue box; solid when held near a wrist, dashed when not attributed
+    for (const ph of phones) {
+      const [X, Y, W, H] = map(ph.box);
+      g.save();
+      g.lineWidth = 2; g.strokeStyle = COL.phone; g.setLineDash(ph.owner == null ? [3, 3] : []);
+      g.shadowColor = 'rgba(0,0,0,.6)'; g.shadowBlur = 2;
+      g.strokeRect(X - 2, Y - 2, W + 4, H + 4);
+      g.restore();
+      if (!small) label(g, tr('Phone'), X - 2, Y + H + 20, COL.phone, '#06202b', box.width);
     }
   });
   renderNow(rows);
