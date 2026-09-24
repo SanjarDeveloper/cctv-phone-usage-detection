@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Numenor</title>
+<link rel="icon" href="/static/img/mark.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/barlow-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/css/numenor.css">
+</head>
+<body>
+<a class="sr-only" href="#view">Skip to content</a>
+<div class="shell" id="shell">
+  <aside class="side" id="side" aria-label="Primary">
+    <div class="brand">
+      <img class="brand-mark" src="/static/img/mark.svg" alt="">
+      <div class="brand-text"><div class="brand-name">NUMENOR</div><div class="brand-sub">Monitoring console</div></div>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#/live" data-route="live"><svg class="icon"><use href="/static/img/icons.svg#i-live"/></svg><span class="label-text">Live</span></a>
+      <a href="#/incidents" data-route="incidents"><svg class="icon"><use href="/static/img/icons.svg#i-incidents"/></svg><span class="label-text">Incidents</span><span class="badge-count" id="nav-active" hidden></span></a>
+      <a href="#/system" data-route="system"><svg class="icon"><use href="/static/img/icons.svg#i-system"/></svg><span class="label-text">System</span></a>
+      <a href="#/settings" data-route="settings"><svg class="icon"><use href="/static/img/icons.svg#i-settings"/></svg><span class="label-text">Settings</span></a>
+    </nav>
+    <div class="side-foot">
+      <button class="btn ghost collapse-btn" id="collapse" aria-label="Collapse sidebar" aria-expanded="true">
+        <svg class="icon"><use href="/static/img/icons.svg#i-panel"/></svg><span class="label-text">Collapse</span>
+      </button>
+    </div>
+  </aside>
+  <div class="main">
+    <header class="head">
+      <button class="btn ghost icon-only menu-btn" id="menu" aria-label="Open navigation" aria-expanded="false" aria-controls="side">
+        <svg class="icon"><use href="/static/img/icons.svg#i-menu"/></svg>
+      </button>
+      <h1 id="title">Live</h1>
+      <div class="spacer"></div>
+      <button class="status-sum" id="status-sum" aria-live="polite" title="System status">
+        <svg class="icon sm"><use href="/static/img/icons.svg#i-dot"/></svg><span class="status-label">Checking…</span>
+      </button>
+      <span class="clock" id="clock" aria-label="Local time"></span>
+      <div class="acct">
+        <button class="acct-btn" id="acct" aria-haspopup="menu" aria-expanded="false">
+          <span class="avatar" id="avatar"></span><span class="uname" id="uname"></span>
+          <svg class="icon sm"><use href="/static/img/icons.svg#i-chevron-down"/></svg>
+        </button>
+        <div class="menu" id="acct-menu" role="menu" hidden>
+          <div class="who"><div id="who-name" style="font-weight:600"></div><div class="faint" id="who-role" style="font-size:12px"></div></div>
+          <a href="/tools" role="menuitem" id="tools-link" hidden><svg class="icon sm"><use href="/static/img/icons.svg#i-tool"/></svg>Advanced tools</a>
+          <button role="menuitem" id="logout"><svg class="icon sm"><use href="/static/img/icons.svg#i-logout"/></svg>Sign out</button>
+        </div>
+      </div>
+    </header>
+    <main class="content" id="view" tabindex="-1"></main>
+  </div>
+</div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/js/app.js" type="module"></script>
+</body>
+</html>

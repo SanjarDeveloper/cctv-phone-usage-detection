@@ -9,7 +9,7 @@ P=/media/egox/42/PHONEWATCH_DS
 case "$1" in
 up)
   mkdir -p $T/data
-  rm -rf $T/app $T/ui $T/scripts
+  rm -rf $T/app $T/ui $T/scripts 2>/dev/null || true    # root-owned __pycache__ may remain; tar overwrites sources
   tar xzf "$2" -C $T
   python3 - <<'EOF'
 import yaml

@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PhoneWatch Configurator</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<title>Advanced tools · Numenor</title>
+<link rel="icon" href="/static/img/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/css/numenor.css">
 <style>
 :root{
-  --bg:#0b0e14; --panel:#121722; --panel2:#171d2a; --line:#232b3b; --text:#e6e9f0; --muted:#8b93a7;
-  --accent:#4f8cff; --ok:#22c55e; --warn:#f5b50b; --bad:#ef4444; --radius:14px; --mono:'JetBrains Mono',ui-monospace,monospace;
+  --panel:var(--surface); --panel2:var(--surface-2); --line:var(--border); --muted:var(--text-2);
+  --bad:var(--danger); --radius:var(--r-lg);
 }
 *{box-sizing:border-box}
-html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,system-ui,sans-serif}
-header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,#10151f,#0b0e14);position:sticky;top:0;z-index:5}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
+header{display:flex;align-items:center;gap:14px;padding:14px 22px;border-bottom:1px solid var(--line);background:var(--bg);position:sticky;top:0;z-index:5}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
-.logo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,#4f8cff,#7c3aed);display:grid;place-items:center;font-size:16px}
+.logo{width:30px;height:30px;border-radius:9px;background:url(/static/img/mark.svg) center/cover;display:grid;place-items:center;font-size:16px}
 .brand small{display:block;font-weight:500;font-size:11px;color:var(--muted);letter-spacing:.4px}
 .spacer{flex:1}
 a{color:var(--accent);text-decoration:none}
@@ -78,9 +78,9 @@ dialog img{display:block;max-width:100%;max-height:80vh}
 </head>
 <body>
 <header>
-  <div class="brand"><div class="logo">⚙️</div><div>Configurator<small>TUNE · TEST · APPLY</small></div></div>
+  <div class="brand"><div class="logo"></div><div>Configurator<small>TUNE · TEST · APPLY</small></div></div>
   <div class="tabs"><button class="on" data-tab="live">Live settings</button><button data-tab="bench">Test bench</button><button data-tab="queue">Label queue</button></div>
-  <div class="spacer"></div>
+  <div class="spacer"></div><a class="btn sm" href="/#/settings">Back to console</a>
   <a href="/">← Live dashboard</a>
 </header>
 
@@ -176,17 +176,19 @@ dialog img{display:block;max-width:100%;max-height:80vh}
 
 <script>
 const $ = s => document.querySelector(s);
-// Changing settings, restarting and bench runs need the admin token (viewing does not).
-// The token is kept in this browser only (localStorage) and sent as X-Admin-Token.
-const tokenKey = 'pw_admin_token';
-const getToken = () => { try { return localStorage.getItem(tokenKey) || ''; } catch { return ''; } };
-const api = async (url, opt = {}, retried = false) => {
-  const r = await fetch(url, {...opt, headers: {'Content-Type': 'application/json', 'X-Admin-Token': getToken()}});
+// Signed-in session (HttpOnly cookie) + the session's CSRF token; nothing is stored in the browser.
+let CSRF = '';
+const ready = fetch('/api/auth/me', {credentials: 'same-origin'}).then(r => {
+  if (r.status === 401) location.replace('/login');
+  return r.json();
+}).then(me => { CSRF = me.csrf || ''; });
+const api = async (url, opt = {}) => {
+  await ready;
+  const method = (opt.method || 'GET').toUpperCase();
+  const headers = {'Content-Type': 'application/json', ...(method !== 'GET' ? {'X-CSRF-Token': CSRF} : {})};
+  const r = await fetch(url, {...opt, credentials: 'same-origin', headers});
+  if (r.status === 401) { location.replace('/login'); throw new Error('Signed out'); }
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401 && !retried) {
-    const t = prompt('Admin token required for this action (see data/admin_token on the server):');
-    if (t) { try { localStorage.setItem(tokenKey, t.trim()); } catch {} return api(url, opt, true); }
-  }
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
 };
@@ -241,7 +243,8 @@ $('#reset').onclick = async () => {
   await api('/api/settings/reset', {method: 'POST', body: 'null'}); toast('Reset to config.yaml'); loadSettings();
 };
 $('#restart').onclick = async () => {
-  await api('/api/restart', {method: 'POST'}); toast('Restarting… back in ~20 s');
+  if (prompt('Restart the pipeline? Detection and alerts pause for about 20-40 s. Type RESTART to confirm.') !== 'RESTART') return;
+  await api('/api/restart', {method: 'POST', body: JSON.stringify({confirm: 'RESTART'})}); toast('Restarting… back in ~20-40 s');
   $('#restart-note').classList.add('hide');
   setTimeout(loadSettings, 25000);
 };
@@ -377,7 +380,7 @@ $('#q-status').onchange = $('#q-verdict').onchange = () => loadQueue(true);
 $('#q-more').onclick = () => loadQueue(false);
 $('#q-export').onclick = async () => {
   try { const r = await api('/api/samples/export', {method: 'POST'}); toast(`Dataset ready: ${r.file} (${r.mb} MB)`);
-        const f = await fetch('/api/samples/export/' + encodeURIComponent(r.file), {headers: {'X-Admin-Token': getToken()}});
+        const f = await fetch('/api/samples/export/' + encodeURIComponent(r.file), {credentials: 'same-origin'});
         if (!f.ok) throw new Error(f.statusText);
         const a = document.createElement('a'); a.href = URL.createObjectURL(await f.blob()); a.download = r.file;
         document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);

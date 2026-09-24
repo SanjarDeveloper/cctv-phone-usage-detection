@@ -1,21 +1,33 @@
-"""FastAPI: dashboard, REST and a WebSocket push hub (fed from the GStreamer thread)."""
+"""FastAPI for the Numenor console: pages, REST, WebSocket push hub, authenticated stream signaling.
+
+Access control (see app/auth.py for the mechanisms)
+  public       /login, /static/*, /healthz (status word only), POST /api/auth/login
+  viewer       every page and GET API, /ws, snapshots, POST incident feedback, WebRTC signaling
+  admin        settings changes, restart, bench, labelling, dataset export, /tools
+  machine key  read-only GET /health, /api/incidents, /api/stats, /api/events  (Authorization: Bearer nmk_...)
+Every state-changing request needs the session's CSRF token (X-CSRF-Token) and a same-host Origin.
+"""
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import os
-import secrets
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, Response
+import httpx
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 import uvicorn
 
-UI = Path(__file__).resolve().parent.parent / "ui" / "index.html"
-SETTINGS_UI = Path(__file__).resolve().parent.parent / "ui" / "settings.html"
+from app.auth import Auth, Session
+
+ROOT = Path(__file__).resolve().parent.parent / "ui"
+COOKIE = "nm_session"
 
 
 class Hub:
@@ -39,27 +51,11 @@ class Hub:
 
 
 hub = Hub()
-app = FastAPI(title="PhoneWatch-DS")
+app = FastAPI(title="Numenor", docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 _core = None
-
-
-def _admin_token() -> str:
-    """PW_ADMIN_TOKEN, else a random token generated once into data/admin_token (mode 600).
-    Viewing (dashboard, video, events, health) never needs it; changing things does."""
-    t = os.environ.get("PW_ADMIN_TOKEN", "").strip()
-    if t:
-        return t
-    p = Path("data/admin_token")
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(secrets.token_urlsafe(18))
-        os.chmod(p, 0o600)
-    return p.read_text().strip()
-
-
-def admin(x_admin_token: str = Header("")):
-    if not hmac.compare_digest(x_admin_token.encode(), _admin_token().encode()):
-        raise HTTPException(401, "admin token required")
+_auth: Auth | None = None
+_g2r = httpx.Client(timeout=httpx.Timeout(8.0, connect=2.0))
 
 
 @app.on_event("startup")
@@ -67,74 +63,239 @@ async def _startup():
     hub.loop = asyncio.get_running_loop()
 
 
+# ---------------------------------------------------------------- auth plumbing
+def _auth_cfg() -> dict:
+    return (_core.cfg.get("auth", {}) if _core else {}) or {}
+
+
+def _is_https(req) -> bool:
+    if req.url.scheme == "https":
+        return True
+    return bool(_auth_cfg().get("trust_proxy", False)) and req.headers.get("x-forwarded-proto", "") == "https"
+
+
+def _client_ip(req) -> str:
+    if _auth_cfg().get("trust_proxy", False) and req.headers.get("x-forwarded-for"):
+        return req.headers["x-forwarded-for"].split(",")[0].strip()
+    return req.client.host if req.client else ""
+
+
+def _session(req) -> Session | None:
+    return _auth.session(req.cookies.get(COOKIE))
+
+
+def _same_origin(req) -> bool:
+    """Origin (or Referer) must be this host. Browsers always send Origin on cross-site POST/PUT/DELETE."""
+    src = req.headers.get("origin") or req.headers.get("referer")
+    if not src:
+        return True                          # non-browser client: the CSRF token check still applies
+    return urlparse(src).netloc == req.headers.get("host", "")
+
+
+class Principal:
+    def __init__(self, session: Session | None = None, key: str | None = None):
+        self.session, self.key = session, key
+
+    @property
+    def name(self) -> str:
+        return self.session.username if self.session else f"key:{self.key}"
+
+
+def viewer(req: Request) -> Principal:
+    s = _session(req)
+    if s:
+        return Principal(s)
+    raise HTTPException(401, "sign in required")
+
+
+def reader(req: Request) -> Principal:
+    """GET endpoints a machine may read with a read-only key."""
+    s = _session(req)
+    if s:
+        return Principal(s)
+    h = req.headers.get("authorization", "")
+    k = _auth.key(h[7:].strip()) if h.lower().startswith("bearer ") else None
+    if k:
+        return Principal(key=k)
+    raise HTTPException(401, "sign in required")
+
+
+def _csrf(req: Request, s: Session):
+    if not _same_origin(req):
+        raise HTTPException(403, "cross-site request rejected")
+    import hmac
+    if not hmac.compare_digest(req.headers.get("x-csrf-token", ""), s.csrf):
+        raise HTTPException(403, "missing or invalid CSRF token")
+
+
+def writer(req: Request) -> Principal:
+    p = viewer(req)
+    _csrf(req, p.session)
+    return p
+
+
+def admin(req: Request) -> Principal:
+    p = viewer(req)
+    if p.session.role != "admin":
+        raise HTTPException(403, "administrator role required")
+    if req.method not in ("GET", "HEAD"):
+        _csrf(req, p.session)
+    return p
+
+
+def _page(name: str) -> HTMLResponse:
+    return HTMLResponse((ROOT / name).read_text(encoding="utf-8"),
+                        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                                 "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff"})
+
+
+@app.middleware("http")
+async def _headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path.startswith("/api/"):
+        resp.headers.setdefault("Cache-Control", "no-store")
+    elif request.url.path.startswith("/static/"):
+        # revalidate (ETag) on every load: a deploy never leaves browsers on stale JS modules
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
+# ---------------------------------------------------------------- pages
+@app.get("/login", response_class=HTMLResponse)
+def login_page(req: Request):
+    if _session(req):
+        return RedirectResponse("/", 303)
+    return _page("login.html")
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
-    return UI.read_text()
+def index(req: Request):
+    if not _session(req):
+        return RedirectResponse("/login", 303)
+    return _page("app.html")
 
 
-@app.get("/settings", response_class=HTMLResponse)
-def settings_page():
-    return SETTINGS_UI.read_text()
+@app.get("/tools", response_class=HTMLResponse)
+def tools_page(req: Request):
+    s = _session(req)
+    if not s:
+        return RedirectResponse("/login", 303)
+    if s.role != "admin":
+        raise HTTPException(403, "administrator role required")
+    return _page("tools.html")
 
 
-# ---------------------------------------------------------------- configurator
+@app.get("/settings")
+def old_settings():
+    return RedirectResponse("/#/settings", 303)
+
+
+@app.get("/healthz")
+def healthz():
+    """Unauthenticated liveness for docker / uptime checks: one word, no details."""
+    return {"status": _core.health()["status"]}
+
+
+# ---------------------------------------------------------------- auth API
+@app.post("/api/auth/login")
+async def login(req: Request, body: dict = Body(...)):
+    if not _same_origin(req):
+        raise HTTPException(403, "cross-site request rejected")
+    token, why = await asyncio.to_thread(_auth.login, str(body.get("username", "")), str(body.get("password", "")),
+                                         _client_ip(req), req.headers.get("user-agent", ""))
+    if why.startswith("throttled"):
+        wait = float(why.split(":")[1])
+        return JSONResponse({"detail": f"Too many attempts. Try again in {int(wait // 60) + 1} min."}, 429,
+                            headers={"Retry-After": str(int(wait) + 1)})
+    if not token:
+        return JSONResponse({"detail": "Incorrect username or password."}, 401)
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(COOKIE, token, max_age=int(_auth.absolute_s), httponly=True, samesite="lax",
+                    secure=_is_https(req) or _auth_cfg().get("cookie_secure") == "always", path="/")
+    return resp
+
+
+@app.post("/api/auth/logout")
+def logout(req: Request):
+    s = _session(req)
+    if s:
+        _csrf(req, s)
+        _auth.logout(req.cookies.get(COOKIE))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def me(p: Principal = Depends(viewer)):
+    s = p.session
+    return {"username": s.username, "role": s.role, "csrf": s.csrf, "expires": s.expires}
+
+
+# ---------------------------------------------------------------- settings (admin)
 @app.get("/api/settings")
-def get_settings():
-    return {"fields": _core.settings.describe(_core.cfg)}
+def get_settings(p: Principal = Depends(viewer)):
+    return {"fields": _core.settings.describe(_core.cfg), "can_edit": p.session.role == "admin"}
 
 
-@app.put("/api/settings", dependencies=[Depends(admin)])
-def put_settings(changes: dict = Body(...)):
+@app.put("/api/settings")
+def put_settings(changes: dict = Body(...), p: Principal = Depends(admin)):
     try:
         return _core.update_settings(changes)
     except (ValueError, KeyError) as e:
         raise HTTPException(400, str(e))
 
 
-@app.post("/api/settings/reset", dependencies=[Depends(admin)])
-def reset_settings(keys: list | None = Body(None)):
+@app.post("/api/settings/reset")
+def reset_settings(keys: list | None = Body(None), p: Principal = Depends(admin)):
     _core.settings.reset(keys)
     _core.cfg = _core.settings.merged()
     _core.apply_live()
     return {"ok": True}
 
 
-@app.post("/api/restart", dependencies=[Depends(admin)])
-def restart():
-    """Pipeline-level settings need a restart: exit, docker's restart policy brings us back (~20 s)."""
+@app.post("/api/restart")
+def restart(body: dict = Body(...), p: Principal = Depends(admin)):
+    """Pipeline-level settings need a restart: exit, docker's restart policy brings us back (~20-40 s).
+    The client must send {"confirm": "RESTART"} (typed by the operator in a confirmation dialog)."""
+    if body.get("confirm") != "RESTART":
+        raise HTTPException(400, 'confirmation required: {"confirm": "RESTART"}')
+    import logging
+    logging.getLogger("phonewatch").warning("restart requested by %s", p.name)
     from gi.repository import GLib
     GLib.timeout_add(500, lambda: (_core.loop.quit(), False)[1])
-    return {"ok": True, "message": "restarting - back in ~20 s"}
+    return {"ok": True, "message": "Restarting — detection resumes in about 20–40 s."}
 
 
-# ---------------------------------------------------------------- test bench
+# ---------------------------------------------------------------- test bench (admin)
 @app.get("/api/bench/items")
-def bench_items():
+def bench_items(p: Principal = Depends(admin)):
     return _core.bench.items
 
 
 @app.get("/api/bench/items/{item_id}/image")
-def bench_image(item_id: str, margin: float = 0.5, size: int = 378):
+def bench_image(item_id: str, margin: float = 0.5, size: int = 378, p: Principal = Depends(admin)):
     jpg = _core.bench.item_jpeg(item_id, max(0.0, min(margin, 2.0)), max(64, min(size, 1536)))
     if jpg is None:
         raise HTTPException(404)
-    return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+    return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
-@app.put("/api/bench/items/{item_id}", dependencies=[Depends(admin)])
-def bench_label(item_id: str, body: dict = Body(...)):
+@app.put("/api/bench/items/{item_id}")
+def bench_label(item_id: str, body: dict = Body(...), p: Principal = Depends(admin)):
     _core.bench.label(item_id, body.get("label"))
     return {"ok": True}
 
 
-@app.delete("/api/bench/items/{item_id}", dependencies=[Depends(admin)])
-def bench_delete(item_id: str):
+@app.delete("/api/bench/items/{item_id}")
+def bench_delete(item_id: str, p: Principal = Depends(admin)):
     _core.bench.delete_item(item_id)
     return {"ok": True}
 
 
-@app.post("/api/bench/snapshot", dependencies=[Depends(admin)])
-async def bench_snapshot(camera: str = ""):
+@app.post("/api/bench/snapshot")
+async def bench_snapshot(camera: str = "", p: Principal = Depends(admin)):
     cam = camera or _core.cams[0].name
     _core._snap_req = req = {"camera": cam}
     for _ in range(100):
@@ -147,14 +308,14 @@ async def bench_snapshot(camera: str = ""):
     return {"added": req["added"]}
 
 
-@app.post("/api/bench/run", dependencies=[Depends(admin)])
-def bench_run(variant: dict = Body(...)):
+@app.post("/api/bench/run")
+def bench_run(variant: dict = Body(...), p: Principal = Depends(admin)):
     """Runs at the lowest priority on the shared verifier: production verification is never paused."""
     try:
         v = {"name": str(variant.get("name") or "variant"), "prompt": str(variant["prompt"]).strip(),
              "max_tokens": int(variant.get("max_tokens", 6)), "margin": float(variant["margin"]),
              "size": int(variant["size"]),
-             "answer_format": str(variant.get("answer_format") or _core.cfg["judge"].get("answer_format", "categories"))}
+             "answer_format": str(variant.get("answer_format") or _core.cfg["judge"].get("answer_format", "yesno"))}
     except (KeyError, ValueError) as e:
         raise HTTPException(400, f"bad variant: {e}")
     try:
@@ -165,35 +326,36 @@ def bench_run(variant: dict = Body(...)):
 
 
 @app.get("/api/bench/status")
-def bench_status():
+def bench_status(p: Principal = Depends(admin)):
     return _core.bench.status
 
 
 @app.get("/api/bench/runs")
-def bench_runs():
+def bench_runs(p: Principal = Depends(admin)):
     return _core.bench.runs_with_metrics()
 
 
-@app.delete("/api/bench/runs/{run_id}", dependencies=[Depends(admin)])
-def bench_run_delete(run_id: str):
+@app.delete("/api/bench/runs/{run_id}")
+def bench_run_delete(run_id: str, p: Principal = Depends(admin)):
     _core.bench.delete_run(run_id)
     return {"ok": True}
 
 
-@app.post("/api/bench/runs/{run_id}/apply", dependencies=[Depends(admin)])
-def bench_apply(run_id: str):
+@app.post("/api/bench/runs/{run_id}/apply")
+def bench_apply(run_id: str, p: Principal = Depends(admin)):
     r = next((r for r in _core.bench.runs if r["id"] == run_id), None)
     if not r:
         raise HTTPException(404)
     v = r["variant"]
     return _core.update_settings({"judge.prompt": v["prompt"], "judge.max_tokens": v["max_tokens"],
                                   "judge.crop_margin": v["margin"], "judge.crop_max": v["size"],
-                                  "judge.answer_format": v.get("answer_format", "categories")})
+                                  "judge.answer_format": v.get("answer_format", "yesno")})
 
 
-# ---------------------------------------------------------------- training data (label queue)
+# ---------------------------------------------------------------- training data (admin)
 @app.get("/api/samples")
-def samples(status: str = "unlabelled", verdict: str | None = None, limit: int = 60, offset: int = 0):
+def samples(status: str = "unlabelled", verdict: str | None = None, limit: int = 60, offset: int = 0,
+            p: Principal = Depends(admin)):
     rows = _core.samples.queue(status, verdict, max(1, min(limit, 300)), max(0, offset))
     for r in rows:
         r.pop("path", None)               # never expose server paths
@@ -201,20 +363,20 @@ def samples(status: str = "unlabelled", verdict: str | None = None, limit: int =
 
 
 @app.get("/api/samples/stats")
-def samples_stats():
+def samples_stats(p: Principal = Depends(admin)):
     return _core.samples.stats()
 
 
 @app.get("/api/samples/{sid}/image")
-def sample_image(sid: int):
+def sample_image(sid: int, p: Principal = Depends(admin)):
     s = _core.samples.get(sid)
     if not s or not Path(s["path"]).exists():
         raise HTTPException(404)
-    return FileResponse(s["path"], media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+    return FileResponse(s["path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
-@app.put("/api/samples/{sid}", dependencies=[Depends(admin)])
-def sample_label(sid: int, body: dict = Body(...)):
+@app.put("/api/samples/{sid}")
+def sample_label(sid: int, body: dict = Body(...), p: Principal = Depends(admin)):
     try:
         _core.samples.label(sid, body.get("label"), "manual")
     except ValueError as e:
@@ -222,81 +384,171 @@ def sample_label(sid: int, body: dict = Body(...)):
     return {"ok": True}
 
 
-@app.post("/api/samples/export", dependencies=[Depends(admin)])
-def samples_export():
-    p = _core.samples.export("data/exports")
-    return {"file": p.name, "mb": round(p.stat().st_size / 1e6, 1)}
+@app.post("/api/samples/export")
+def samples_export(p: Principal = Depends(admin)):
+    path = _core.samples.export("data/exports")
+    return {"file": path.name, "mb": round(path.stat().st_size / 1e6, 1)}
 
 
-@app.get("/api/samples/export/{name}", dependencies=[Depends(admin)])
-def samples_export_file(name: str):
-    p = Path("data/exports") / Path(name).name          # no path traversal
-    if not p.exists():
+@app.get("/api/samples/export/{name}")
+def samples_export_file(name: str, p: Principal = Depends(admin)):
+    path = Path("data/exports") / Path(name).name          # no path traversal
+    if not path.exists():
         raise HTTPException(404)
-    return FileResponse(p, media_type="application/gzip", filename=p.name)
+    return FileResponse(path, media_type="application/gzip", filename=path.name)
 
 
-@app.post("/api/events/{eid}/feedback")
-def event_feedback(eid: int, body: dict = Body(...)):
-    """Same as the Telegram buttons: store feedback on the incident and label its crops."""
+# ---------------------------------------------------------------- incidents
+def _mask(chat: str) -> str:
+    return "Recipient ••" + str(chat)[-4:]
+
+
+def _day(s: str | None, end=False):
+    if not s:
+        return None
+    try:
+        t = datetime.strptime(s, "%Y-%m-%d").timestamp()
+    except ValueError:
+        raise HTTPException(400, "dates must be YYYY-MM-DD")
+    return t + 86400 if end else t
+
+
+@app.get("/api/incidents")
+def incidents(date_from: str | None = None, date_to: str | None = None, camera: str | None = None,
+              review: str | None = None, delivery: str | None = None, status: str | None = None,
+              include_shadow: bool = False, offset: int = 0, limit: int = 50, p: Principal = Depends(reader)):
+    judges = ("vlm", "yolo", "fpi_shadow") if include_shadow else ("vlm", "yolo")
+    r = _core.store.search(since=_day(date_from), until=_day(date_to, True), camera=camera or None,
+                           review=review or None, delivery=delivery or None, status=status or None,
+                           judges=judges, offset=max(0, offset), limit=max(1, min(limit, 100)))
+    for it in r["items"]:
+        it["has_image"] = bool(it.pop("image_path", None))
+        it.pop("feedback_by", None) if p.key else None
+    return r
+
+
+@app.get("/api/incidents/{eid}")
+def incident(eid: int, p: Principal = Depends(reader)):
+    ev = _core.store.get(eid)
+    if not ev:
+        raise HTTPException(404)
+    ev["has_image"] = bool(ev.pop("image_path", None) and True)
+    rec = _core.store.recipients(eid)
+    for r in rec:
+        r["recipient"] = _mask(r.pop("chat_id"))
+        if r.get("last_error"):
+            r["last_error"] = r["last_error"].replace(getattr(_core.tg, "token", "") or "\0", "<token>")[:160]
+    try:
+        ev["timing"] = json.loads(ev.get("timing") or "{}")
+    except ValueError:
+        ev["timing"] = {}
+    return {"incident": ev, "notifications": rec,
+            "camera_alerts": next((c.alerts for c in _core.cams if c.name == ev["camera"]), None)}
+
+
+@app.post("/api/incidents/{eid}/feedback")
+def incident_feedback(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    """Same as the Telegram buttons: store the review on the incident and label its crops."""
     kind = body.get("kind")
     if kind not in ("correct", "false_alarm"):
         raise HTTPException(400, "kind must be correct or false_alarm")
     if not _core.store.get(eid):
         raise HTTPException(404)
-    _core.store.set_feedback(eid, kind, "dashboard")
-    return {"ok": True, "crops_labelled": _core.on_feedback(eid, kind, "dashboard")}
+    who = f"console:{p.session.username}"
+    _core.store.set_feedback(eid, kind, who)
+    return {"ok": True, "crops_labelled": _core.on_feedback(eid, kind, who)}
 
 
+# kept for the Advanced tools page / older clients
+@app.post("/api/events/{eid}/feedback")
+def event_feedback(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    return incident_feedback(eid, body, p)
+
+
+@app.get("/api/events/{eid}/image")
+def event_image(eid: int, p: Principal = Depends(viewer)):
+    ev = _core.store.get(eid)
+    if not ev or not ev.get("image_path") or not Path(ev["image_path"]).exists():
+        raise HTTPException(404)
+    return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/api/events")
+def events(limit: int = 50, judge: str | None = None, p: Principal = Depends(reader)):
+    rows = _core.store.recent(min(limit, 200), judge=judge)
+    for r in rows:
+        r["has_image"] = bool(r.pop("image_path", None))
+    return rows
+
+
+@app.get("/api/stats")
+def stats(hours: float = 24, judge: str | None = None, p: Principal = Depends(reader)):
+    return _core.store.stats(time.time() - min(hours, 24 * 90) * 3600, judge or _core.judge_mode)
+
+
+# ---------------------------------------------------------------- health / config
 @app.get("/health")
-def health():
+def health(p: Principal = Depends(reader)):
     return _core.health()
 
 
 @app.get("/api/config")
-def config():
-    g = _core.cfg["go2rtc"]
-    return {"go2rtc_port": g.get("public_port", 1984),
-            # without the annotated re-encode the UI plays the camera's own stream and draws boxes itself
-            "overlay": not _core.cfg["video"].get("publish_annotated", True),
-            "cameras": [{"name": c.name, "raw": c.stream, "alerts": c.alerts, "vlm": c.vlm,
-                         "stream": c.out_stream if _core.cfg["video"].get("publish_annotated", True) else c.stream}
-                        for c in _core.cams],
+def config(p: Principal = Depends(viewer)):
+    return {"cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams],
             "usage_seconds": _core.cfg["episode"]["usage_s"],
             "judge": _core.judge_mode,
-            # boxes older than this are not drawn; delay lets the overlay wait for the (later) video
+            "coverage": "screen_use_only",
             "overlay_max_age_s": _core.cfg.get("ui", {}).get("overlay_max_age_s", 1.0),
             "overlay_delay_ms": _core.cfg.get("ui", {}).get("overlay_delay_ms", 0)}
 
 
-@app.get("/api/events")
-def events(limit: int = 50, judge: str | None = None):
-    return _core.store.recent(min(limit, 500), judge=judge)
+# ---------------------------------------------------------------- authenticated WebRTC signaling
+@app.post("/api/stream/{camera}/webrtc")
+async def stream_webrtc(camera: str, req: Request, p: Principal = Depends(writer)):
+    """The browser posts its SDP offer here (session + CSRF checked); we forward it to go2rtc on
+    localhost and return the answer. Only the few-KB SDP passes through Python; media flows directly
+    between go2rtc and the browser (WebRTC, UDP/TCP 8555). Only configured cameras are reachable."""
+    cam = next((c for c in _core.cams if c.name == camera), None)
+    if cam is None:
+        raise HTTPException(404, "unknown camera")
+    offer = (await req.body()).decode("utf-8", "replace")
+    if not offer.startswith("v=0") or len(offer) > 64_000:
+        raise HTTPException(400, "SDP offer expected")
+    api = _core.cfg["go2rtc"].get("api", "http://127.0.0.1:1984").rstrip("/")
+    stream = cam.stream if not _core.cfg["video"].get("publish_annotated", False) else cam.out_stream
+    try:
+        r = await asyncio.to_thread(_g2r.post, f"{api}/api/webrtc", params={"src": stream}, content=offer,
+                                    headers={"Content-Type": "application/sdp"})
+    except httpx.HTTPError:
+        raise HTTPException(502, "video service unreachable")
+    if r.status_code >= 300 or not r.text.startswith("v=0"):
+        raise HTTPException(502, "video service rejected the stream request")
+    return Response(r.text, media_type="application/sdp", headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/stats")
-def stats(hours: float = 24, judge: str | None = None):
-    # default: count only the judge that sends alerts, so shadow episodes don't double the numbers
-    return _core.store.stats(time.time() - hours * 3600, judge or _core.judge_mode)
-
-
-@app.get("/api/events/{eid}/image")
-def event_image(eid: int):
-    ev = _core.store.get(eid)
-    if not ev or not ev.get("image_path") or not Path(ev["image_path"]).exists():
-        raise HTTPException(404)
-    return FileResponse(ev["image_path"], media_type="image/jpeg")
-
-
+# ---------------------------------------------------------------- live metadata
 @app.websocket("/ws")
 async def ws(sock: WebSocket):
+    s = _auth.session(sock.cookies.get(COOKIE))
+    origin = sock.headers.get("origin")
+    if s is None or (origin and urlparse(origin).netloc != sock.headers.get("host", "")):
+        await sock.close(code=4401)          # unauthenticated or cross-site: never accepted
+        return
     await sock.accept()
     q: asyncio.Queue = asyncio.Queue()
     hub.clients.add(q)
     try:
         await sock.send_text(json.dumps({"type": "hello", "health": _core.health()}))
         while True:
-            await sock.send_text(await q.get())
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=30)
+            except asyncio.TimeoutError:
+                # re-check the session regularly: logout / expiry / revocation closes live sockets too
+                if _auth.session(sock.cookies.get(COOKIE), touch=False) is None:
+                    await sock.close(code=4401)
+                    return
+                continue
+            await sock.send_text(msg)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
@@ -304,7 +556,16 @@ async def ws(sock: WebSocket):
 
 
 def start(core, port: int):
-    global _core
+    global _core, _auth
     _core = core
-    cfg = uvicorn.Config(app, host="0.0.0.0", port=port, log_level="warning", ws="websockets")
+    a = core.cfg.get("auth", {}) or {}
+    _auth = Auth(os.environ.get("PW_AUTH_DB", a.get("db", "data/auth.db")),
+                 idle_s=float(a.get("idle_hours", 12)) * 3600, absolute_s=float(a.get("absolute_days", 7)) * 86400)
+    if _auth.user_count() == 0:
+        import logging
+        logging.getLogger("phonewatch").warning(
+            "No console accounts yet - create the first administrator with: "
+            "docker exec -it phonewatch-ds python3 -m app.auth create-admin <username>")
+    cfg = uvicorn.Config(app, host=a.get("bind", "0.0.0.0"), port=port, log_level="warning", ws="websockets",
+                         proxy_headers=bool(a.get("trust_proxy", False)), forwarded_allow_ips="127.0.0.1")
     threading.Thread(target=uvicorn.Server(cfg).run, daemon=True, name="api").start()

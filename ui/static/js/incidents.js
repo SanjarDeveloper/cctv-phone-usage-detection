@@ -1,0 +1,258 @@
+// Incident review: filters (in the URL), bounded pages, detail drawer with review + per-recipient delivery.
+import {$, $$, api, esc, icon, pill, toast, fmtDate, fmtTime, fmtDateTime, fmtDur, ago, REVIEW, DELIVERY, session} from './core.js';
+
+const PAGE = 25;
+let root = null, cfg = null, state = {}, drawerId = null, lastFocus = null;
+
+const qs = () => new URLSearchParams(location.hash.split('?')[1] || '');
+function setQs(p) {
+  const clean = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== '' && v != null && v !== 0 && v !== '0'));
+  const s = new URLSearchParams(clean).toString();
+  const base = '#/incidents' + (drawerId ? `/${drawerId}` : '');
+  history.replaceState(null, '', base + (s ? '?' + s : ''));
+}
+
+export async function mount(el, rest) {
+  root = el;
+  cfg = await api('/api/config');
+  const q = qs();
+  state = {date_from: q.get('date_from') || '', date_to: q.get('date_to') || '', camera: q.get('camera') || '',
+           review: q.get('review') || '', delivery: q.get('delivery') || '', status: q.get('status') || '',
+           page: +(q.get('page') || 0)};
+  el.innerHTML = `
+    <button class="btn sm filter-toggle" id="f-toggle" aria-expanded="false" aria-controls="flt">${icon('filter', 'sm')}Filters<span id="f-n"></span></button>
+    <form class="filters" id="flt" aria-label="Filter incidents">
+      <div class="field"><label for="f-from">From</label><input class="input sm" type="date" id="f-from" name="date_from"></div>
+      <div class="field"><label for="f-to">To</label><input class="input sm" type="date" id="f-to" name="date_to"></div>
+      <div class="field"><label for="f-cam">Camera</label><select class="input sm" id="f-cam" name="camera"><option value="">All cameras</option>
+        ${cfg.cameras.map(c => `<option>${esc(c.name)}</option>`).join('')}</select></div>
+      <div class="field"><label for="f-status">State</label><select class="input sm" id="f-status" name="status">
+        <option value="">Any</option><option value="active">Active</option><option value="resolved">Resolved</option></select></div>
+      <div class="field"><label for="f-review">Review</label><select class="input sm" id="f-review" name="review">
+        <option value="">Any</option><option value="unreviewed">Not reviewed</option><option value="correct">Confirmed</option>
+        <option value="false_alarm">False alarm</option></select></div>
+      <div class="field"><label for="f-delivery">Notification</label><select class="input sm" id="f-delivery" name="delivery">
+        <option value="">Any</option><option value="delivered">Delivered</option><option value="partial">Partly delivered</option>
+        <option value="pending">Sending</option><option value="failed">Failed</option><option value="suppressed">Suppressed (limit)</option>
+        <option value="not_sent">Not sent</option></select></div>
+      <button class="btn sm ghost" type="button" id="f-clear">${icon('x', 'sm')}Clear</button>
+    </form>
+    <div class="panel">
+      <div class="table-wrap" style="overflow-x:auto"><table class="table" aria-describedby="inc-count">
+        <thead><tr><th scope="col"><span class="sr-only">Snapshot</span></th><th scope="col">Started</th><th scope="col">Camera</th>
+          <th scope="col">Person</th><th scope="col">Supported use</th><th scope="col">State</th><th scope="col">Review</th>
+          <th scope="col">Notification</th></tr></thead>
+        <tbody id="rows"></tbody></table></div>
+      <div class="cards" id="cards"></div>
+      <div class="pager"><span id="inc-count" aria-live="polite"></span><span class="spacer"></span>
+        <button class="btn sm" id="prev">${icon('chevron-left', 'sm')}Previous</button>
+        <button class="btn sm" id="next">Next${icon('chevron-right', 'sm')}</button></div>
+    </div>`;
+  for (const [k, id] of [['date_from', 'f-from'], ['date_to', 'f-to'], ['camera', 'f-cam'], ['status', 'f-status'],
+                         ['review', 'f-review'], ['delivery', 'f-delivery']]) {
+    const inp = $('#' + id, el);
+    inp.value = state[k];
+    inp.addEventListener('change', () => { state[k] = inp.value; state.page = 0; load(); });
+  }
+  $('#f-clear', el).addEventListener('click', () => {
+    Object.assign(state, {date_from: '', date_to: '', camera: '', review: '', delivery: '', status: '', page: 0});
+    $$('#flt .input', el).forEach(i => { i.value = ''; }); load();
+  });
+  $('#f-toggle', el).addEventListener('click', e => {
+    const open = $('#flt', el).classList.toggle('open'); e.currentTarget.setAttribute('aria-expanded', String(open));
+  });
+  $('#prev', el).addEventListener('click', () => { state.page--; load(); });
+  $('#next', el).addEventListener('click', () => { state.page++; load(); });
+  await load();
+  update(rest);
+}
+
+export function update(rest) {
+  const id = rest && rest[0] ? parseInt(rest[0], 10) : null;
+  if (id) openDrawer(id); else closeDrawer(true);
+}
+
+export function unmount() { closeDrawer(true); }
+
+async function load() {
+  setQs({...state});
+  const p = new URLSearchParams({limit: PAGE, offset: state.page * PAGE});
+  for (const k of ['date_from', 'date_to', 'camera', 'review', 'delivery', 'status']) if (state[k]) p.set(k, state[k]);
+  const rows = $('#rows', root), cards = $('#cards', root);
+  rows.innerHTML = Array.from({length: 6}, () => `<tr><td colspan="8"><div class="skeleton" style="height:28px"></div></td></tr>`).join('');
+  let r;
+  try { r = await api('/api/incidents?' + p); }
+  catch (e) {
+    rows.innerHTML = `<tr><td colspan="8"><div class="empty">${icon('alert')}<b>Could not load incidents</b><span>${esc(e.message)}</span>
+      <button class="btn sm" id="reload">${icon('refresh', 'sm')}Try again</button></div></td></tr>`;
+    cards.innerHTML = '';
+    $('#reload', root).addEventListener('click', load);
+    return;
+  }
+  const nf = ['date_from', 'date_to', 'camera', 'review', 'delivery', 'status'].filter(k => state[k]).length;
+  const filtered = nf > 0;
+  $('#f-n', root).textContent = nf ? ` · ${nf}` : '';
+  if (!r.items.length) {
+    const msg = filtered ? ['No incidents match these filters', 'Try a wider date range or clear the filters.']
+                         : ['No incidents yet', 'Verified phone-use incidents will appear here.'];
+    rows.innerHTML = `<tr><td colspan="8"><div class="empty">${icon(filtered ? 'filter' : 'check-circle')}<b>${msg[0]}</b><span>${msg[1]}</span></div></td></tr>`;
+    cards.innerHTML = `<div class="empty">${icon(filtered ? 'filter' : 'check-circle')}<b>${msg[0]}</b><span>${msg[1]}</span></div>`;
+  } else {
+    rows.innerHTML = r.items.map(rowHtml).join('');
+    cards.innerHTML = r.items.map(cardHtml).join('');
+  }
+  const from = r.total ? r.offset + 1 : 0, to = r.offset + r.items.length;
+  $('#inc-count', root).textContent = r.total ? `${from}–${to} of ${r.total}` : '0 incidents';
+  $('#prev', root).disabled = state.page <= 0;
+  $('#next', root).disabled = to >= r.total;
+  $$('#rows tr[data-id], #cards [data-id]', root).forEach(tr => {
+    tr.addEventListener('click', () => { location.hash = `#/incidents/${tr.dataset.id}` + (location.hash.includes('?') ? '?' + location.hash.split('?')[1] : ''); });
+    tr.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tr.click(); } });
+  });
+}
+
+const statePill = i => i.ended_at ? `<span class="pill">${icon('check', 'sm')}Resolved</span>`
+                                  : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`;
+const thumb = i => i.has_image ? `<img class="thumb" loading="lazy" alt="" src="/api/events/${i.id}/image">`
+                               : `<span class="thumb none" title="No snapshot stored">${icon('image-off', 'sm')}</span>`;
+const supported = i => i.active_use_s != null ? fmtDur(i.active_use_s) : (i.ended_at ? '—' : '<span style="font-family:var(--font)" class="muted">Ongoing</span>');
+
+function rowHtml(i) {
+  return `<tr data-id="${i.id}" tabindex="0" aria-label="Incident ${i.id}, person ${i.track_id}, ${esc(i.camera)}">
+    <td style="width:80px">${thumb(i)}</td>
+    <td><div>${fmtTime(i.started_at)}</div><div class="faint" style="font-size:12px">${fmtDate(i.started_at)}</div></td>
+    <td>${esc(i.camera)}</td>
+    <td>Person ${i.track_id}${i.judge !== 'vlm' ? ` <span class="pill warn" title="Detector only, not verified">${icon('warn', 'sm')}Unverified</span>` : ''}</td>
+    <td class="mono" style="font-size:13px">${supported(i)}</td>
+    <td>${statePill(i)}</td>
+    <td>${pill(REVIEW[i.feedback] || REVIEW.null)}</td>
+    <td>${pill(DELIVERY[i.delivery_state] || DELIVERY.not_sent)}</td></tr>`;
+}
+
+function cardHtml(i) {
+  return `<div class="inc-mini" data-id="${i.id}" tabindex="0" role="button" style="grid-template-columns:64px 1fr;cursor:pointer">
+    ${thumb(i)}
+    <div style="min-width:0"><div class="t1">Person ${i.track_id} · ${esc(i.camera)}</div>
+      <div class="t2">${fmtDateTime(i.started_at)} · ${supported(i)}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${statePill(i)}${pill(REVIEW[i.feedback] || REVIEW.null)}
+        ${pill(DELIVERY[i.delivery_state] || DELIVERY.not_sent)}</div></div></div>`;
+}
+
+// ------------------------------------------------------------------ detail drawer
+function closeDrawer(silent) {
+  const d = $('#drawer'), b = $('#drawer-back');
+  if (d) d.remove();
+  if (b) b.remove();
+  document.removeEventListener('keydown', drawerKeys);
+  document.documentElement.style.overflow = '';
+  if (drawerId && !silent) {
+    drawerId = null;
+    location.hash = '#/incidents' + (location.hash.includes('?') ? '?' + location.hash.split('?')[1] : '');
+  }
+  drawerId = null;
+  if (lastFocus && !silent) lastFocus.focus();
+}
+
+function drawerKeys(e) {
+  if (e.key === 'Escape') closeDrawer();
+  if (e.key === 'Tab') {                                 // keep focus inside the dialog
+    const f = $$('#drawer button, #drawer a, #drawer [tabindex="0"]').filter(x => !x.disabled);
+    if (!f.length) return;
+    if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+  }
+}
+
+async function openDrawer(id) {
+  if (drawerId === id && $('#drawer')) return;
+  closeDrawer(true);
+  drawerId = id;
+  lastFocus = document.activeElement;
+  const back = document.createElement('div'); back.className = 'drawer-back'; back.id = 'drawer-back';
+  back.addEventListener('click', () => closeDrawer());
+  const d = document.createElement('aside'); d.className = 'drawer'; d.id = 'drawer';
+  d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('aria-labelledby', 'dr-t');
+  d.innerHTML = `<div class="drawer-h"><h2 id="dr-t">Incident</h2><div style="flex:1"></div>
+    <button class="btn ghost icon-only" id="dr-x" aria-label="Close">${icon('x')}</button></div>
+    <div class="drawer-b"><div class="skeleton" style="aspect-ratio:16/9"></div><div class="skeleton" style="height:120px"></div></div>`;
+  document.body.append(back, d);
+  document.documentElement.style.overflow = 'hidden';      // background does not scroll under the dialog
+  $('#dr-x').addEventListener('click', () => closeDrawer());
+  document.addEventListener('keydown', drawerKeys);
+  $('#dr-x').focus();
+  let r;
+  try { r = await api(`/api/incidents/${id}`); }
+  catch (e) {
+    $('.drawer-b', d).innerHTML = `<div class="empty">${icon('alert')}<b>${e.status === 404 ? 'Incident not found' : 'Could not load incident'}</b>
+      <span>${esc(e.message)}</span></div>`;
+    return;
+  }
+  if (drawerId !== id) return;
+  render(d, r);
+}
+
+function render(d, r) {
+  const i = r.incident, t = i.timing || {};
+  const byChat = {};
+  for (const n of r.notifications) (byChat[n.recipient] = byChat[n.recipient] || {})[n.kind] = n;
+  const nState = n => !n ? '<span class="faint">—</span>' : pill({
+    sent: ['ok', 'send', 'Delivered'], pending: ['warn', 'clock', 'Waiting to send'], sending: ['warn', 'clock', 'Sending'],
+    failed: ['danger', 'x-circle', 'Failed'], expired: ['danger', 'clock', 'Expired'], suppressed: ['warn', 'alert', 'Suppressed (limit)'],
+    skipped: ['', 'eye-off', 'Skipped'],
+  }[n.state] || ['', 'dot', n.state]);
+  const verified = i.judge === 'vlm';
+  $('#dr-t', d).textContent = `Person ${i.track_id} · ${i.camera}`;
+  const canReview = session.role === 'admin' || session.role === 'viewer';
+  $('.drawer-b', d).innerHTML = `
+    ${i.has_image ? `<img class="snapshot" src="/api/events/${i.id}/image" alt="Snapshot taken when phone use was confirmed">`
+      : `<div class="snapshot empty" style="display:flex">${icon('image-off')}<span>No snapshot was stored for this incident.</span></div>`}
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      ${i.ended_at ? `<span class="pill">${icon('check', 'sm')}Resolved</span>` : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`}
+      ${verified ? `<span class="pill accent">${icon('shield-check', 'sm')}Verified</span>` : `<span class="pill warn">${icon('warn', 'sm')}Detector only · not verified</span>`}
+      ${pill(REVIEW[i.feedback] || REVIEW.null)}
+    </div>
+    <dl class="kv">
+      <dt>Camera</dt><dd>${esc(i.camera)}${r.camera_alerts === false ? ' <span class="faint">(view only)</span>' : ''}</dd>
+      <dt>Person</dt><dd>Track ${esc(i.track_ids || i.track_id)} <span class="faint">· temporary tracking number, not an identity</span></dd>
+      <dt>Use started</dt><dd>${fmtDateTime(i.started_at)}</dd>
+      <dt>Confirmed</dt><dd>${fmtDateTime(i.alert_at)}</dd>
+      <dt>Ended</dt><dd>${i.ended_at ? fmtDateTime(i.ended_at) : '<span style="color:#ff8a8d">Still active</span>'}</dd>
+      <dt>Supported use</dt><dd>${i.active_use_s != null ? fmtDur(i.active_use_s) : t.supported_s != null ? `${fmtDur(t.supported_s)} at confirmation` : '—'}
+        <div class="faint" style="font-size:12px">Time backed by consecutive positive checks</div></dd>
+      <dt>Elapsed</dt><dd>${i.duration != null ? fmtDur(i.duration) : t.span_s != null ? `${fmtDur(t.span_s)} at confirmation` : '—'}
+        <div class="faint" style="font-size:12px">First to last positive check, including pauses</div></dd>
+      ${i.feedback ? `<dt>Reviewed by</dt><dd>${esc(String(i.feedback_by || '').replace(/^console:/, ''))}</dd>` : ''}
+      <dt>Reference</dt><dd class="mono" style="font-size:12px">#${i.id}${i.episode ? ` · ${esc(i.episode)}` : ''}</dd>
+    </dl>
+    <section><h3 style="margin-bottom:8px">Notifications</h3>
+      ${Object.keys(byChat).length ? `<table class="table" style="font-size:13px"><thead><tr><th>Recipient</th><th>Alert</th><th>Resolved message</th></tr></thead><tbody>
+        ${Object.entries(byChat).map(([who, k]) => `<tr style="cursor:default"><td>${esc(who)}</td>
+          <td>${nState(k.alert)}${k.alert && k.alert.attempts > 1 ? `<div class="faint" style="font-size:11px">${k.alert.attempts} attempts</div>` : ''}
+            ${k.alert && k.alert.maybe_duplicate ? '<div class="faint" style="font-size:11px">may have been delivered twice</div>' : ''}
+            ${k.alert && k.alert.last_error && k.alert.state !== 'sent' ? `<div class="faint" style="font-size:11px">${esc(k.alert.last_error)}</div>` : ''}</td>
+          <td>${nState(k.end)}</td></tr>`).join('')}</tbody></table>`
+      : `<p class="note">${r.camera_alerts === false ? 'This camera is view-only, so no notifications are sent.'
+          : verified ? 'No notification records exist for this incident (sent before delivery tracking was introduced, or notifications were off).'
+          : 'Detector-only records are not sent as notifications.'}</p>`}
+    </section>
+    <p class="note">Only a single snapshot is stored for each incident. Video recordings and identities are not kept by this system.</p>`;
+  const f = document.createElement('div'); f.className = 'drawer-f';
+  f.innerHTML = canReview ? `<span class="faint" style="font-size:12px;flex:1">Was this real phone use?</span>
+    <button class="btn" data-kind="false_alarm" aria-pressed="${i.feedback === 'false_alarm'}">${icon('x-circle', 'sm')}False alarm</button>
+    <button class="btn" data-kind="correct" aria-pressed="${i.feedback === 'correct'}">${icon('check-circle', 'sm')}Correct</button>` : '';
+  d.appendChild(f);
+  $$('[data-kind]', f).forEach(b => b.addEventListener('click', async () => {
+    $$('[data-kind]', f).forEach(x => { x.disabled = true; });
+    try {
+      await api(`/api/incidents/${i.id}/feedback`, {method: 'POST', body: {kind: b.dataset.kind}});
+      toast(b.dataset.kind === 'correct' ? 'Marked as correct.' : 'Marked as false alarm.');
+      const fresh = await api(`/api/incidents/${i.id}`);
+      d.querySelector('.drawer-f').remove();
+      render(d, fresh);
+      load();
+    } catch (e) {
+      toast(e.message, 'err');
+      $$('[data-kind]', f).forEach(x => { x.disabled = false; });
+    }
+  }));
+}

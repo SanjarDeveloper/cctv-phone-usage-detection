@@ -122,6 +122,54 @@ class Store:
                 "per_camera": {p["camera"]: p["n"] for p in per},
                 "per_judge": {x["judge"]: x["n"] for x in sh}}
 
+    # ------------------------------------------------------------------ incident review (console)
+    _DELIVERY = """CASE
+        WHEN d.n IS NULL THEN 'not_sent'
+        WHEN d.suppressed > 0 THEN 'suppressed'
+        WHEN d.pending > 0 THEN 'pending'
+        WHEN d.sent = d.n THEN 'delivered'
+        WHEN d.sent > 0 THEN 'partial'
+        ELSE 'failed' END"""
+
+    def search(self, *, since=None, until=None, camera=None, review=None, delivery=None, status=None,
+               judges=("vlm", "yolo"), offset=0, limit=50) -> dict:
+        """Filtered, paginated incidents. review: correct | false_alarm | unreviewed;
+        delivery: delivered | pending | failed | partial | suppressed | not_sent; status: active | resolved."""
+        where, args = [f"e.judge IN ({','.join('?' * len(judges))})"], list(judges)
+        if since is not None:
+            where.append("e.started_at >= ?"); args.append(since)
+        if until is not None:
+            where.append("e.started_at < ?"); args.append(until)
+        if camera:
+            where.append("e.camera = ?"); args.append(camera)
+        if review == "unreviewed":
+            where.append("e.feedback IS NULL")
+        elif review in ("correct", "false_alarm"):
+            where.append("e.feedback = ?"); args.append(review)
+        if status == "active":
+            where.append("e.ended_at IS NULL")
+        elif status == "resolved":
+            where.append("e.ended_at IS NOT NULL")
+        base = f"""FROM events e LEFT JOIN (SELECT event_id, COUNT(*) n, SUM(state='sent') sent,
+                    SUM(state IN ('pending','sending')) pending, SUM(state='suppressed') suppressed
+                    FROM outbox WHERE kind='alert' GROUP BY event_id) d ON d.event_id = e.id
+                 WHERE {' AND '.join(where)}"""
+        dsel = self._DELIVERY
+        if delivery:
+            base += f" AND {dsel} = ?"
+            args.append(delivery)
+        with self._lock:
+            total = self.db.execute(f"SELECT COUNT(*) {base}", args).fetchone()[0]
+            rows = self.db.execute(f"SELECT e.*, {dsel} AS delivery_state {base} ORDER BY e.id DESC LIMIT ? OFFSET ?",
+                                   (*args, int(limit), int(offset))).fetchall()
+        return {"total": total, "offset": offset, "limit": limit, "items": [dict(r) for r in rows]}
+
+    def recipients(self, event_id: int) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute("SELECT kind, chat_id, state, attempts, created, sent_at, last_error, maybe_duplicate "
+                                   "FROM outbox WHERE event_id=? ORDER BY kind, chat_id", (event_id,)).fetchall()
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------------ outbox
     def outbox_add(self, event_id, chat_ids, kind: str, priority: int, payload: dict, state="pending") -> list[int]:
         now = time.time()

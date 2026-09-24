@@ -1,0 +1,396 @@
+// Live monitoring: camera grid, WebRTC players, metadata overlays, "now" and recent incidents.
+import {$, $$, api, esc, icon, live, ago, fmtDur, toast} from './core.js';
+import {health} from './app.js';
+
+let CFG = null, root = null, unsub = [], players = new Map(), cams = new Map(), timers = [], io = null;
+const pref = (k, d) => { try { return localStorage.getItem('nm.live.' + k) ?? d; } catch { return d; } };
+const setPref = (k, v) => { try { localStorage.setItem('nm.live.' + k, v); } catch {} };
+let layout = pref('layout', 'auto'), overlay = pref('overlay', '1') === '1', panel = pref('panel', '1') === '1', focused = null;
+
+// ------------------------------------------------------------------ WebRTC player (signaling via our authenticated API)
+class Player {
+  constructor(cam, video, onState) {
+    this.cam = cam; this.video = video; this.onState = onState;
+    this.pc = null; this.want = false; this.retry = 0; this.timer = null; this.busy = false; this.lastTry = 0; this.gen = 0;
+  }
+  set(state, detail = '') { this.state = state; this.onState(state, detail); }
+  start() {
+    if (this.want) return;
+    this.want = true; this.retry = 0; this.schedule(0);
+  }
+  stop() {
+    this.want = false; clearTimeout(this.timer); this.timer = null; this.gen++;
+    this.drop();
+    this.video.srcObject = null;
+    this.set('paused');
+  }
+  retryNow() { this.retry = 0; this.schedule(0); }
+  drop() {                                        // detach handlers first: a closing peer must not trigger retries
+    const pc = this.pc; this.pc = null;
+    if (pc) { pc.ontrack = pc.onconnectionstatechange = null; try { pc.close(); } catch {} }
+  }
+  schedule(ms) {
+    clearTimeout(this.timer);
+    const wait = Math.max(ms, 1000 - (Date.now() - this.lastTry));   // never more than one attempt per second
+    this.timer = setTimeout(() => { this.timer = null; this.connect(); }, wait);
+  }
+  async connect() {
+    if (!this.want || this.busy) return;
+    this.busy = true; this.lastTry = Date.now();
+    const gen = ++this.gen;
+    this.drop();
+    this.set(this.retry ? 'reconnecting' : 'connecting', this.why || '');
+    try {
+      const pc = this.pc = new RTCPeerConnection({iceServers: [], bundlePolicy: 'max-bundle'});
+      pc.addTransceiver('video', {direction: 'recvonly'});
+      pc.ontrack = e => { this.video.srcObject = e.streams[0] || new MediaStream([e.track]); };
+      pc.onconnectionstatechange = () => {
+        if (gen !== this.gen) return;
+        const st = pc.connectionState;
+        if (st === 'failed') this.later('Connection lost');
+        else if (st === 'disconnected') setTimeout(() => {           // often recovers by itself within seconds
+          if (gen === this.gen && pc.connectionState === 'disconnected') this.later('Connection interrupted');
+        }, 5000);
+      };
+      this.video.onplaying = () => { if (gen === this.gen) { this.retry = 0; this.why = ''; this.set('live'); } };
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise(res => {                  // non-trickle: wait for host candidates (max 1.5 s)
+        if (pc.iceGatheringState === 'complete') return res();
+        const t = setTimeout(res, 1500);
+        pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
+      });
+      if (gen !== this.gen) return;
+      const r = await api(`/api/stream/${encodeURIComponent(this.cam)}/webrtc`, {method: 'POST', body: pc.localDescription.sdp,
+        headers: {'Content-Type': 'application/sdp'}, raw: true});
+      if (gen !== this.gen) return;
+      await pc.setRemoteDescription({type: 'answer', sdp: await r.text()});
+      setTimeout(() => { if (gen === this.gen && this.state !== 'live') this.later('No video received'); }, 12000);
+    } catch (e) {
+      if (e.status === 401 || gen !== this.gen) return;
+      this.later(e.status === 502 ? 'Video service unavailable' : (e.message || 'Could not start video'));
+    } finally {
+      this.busy = false;
+    }
+  }
+  later(why) {
+    if (!this.want || this.timer) return;         // one pending retry at most
+    this.why = why;
+    this.retry++;
+    this.drop();
+    this.set(this.retry > 3 ? 'offline' : 'reconnecting', why);
+    this.schedule(Math.min(30000, 1500 * 2 ** (this.retry - 1)));
+  }
+}
+
+// ------------------------------------------------------------------ view
+export async function mount(el) {
+  root = el;
+  CFG = await api('/api/config');
+  el.innerHTML = `
+    <div id="live-banner"></div>
+    <div class="live ${panel ? '' : 'no-panel'}" id="live">
+      <section aria-label="Cameras">
+        <div class="toolbar" style="margin-bottom:14px">
+          <div class="seg" role="group" aria-label="Layout">
+            ${[['auto', 'grid-auto', 'Automatic'], ['1', 'grid-1', 'One per row'], ['2', 'grid-2', 'Two per row'], ['3', 'grid-3', 'Three per row']]
+              .map(([v, ic, l]) => `<button data-layout="${v}" aria-pressed="${layout === v}" title="${l}" aria-label="${l}">${icon(ic, 'sm')}</button>`).join('')}
+          </div>
+          <button class="btn sm" id="ov-toggle" aria-pressed="${overlay}">${icon('layers', 'sm')}Overlays</button>
+          <div style="flex:1"></div>
+          <span class="faint" id="cam-count" style="font-size:12px"></span>
+          <button class="btn sm" id="panel-toggle" aria-pressed="${panel}">${icon('panel', 'sm')}<span>Activity</span></button>
+        </div>
+        <div class="grid" id="grid"></div>
+      </section>
+      <aside class="side-panel" id="panel" aria-label="Activity" ${panel ? '' : 'hidden'}>
+        <div class="panel"><div class="panel-h"><h2>Right now</h2><div class="spacer"></div><span class="faint" id="now-n" style="font-size:12px"></span></div>
+          <div id="now"></div></div>
+        <div class="panel"><div class="panel-h"><h2>Recent incidents</h2><div class="spacer"></div><a href="#/incidents" style="font-size:12px">View all</a></div>
+          <div id="recent"><div class="panel-b"><div class="skeleton" style="height:40px"></div></div></div></div>
+      </aside>
+    </div>`;
+  const grid = $('#grid', el);
+  if (!CFG.cameras.length) {
+    grid.innerHTML = `<div class="panel empty" style="grid-column:1/-1">${icon('camera')}<b>No cameras configured</b>
+      <span>Add cameras in the server configuration.</span></div>`;
+  }
+  for (const c of CFG.cameras) grid.appendChild(card(c));
+  $('#cam-count', el).textContent = `${CFG.cameras.length} camera${CFG.cameras.length === 1 ? '' : 's'}`;
+  applyLayout();
+
+  $$('[data-layout]', el).forEach(b => b.addEventListener('click', () => {
+    layout = b.dataset.layout; setPref('layout', layout);
+    $$('[data-layout]', el).forEach(x => x.setAttribute('aria-pressed', String(x === b))); applyLayout();
+  }));
+  $('#ov-toggle', el).addEventListener('click', e => {
+    overlay = !overlay; setPref('overlay', overlay ? '1' : '0'); e.currentTarget.setAttribute('aria-pressed', String(overlay));
+  });
+  $('#panel-toggle', el).addEventListener('click', e => {
+    panel = !panel; setPref('panel', panel ? '1' : '0'); e.currentTarget.setAttribute('aria-pressed', String(panel));
+    $('#panel', el).hidden = !panel; $('#live', el).classList.toggle('no-panel', !panel);
+  });
+
+  // only cameras on screen hold a video connection; hidden ones are released after 5 s
+  io = new IntersectionObserver(entries => {
+    for (const en of entries) {
+      const c = cams.get(en.target.dataset.cam); if (!c) continue;
+      clearTimeout(c.hideTimer);
+      if (en.isIntersecting && isShown(c.name)) c.player.start();
+      else c.hideTimer = setTimeout(() => c.player.stop(), 5000);
+    }
+  }, {threshold: 0.05});
+  cams.forEach(c => io.observe(c.el));
+  window.__nmStart = () => cams.forEach(c => c.player.start());   // test hook: force players on in a hidden tab
+  window.__nmDebug = () => [...cams.values()].map(c => ({cam: c.name, state: c.vstate, why: c.vwhy, want: c.player.want, busy: c.player.busy, gen: c.player.gen, retry: c.player.retry, timer: !!c.player.timer}));
+  document.addEventListener('visibilitychange', onVisibility);
+
+  unsub.push(live.on(onMsg), health.on(onHealth));
+  timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000));
+  document.addEventListener('keydown', onKey);
+  loadRecent();
+}
+
+export function unmount() {
+  unsub.forEach(u => u()); unsub = [];
+  timers.forEach(clearInterval); timers = [];
+  cams.forEach(c => { c.player.stop(); clearTimeout(c.hideTimer); });
+  cams.clear();
+  if (io) io.disconnect();
+  document.removeEventListener('visibilitychange', onVisibility);
+  document.removeEventListener('keydown', onKey);
+  closeFocus(true);
+}
+
+function isShown(name) { return !focused || focused === name; }
+
+function onVisibility() {
+  cams.forEach(c => {
+    clearTimeout(c.hideTimer);
+    if (document.hidden) c.hideTimer = setTimeout(() => c.player.stop(), 30000);
+    else if (isShown(c.name)) c.player.start();
+  });
+}
+
+function applyLayout() {
+  const n = CFG.cameras.length;
+  const cols = layout === 'auto' ? (n <= 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4) : +layout;
+  $('#grid', root).style.setProperty('--cols', cols);
+}
+
+function card(c) {
+  const el = document.createElement('article');
+  el.className = 'cam'; el.dataset.cam = c.name;
+  el.setAttribute('aria-label', `Camera ${c.name}`);
+  el.innerHTML = `
+    <div class="cam-h">
+      ${icon('camera', 'sm')}<span class="name">${esc(c.name)}</span>
+      ${c.alerts ? '' : `<span class="pill" title="This camera is shown but never raises incidents">${icon('eye', 'sm')}View only</span>`}
+      <div class="spacer"></div>
+      <button class="btn sm icon-only ghost" data-act="focus" aria-label="Focus ${esc(c.name)}" title="Focus (double-click video)">${icon('expand', 'sm')}</button>
+    </div>
+    <div class="stage">
+      <video muted playsinline autoplay disablepictureinpicture aria-label="Live video, ${esc(c.name)}"></video>
+      <canvas aria-hidden="true"></canvas>
+      <span class="pill solid-danger alarm-tag" role="status">${icon('phone', 'sm')}<span data-k="alarm">Phone use</span></span>
+      <div class="veil" data-k="veil">${icon('refresh')}<span>Connecting to video…</span></div>
+    </div>
+    <div class="cam-f"><span>People <b data-k="people">–</b></span><span data-k="verifying"></span><span class="faint" data-k="last"></span>
+      <span class="spacer"></span><span data-k="video"></span><span data-k="analysis"></span></div>`;
+  const video = el.querySelector('video');
+  const st = {name: c.name, cfg: c, el, video, canvas: el.querySelector('canvas'), last: null, tbuf: [], vstate: 'standby', vwhy: ''};
+  st.player = new Player(c.name, video, (s, why) => { st.vstate = s; st.vwhy = why; paintCard(st); });
+  cams.set(c.name, st);
+  el.querySelector('[data-act=focus]').addEventListener('click', () => focused ? closeFocus() : openFocus(c.name));
+  el.querySelector('.stage').addEventListener('dblclick', () => focused ? closeFocus() : openFocus(c.name));
+  paintCard(st);
+  return el;
+}
+
+// ------------------------------------------------------------------ focus (fullscreen-style) view
+function openFocus(name) {
+  focused = name;
+  const c = cams.get(name);
+  cams.forEach(o => { if (o.name !== name) o.player.stop(); });   // other cameras stop decoding
+  const wrap = document.createElement('div');
+  wrap.className = 'focus-view'; wrap.id = 'focus'; wrap.setAttribute('role', 'dialog'); wrap.setAttribute('aria-modal', 'true');
+  wrap.setAttribute('aria-label', `Focused camera ${name}`);
+  wrap.innerHTML = `<div class="toolbar"><h2>${esc(name)}</h2><div style="flex:1"></div>
+    <span class="faint" style="font-size:12px">Esc to close</span>
+    <button class="btn sm" id="focus-close">${icon('shrink', 'sm')}Close</button></div>`;
+  c.placeholder = document.createElement('div');
+  c.el.replaceWith(c.placeholder);
+  wrap.appendChild(c.el);
+  c.el.classList.add('focus');
+  document.body.appendChild(wrap);
+  c.el.querySelector('[data-act=focus]').innerHTML = icon('shrink', 'sm');
+  $('#focus-close').addEventListener('click', () => closeFocus());
+  $('#focus-close').focus();
+  c.player.start();
+}
+
+function closeFocus(silent) {
+  const wrap = $('#focus');
+  if (!wrap || !focused) { focused = null; return; }
+  const c = cams.get(focused);
+  focused = null;
+  if (c && c.placeholder) {
+    c.el.classList.remove('focus');
+    c.placeholder.replaceWith(c.el);
+    c.el.querySelector('[data-act=focus]').innerHTML = icon('expand', 'sm');
+    if (!silent) c.el.querySelector('[data-act=focus]').focus();
+  }
+  wrap.remove();
+  if (!silent) cams.forEach(o => { const r = o.el.getBoundingClientRect(); if (r.bottom > 0 && r.top < innerHeight) o.player.start(); });
+}
+
+function onKey(e) { if (e.key === 'Escape' && focused) closeFocus(); }
+
+// ------------------------------------------------------------------ status per camera
+function camHealth(name) {
+  const h = health.data;
+  return h ? h.video.cameras.find(c => c.name === name) : null;
+}
+
+function paintCard(st) {
+  const el = st.el, h = camHealth(st.name), hd = health.data;
+  const vmap = {
+    live: ['ok', 'dot', 'Video live'], connecting: ['', 'refresh', 'Connecting'], reconnecting: ['warn', 'refresh', 'Reconnecting'],
+    offline: ['danger', 'offline', 'Video offline'], paused: ['', 'eye-off', 'Paused'], standby: ['', 'eye-off', 'Standby'],
+  };
+  const [vc, vi, vt] = vmap[st.vstate] || vmap.connecting;
+  el.querySelector('[data-k=video]').outerHTML = `<span data-k="video" class="pill ${vc}" title="${esc(st.vwhy || vt)}" aria-label="${vt}">${icon(vi, 'sm')}<span class="txt">${vt}</span></span>`;
+  // analysis: frames reaching detection + (for alerting cameras) verification available
+  const fresh = st.last && Date.now() / 1000 - st.last.t < 3;
+  let a;
+  if (!h || !h.ok || (!fresh && st.last)) a = ['danger', 'x-circle', 'Analysis stopped', 'No frames are being analysed for this camera'];
+  else if (!st.last) a = ['', 'refresh', 'Analysis starting', 'Waiting for the first analysed frame'];
+  else if (!st.cfg.alerts || !st.cfg.vlm) a = ['', 'scan', 'Detection only', 'People are tracked; this camera does not raise incidents'];
+  else if (hd && hd.verification.state === 'down') a = ['warn', 'warn', 'Verification unavailable', 'Detections cannot be confirmed; alerts are on hold'];
+  else a = ['ok', 'shield-check', 'Analysis active', 'Detection and verification running'];
+  el.querySelector('[data-k=analysis]').outerHTML = `<span data-k="analysis" class="pill ${a[0]}" title="${a[3]}" aria-label="${a[2]}">${icon(a[1], 'sm')}<span class="txt">${a[2]}</span></span>`;
+  const veil = el.querySelector('[data-k=veil]');
+  const veils = {
+    connecting: ['refresh', 'Connecting to video…', false],
+    reconnecting: ['refresh', `Reconnecting… ${esc(st.vwhy)}`, false],
+    offline: ['offline', `<b style="color:var(--text)">Video unavailable</b><br><span class="faint">${esc(st.vwhy || 'No connection')} · retrying automatically</span>`, true],
+    paused: ['eye-off', document.hidden ? 'Video paused while this page is in the background.'
+                                        : 'Video paused while this camera is off screen.', false],
+    standby: ['eye-off', document.hidden ? 'Video starts when this page is visible.' : 'Starting video…', false],
+  };
+  if (st.vstate === 'live') veil.hidden = true;
+  else {
+    const [vi2, txt, retry] = veils[st.vstate] || veils.connecting;
+    veil.hidden = false;
+    veil.innerHTML = `${icon(vi2)}<span>${txt}</span>${retry ? '<button class="btn sm" data-act="retry">Retry now</button>' : ''}`;
+    const rb = veil.querySelector('[data-act=retry]');
+    if (rb) rb.addEventListener('click', () => st.player.retryNow());
+  }
+}
+
+function onHealth() {
+  cams.forEach(paintCard);
+  const h = health.data, b = $('#live-banner', root);
+  if (!b) return;
+  if (health.error) b.innerHTML = `<div class="banner danger">${icon('offline')}<div><b>Server unreachable.</b> Live status and incidents are not updating.</div></div>`;
+  else if (h && h.verification.state === 'down') b.innerHTML = `<div class="banner warn">${icon('warn')}<div><b>Verification unavailable.</b>
+      People are still tracked, but phone use cannot be confirmed, so no incidents are raised or sent until it recovers.
+      <a href="#/system">System status</a></div></div>`;
+  else b.innerHTML = `<div class="banner info" style="padding:8px 14px;margin-bottom:14px">${icon('phone', 'sm')}<div style="font-size:12.5px">
+      Pilot coverage: <b>screen use only</b> — phone calls are not detected. People are shown as temporary track numbers, not identities.</div></div>`;
+}
+
+// ------------------------------------------------------------------ metadata + overlays
+function onMsg(d) {
+  if (d.type === 'tracks') {
+    const c = cams.get(d.camera); if (!c) return;
+    if (window.__skew === undefined) window.__skew = d.t - Date.now() / 1000;
+    c.last = d; c.tbuf.push(d); if (c.tbuf.length > 30) c.tbuf.shift();
+    c.el.querySelector('[data-k=people]').textContent = d.people;
+    const ver = d.tracks.filter(t => t.state === 'candidate').length;
+    c.el.querySelector('[data-k=verifying]').innerHTML = ver ? `<span style="color:var(--warn)">${ver} being checked</span>` : '';
+  } else if (d.type === 'event' || d.type === 'event_end') {
+    loadRecent();
+  } else if (d.type === 'socket') {
+    if (d.state === 'reconnecting') cams.forEach(c => { c.last = null; paintCard(c); });
+  }
+}
+
+const COL = {active: '#ff4d4f', candidate: '#ffb020', idle: 'rgba(235,235,235,.7)'};
+
+function renderOverlays() {
+  const now = Date.now() / 1000 + (window.__skew || 0), maxAge = (CFG.overlay_max_age_s || 1), delay = (CFG.overlay_delay_ms || 0) / 1000;
+  const rows = [];
+  cams.forEach(c => {
+    let d = null;
+    for (const m of c.tbuf) if (m.t <= now - delay) d = m;
+    const stale = !d || now - d.t > maxAge + delay;
+    const cv = c.canvas, box = cv.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (cv.width !== Math.round(box.width * dpr) || cv.height !== Math.round(box.height * dpr)) {
+      cv.width = Math.round(box.width * dpr); cv.height = Math.round(box.height * dpr);
+    }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, box.width, box.height);
+    const tracks = stale ? [] : d.tracks;                        // stale metadata never stays on screen
+    const activeNow = tracks.filter(t => t.state === 'active');
+    c.el.classList.toggle('alarm', activeNow.length > 0);
+    c.el.querySelector('[data-k=alarm]').textContent = activeNow.length
+      ? `Phone use · ${activeNow.map(t => 'Person ' + t.id).join(', ')}` : 'Phone use';
+    c.el.querySelector('[data-k=last]').textContent = stale && c.last ? 'Analysis data stale' : '';
+    for (const t of tracks) if (t.state !== 'idle') rows.push({cam: c.name, ...t});
+    if (!overlay || !tracks.length || c.vstate === 'offline') return;
+    const vw = c.video.videoWidth || 2304, vh = c.video.videoHeight || 1296;
+    const s = Math.min(box.width / vw, box.height / vh), ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
+    g.font = '600 13px Barlow, system-ui, sans-serif'; g.textBaseline = 'middle';
+    for (const t of tracks) {
+      const [x1, y1, x2, y2] = t.box;
+      const X = ox + x1 * vw * s, Y = oy + y1 * vh * s, W = (x2 - x1) * vw * s, H = (y2 - y1) * vh * s;
+      const col = COL[t.state] || COL.idle;
+      g.lineWidth = t.state === 'active' ? 3 : t.state === 'candidate' ? 2 : 1.25;
+      g.strokeStyle = col; g.setLineDash(t.state === 'candidate' ? [6, 4] : []);   // dashed = not confirmed (not colour alone)
+      g.strokeRect(X, Y, W, H); g.setLineDash([]);
+      if (t.state === 'idle' && box.width < 520) continue;          // small tiles: label only people that matter
+      const label = t.state === 'active' ? `Person ${t.id} · phone use ${Math.round(t.use)} s`
+        : t.state === 'candidate' ? `Person ${t.id} · checking ${t.credit.toFixed(1)} s` : `Person ${t.id}`;
+      const tw = g.measureText(label).width + 12, ly = Math.max(0, Y - 20);
+      g.fillStyle = t.state === 'idle' ? 'rgba(20,20,20,.8)' : col;
+      g.fillRect(X, ly, tw, 20);
+      g.fillStyle = t.state === 'idle' ? '#ffffff' : t.state === 'candidate' ? '#1a1200' : '#ffffff';
+      g.fillText(label, X + 6, ly + 10.5);
+    }
+  });
+  renderNow(rows);
+}
+
+let lastNowKey = null;
+function renderNow(rows) {
+  const el = $('#now', root); if (!el) return;
+  rows.sort((a, b) => (b.state === 'active') - (a.state === 'active') || b.credit - a.credit);
+  const key = rows.map(r => `${r.cam}${r.id}${r.state}${Math.round((r.state === 'active' ? r.use : r.credit) * 2)}`).join('|');
+  if (key === lastNowKey) return;
+  lastNowKey = key;
+  $('#now-n', root).textContent = rows.length ? `${rows.length}` : '';
+  el.innerHTML = rows.length ? rows.map(r => `
+    <div class="now-row ${r.state}">
+      ${icon(r.state === 'active' ? 'phone' : 'person', 'sm')}
+      <div style="min-width:0"><div><b>Person ${r.id}</b> <span class="faint">· ${esc(r.cam)}</span></div>
+        <div class="faint" style="font-size:12px">${r.state === 'active' ? `Phone use confirmed · ${fmtDur(r.use)}` : 'Being checked'}</div></div>
+      <div class="meter" aria-hidden="true"><i style="width:${Math.min(100, r.state === 'active' ? 100 : r.credit / CFG.usage_seconds * 100)}%"></i></div>
+    </div>`).join('')
+    : `<div class="empty" style="padding:22px 16px">${icon('shield-check')}<span>No one is being checked for phone use.</span></div>`;
+}
+
+async function loadRecent() {
+  const el = $('#recent', root); if (!el) return;
+  try {
+    const r = await api('/api/incidents?limit=5');
+    el.innerHTML = r.items.length ? r.items.map(i => `
+      <a class="inc-mini" href="#/incidents/${i.id}">
+        ${i.has_image ? `<img class="thumb" loading="lazy" alt="" src="/api/events/${i.id}/image">` : `<span class="thumb none">${icon('image-off', 'sm')}</span>`}
+        <div style="min-width:0"><div class="t1">Person ${i.track_id} · ${esc(i.camera)}</div><div class="t2">${ago(i.started_at)}</div></div>
+        ${i.ended_at ? `<span class="pill">Resolved</span>` : `<span class="pill danger">${icon('dot', 'sm')}Active</span>`}
+      </a>`).join('')
+      : `<div class="empty" style="padding:22px 16px">${icon('check-circle')}<span>No incidents yet.</span></div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="empty" style="padding:22px 16px">${icon('alert')}<span>${esc(e.message)}</span></div>`;
+  }
+}

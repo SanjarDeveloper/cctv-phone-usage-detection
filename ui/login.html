@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Sign in · Numenor</title>
+<link rel="icon" href="/static/img/mark.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/barlow-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/css/numenor.css">
+<style>
+  /* composition: left = hairline-framed stage with the glowing lime tile on crosshair lines (reference motif),
+     right = focused form. No template imagery is copied. */
+  .login { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(440px, .85fr); min-height: 100vh; }
+  .login-art { position: relative; overflow: hidden; margin: 20px 0 20px 20px; border: 1px solid var(--border);
+    border-radius: var(--r-lg); background: radial-gradient(120% 90% at 50% 45%, #202020 0%, #161616 55%, #121212 100%);
+    display: flex; flex-direction: column; justify-content: space-between; padding: 36px 40px; }
+  .login-art svg.field { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .login-art .top, .login-art .bottom { position: relative; z-index: 1; }
+  .login-art .top { display: flex; align-items: center; gap: 12px; }
+  .login-art .bottom { max-width: 520px; }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r);
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 14px; margin-bottom: 18px; }
+  .eyebrow b { color: var(--accent); font-weight: 600; }
+  .login-art .bottom h2 { font-size: 44px; font-weight: 600; line-height: 1.12; letter-spacing: -.01em; }
+  .login-art .bottom h2 span { color: var(--accent); }
+  .login-art .bottom p { color: var(--text-2); font-size: 17px; margin: 16px 0 0; max-width: 460px; }
+  .facts { display: flex; gap: 0; margin-top: 28px; border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden;
+    background: rgba(26,26,26,.7); }
+  .facts div { flex: 1; padding: 14px 18px; border-left: 1px solid var(--border); }
+  .facts div:first-child { border-left: 0; }
+  .facts b { display: block; color: var(--accent); font-size: 24px; font-weight: 600; line-height: 1.1; }
+  .facts span { color: var(--text-2); font-size: 13px; }
+  .login-form { display: flex; align-items: center; justify-content: center; padding: 40px 32px; }
+  .card { width: 100%; max-width: 380px; }
+  .card h1 { font-size: 34px; font-weight: 600; letter-spacing: -.01em; }
+  .card .sub { color: var(--text-2); font-size: 16px; margin: 8px 0 32px; }
+  .card form { display: flex; flex-direction: column; gap: 20px; }
+  .card .input { height: 48px; padding: 0 16px; font-size: 16px; border-radius: var(--r); }
+  .pw { position: relative; }
+  .pw .input { padding-right: 52px; }
+  .pw button { position: absolute; right: 6px; top: 6px; height: 36px; width: 40px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text-3); cursor: pointer; display: grid; place-items: center; }
+  .pw button:hover { color: var(--text); background: var(--surface-3); }
+  .err { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: var(--r);
+    background: var(--danger-soft); border: 1px solid rgba(255,77,79,.45); color: #ffb3b4; font-size: 14px; }
+  .submit { height: 48px; font-size: 16px; margin-top: 4px; }
+  .foot { margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 13px; color: var(--text-3); line-height: 1.55; }
+  .mobile-brand { display: none; align-items: center; gap: 10px; margin-bottom: 36px; }
+  @media (max-width: 1100px) { .login-art .bottom h2 { font-size: 34px; } .facts b { font-size: 20px; } }
+  @media (max-width: 900px) {
+    .login { grid-template-columns: 1fr; }
+    .login-art { display: none; }
+    .mobile-brand { display: flex; }
+    .login-form { align-items: flex-start; padding: 12vh 20px 40px; }
+    .card h1 { font-size: 28px; }
+  }
+</style>
+</head>
+<body>
+<main class="login">
+  <section class="login-art" aria-hidden="true">
+    <svg class="field" viewBox="0 0 900 900" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <radialGradient id="art-glow" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#caff33" stop-opacity=".22"/>
+          <stop offset=".45" stop-color="#caff33" stop-opacity=".05"/><stop offset="1" stop-color="#caff33" stop-opacity="0"/></radialGradient>
+        <linearGradient id="art-h" x1="0" x2="1"><stop offset="0" stop-color="#caff33" stop-opacity="0"/><stop offset=".5" stop-color="#caff33" stop-opacity=".55"/>
+          <stop offset="1" stop-color="#caff33" stop-opacity="0"/></linearGradient>
+        <linearGradient id="art-v" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#caff33" stop-opacity="0"/><stop offset=".5" stop-color="#caff33" stop-opacity=".55"/>
+          <stop offset="1" stop-color="#caff33" stop-opacity="0"/></linearGradient>
+        <linearGradient id="art-tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e2ff85"/><stop offset="1" stop-color="#a8e600"/></linearGradient>
+        <pattern id="art-dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#ffffff" fill-opacity=".045"/></pattern>
+      </defs>
+      <rect width="900" height="900" fill="url(#art-dots)"/>
+      <g fill="none" stroke="#ffffff" stroke-opacity=".05">
+        <path d="M-40 640 C 180 520, 320 700, 520 560 S 820 380, 960 460"/><path d="M-40 680 C 190 560, 330 740, 530 600 S 830 420, 960 500"/>
+        <path d="M-40 720 C 200 600, 340 780, 540 640 S 840 460, 960 540"/><path d="M-40 760 C 210 640, 350 820, 550 680 S 850 500, 960 580"/>
+      </g>
+      <circle cx="560" cy="330" r="260" fill="url(#art-glow)"/>
+      <rect x="160" y="329" width="800" height="1.5" fill="url(#art-h)"/>
+      <rect x="559" y="40" width="1.5" height="580" fill="url(#art-v)"/>
+      <g transform="translate(508 278)">
+        <rect width="104" height="104" rx="22" fill="url(#art-tile)"/>
+        <rect x=".5" y=".5" width="103" height="103" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".35"/>
+        <circle cx="52" cy="52" r="23" fill="none" stroke="#141414" stroke-width="6"/><circle cx="52" cy="52" r="8" fill="#141414"/>
+        <path d="M52 14v12M52 78v12M14 52h12M78 52h12" stroke="#141414" stroke-width="6" stroke-linecap="round"/>
+      </g>
+    </svg>
+    <div class="top">
+      <img class="brand-mark" src="/static/img/mark.svg" alt="">
+      <div><div class="brand-name">NUMENOR</div><div class="brand-sub">Monitoring console</div></div>
+    </div>
+    <div class="bottom">
+      <span class="eyebrow"><b>Numenor</b> Monitoring console</span>
+      <h2>Verified awareness of <span>what happens</span> on the floor.</h2>
+      <p>Live cameras, confirmed phone-use incidents and system health in one calm workspace.</p>
+      <div class="facts"><div><b>Live</b><span>Camera monitoring</span></div><div><b>Verified</b><span>Incidents, not guesses</span></div>
+        <div><b>Private</b><span>No recordings kept</span></div></div>
+    </div>
+  </section>
+
+  <section class="login-form">
+    <div class="card">
+      <div class="mobile-brand">
+        <img class="brand-mark" src="/static/img/mark.svg" alt="">
+        <div><div class="brand-name">NUMENOR</div><div class="brand-sub">Monitoring console</div></div>
+      </div>
+      <h1>Sign in</h1>
+      <p class="sub">Use the account your administrator created for you.</p>
+      <form id="f" method="post" action="/api/auth/login" novalidate>
+        <div class="err" id="err" role="alert" hidden>
+          <svg class="icon sm"><use href="/static/img/icons.svg#i-alert"/></svg><span id="err-t"></span>
+        </div>
+        <div class="field">
+          <label for="login-user">Username</label>
+          <input class="input" id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+        </div>
+        <div class="field">
+          <label for="login-pass">Password</label>
+          <div class="pw">
+            <input class="input" id="login-pass" name="password" type="password" autocomplete="current-password" required>
+            <button type="button" id="toggle" aria-label="Show password" aria-pressed="false">
+              <svg class="icon sm"><use href="/static/img/icons.svg#i-eye"/></svg>
+            </button>
+          </div>
+        </div>
+        <button class="btn primary submit" id="go" type="submit">Sign in</button>
+      </form>
+      <p class="foot">Access is limited to authorised staff and activity is logged. Forgotten your password?
+        An administrator can reset it.</p>
+    </div>
+  </section>
+</main>
+<script src="/static/js/login.js" type="module"></script>
+</body>
+</html>
