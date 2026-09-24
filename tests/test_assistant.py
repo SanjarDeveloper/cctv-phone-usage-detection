@@ -129,7 +129,7 @@ def test_permission_change_applies_immediately(env):
 def test_suggested_usage_today_exact(env):
     c = login()
     a = ask(c, conv(c), s="usage_today")
-    assert a["kind"] == "report" and a["interpreter"] == {"name": "suggested", "ai": False, "suggested": True}
+    assert a["kind"] == "report" and a["interpreter"] == {"name": "suggested", "ai": False, "suggested": True, "local": False}
     assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."
     items = {i["label"]: i["value"] for i in a["blocks"][0]["items"]}
     assert items["Supported phone use"] == "41 s" and items["Incidents"] == "8"
@@ -286,14 +286,22 @@ def test_model_arguments_are_validated_semantically(env):
             '{"intent":"report","report":{"report":"usage_ranking","group_by":"employee"}}',
             '{"intent":"report","report":{"report":"usage_summary","period":{"kind":"date","date":"2031-01-01"}}}',
             '{"intent":"report","report":{"report":"usage_summary","period":{"kind":"today","part":"work"}}}',
-            '{"intent":"report","report":{"report":"incident_details"}}']
+            '{"intent":"report","report":{"report":"incident_details"}}',
+            '{"intent":"report","report":{"report":"usage_summary","period":{"kind":"date","date":"2026-09-20"}}}']
     _with_provider(env, MockProvider(outs))
-    r = [ask(c, cid, "q") for _ in outs]
-    assert r[0]["kind"] == "clarify" and r[0]["code"] == "which_camera" and "secret_cam" not in r[0]["headline"]
-    assert "Named employee reports" in r[1]["notes"][0]
-    assert r[2]["kind"] == "clarify" and r[2]["code"] == "which_period"
+    qs = ["how much phone usage", "who used their phone most", "how much phone usage on 2031-01-01",
+          "how much phone usage during work today", "show that incident", "how much phone usage"]
+    r = [ask(c, cid, q) for q in qs]
+    # an invented camera is dropped (disclosed), never used and never echoed
+    assert r[0]["kind"] == "report" and "secret_cam" not in json.dumps(r[0])
+    assert any("was ignored" in n for n in r[0]["notes"])
+    assert "Named employee reports" in json.dumps(r[1]["notes"])
+    assert r[2]["kind"] == "clarify" and r[2]["code"] == "which_period"          # explicit future date
     assert r[3]["kind"] == "clarify" and r[3]["code"] == "work_schedule"
     assert r[4]["kind"] == "clarify" and r[4]["code"] == "which_incident"
+    # a date the model chose although the question named no time: default applies, disclosed
+    assert r[5]["kind"] == "report" and r[5]["interpreted"][0]["period"].startswith("today")
+    assert any("was ignored" in n for n in r[5]["notes"]) and any("today is shown" in n for n in r[5]["notes"])
 
 
 def test_provider_timeout_unavailable_and_cancel(env):
@@ -384,7 +392,12 @@ def test_concurrent_chat_traffic(env):
         res = await asyncio.gather(*[a.ask(acc, cid, suggestion="usage_today") for cid in cids])
         return res, time.perf_counter() - t
     res, took = asyncio.run(run())
-    assert all(r["headline"].startswith("41 s") for r in res)
+    ok = [r for r in res if r["kind"] == "report"]
+    busy = [r for r in res if r["kind"] == "busy"]
+    assert len(ok) + len(busy) == 12 and len(ok) >= 4                 # bounded admission: clear busy, never errors
+    assert all(r["headline"].startswith("41 s") for r in ok)
+    assert all(r["code"] == "busy" and not r["blocks"] for r in busy)
+    assert server._assistant_obj().report_cap.inflight == 0          # every slot came back
     assert took < 10
 
 

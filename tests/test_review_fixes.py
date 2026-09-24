@@ -336,7 +336,8 @@ def test_resource_limit_is_explicit_not_partial(tmp_path, env):
     ("How much phone usage on office99 today?", {"intent": "clarify", "clarify": "which_camera"}),
     ("Compare iPhone and Samsung", {"intent": "out_of_scope"}),
     ("phone usage last month", {"intent": "clarify"}),
-    ("usage between 9 and 11 today", {"intent": "clarify"}),
+    # was unrepresentable (clarify); since the time-window support it is represented exactly
+    ("usage between 9 and 11 today", {"intent": "report", "period": {"kind": "today", "from_time": "09:00", "to_time": "11:00"}}),
     ("phone usage from 2026-01-01 to 2026-09-24", {"intent": "clarify"}),
 ])
 def test_reproduced_interpretation_failures(q, exp):
@@ -391,8 +392,13 @@ def test_model_output_that_drops_or_widens_constraints_is_clarified(env):
     a2 = ask(c, cid, "How much phone usage on office3 today?")                # model dropped the camera
     a3 = ask(c, cid, "How much phone usage today?")                           # model invented a camera
     a4 = ask(c, cid, "How much phone usage on office99 today?")               # unknown camera in the question
-    assert [a["kind"] for a in (a1, a2, a3, a4)] == ["clarify"] * 4
-    assert (a1["code"], a2["code"], a3["code"], a4["code"]) == ("which_period", "which_camera", "which_camera", "which_camera")
+    # contradicting an explicit range -> ask; omitting a confidently recognised camera -> restored;
+    # inventing a camera -> dropped (disclosed); an unknown camera in the question -> ask
+    assert (a1["kind"], a1["code"]) == ("clarify", "which_period")
+    assert a2["kind"] == "report" and a2["interpreted"][0]["cameras"] == ["office3"]
+    assert a3["kind"] == "report" and a3["interpreted"][0]["cameras"] == ["office2", "office3"]
+    assert any("was ignored" in n for n in a3["notes"])
+    assert (a4["kind"], a4["code"]) == ("clarify", "which_camera")
 
 
 def test_failed_interpretation_is_not_replaced_by_another_report(env):

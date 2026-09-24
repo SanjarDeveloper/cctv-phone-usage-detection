@@ -220,6 +220,34 @@ MSG = {
         "en": "The assistant is busy right now. Please try again in a moment.",
         "ru": "Ассистент сейчас занят. Попробуйте ещё раз через минуту.",
         "uz": "Yordamchi hozir band. Birozdan keyin qaytadan urinib ko'ring."},
+    "greeting": {
+        "en": "Hello! I can report recorded phone-use incidents, compare periods and cameras, and check notifications and monitoring. What would you like to know?",
+        "ru": "Здравствуйте! Я могу показать зафиксированные инциденты использования телефона, сравнить периоды и камеры, проверить уведомления и работу мониторинга. Что вас интересует?",
+        "uz": "Assalomu alaykum! Men qayd etilgan telefon foydalanish hodisalarini ko'rsatib, davrlar va kameralarni solishtirib, bildirishnomalar va kuzatuv ishini tekshira olaman. Nimani bilmoqchisiz?"},
+    "capabilities": {
+        "en": "I answer questions about Numenor's recorded data: supported phone-use time and incidents for a period, rankings by camera (and by person where reviewed assignments exist and your role allows it), comparisons, the longest or latest incidents, Telegram delivery, and whether detection was running. Every number comes from Numenor's reports, with its period, cameras and limitations. I can't answer unrelated questions or judge people.",
+        "ru": "Я отвечаю на вопросы о данных Numenor: подтверждённое время использования телефона и инциденты за период, рейтинги по камерам (и по сотрудникам, если есть проверенные назначения и это разрешено вашей роли), сравнения, самые длинные или последние инциденты, доставка в Telegram и работа обнаружения. Все числа берутся из отчётов Numenor с указанием периода, камер и ограничений. На посторонние вопросы я не отвечаю и людей не оцениваю.",
+        "uz": "Men Numenor ma'lumotlari haqidagi savollarga javob beraman: davr bo'yicha tasdiqlangan telefon foydalanish vaqti va hodisalar, kameralar bo'yicha reyting (tekshirilgan biriktirishlar bo'lsa va rolingiz ruxsat bersa, xodimlar bo'yicha ham), solishtirishlar, eng uzun yoki so'nggi hodisalar, Telegram yetkazilishi va aniqlash ishlagani. Barcha raqamlar davr, kameralar va cheklovlar bilan Numenor hisobotlaridan olinadi. Boshqa mavzudagi savollarga javob bermayman va odamlarga baho bermayman."},
+    "c_which_employee": {
+        "en": "Several people match that name: {names}. Which one do you mean?",
+        "ru": "Этому имени соответствуют несколько человек: {names}. Кого вы имеете в виду?",
+        "uz": "Bu ismga bir nechta odam mos keladi: {names}. Qaysi birini nazarda tutyapsiz?"},
+    "c_unknown_employee": {
+        "en": "I can't find \u201c{names}\u201d among the people in the Numenor directory. Check the name, or ask without a person.",
+        "ru": "Не нахожу \u00ab{names}\u00bb среди сотрудников в справочнике Numenor. Проверьте имя или задайте вопрос без сотрудника.",
+        "uz": "Numenor ro'yxatida \u00ab{names}\u00bb topilmadi. Ismni tekshiring yoki savolni xodimsiz bering."},
+    "denied_employee_filter": {
+        "en": "Reports about named people are not available for your role, so I can't show usage for a specific person. I won't substitute everyone's total.",
+        "ru": "Отчёты по конкретным сотрудникам недоступны для вашей роли, поэтому я не могу показать использование конкретного человека. Общий итог вместо этого не подставляется.",
+        "uz": "Aniq xodimlar bo'yicha hisobotlar sizning rolingiz uchun mavjud emas, shuning uchun muayyan odamning foydalanishini ko'rsata olmayman. Uning o'rniga umumiy jami ko'rsatilmaydi."},
+    "note_default_period": {
+        "en": "No period was given, so today is shown.",
+        "ru": "Период не указан, поэтому показан сегодняшний день.",
+        "uz": "Davr ko'rsatilmagan, shuning uchun bugungi kun ko'rsatildi."},
+    "note_dropped_invented": {
+        "en": "A restriction that was not in your question was ignored; the report uses only what you asked for.",
+        "ru": "Ограничение, которого не было в вашем вопросе, не применено: отчёт учитывает только то, о чём вы спросили.",
+        "uz": "Savolingizda bo'lmagan cheklov qo'llanmadi: hisobot faqat so'raganingizni hisobga oladi."},
     "e_cancelled": {"en": "Cancelled.", "ru": "Отменено.", "uz": "Bekor qilindi."},
     "e_rate_limited": {
         "en": "Too many questions in a short time. Please wait a minute.",

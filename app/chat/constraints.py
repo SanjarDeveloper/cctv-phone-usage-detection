@@ -28,7 +28,7 @@ _MONTH_RE = ("september|sept|sep|january|jan|february|feb|march|mar|april|apr|ma
 
 REL = [  # (regex, kind) - order matters: longer phrases first
     (r"day before yesterday|позавчера|kecha(?:dan)? oldin|o'tgan kuni", "day_before"),
-    (r"yesterday|вчера|вчерашн\w*|kecha(?:gi|-chi)?(?![a-z'])", "yesterday"),
+    (r"yesterday|вчера|вчерашн\w*|kecha(?:gi\w*|-chi)?(?![a-z'])", "yesterday"),
     (r"today|this (?:morning|afternoon|evening)|сегодня|сегодняшн\w*|bugun\w*", "today"),
     (r"last week|previous week|прошл\w* недел\w*|o'tgan hafta\w*", "last_week"),
     (r"this week|эт\w* недел\w*|bu hafta\w*|shu hafta\w*", "this_week"),
@@ -51,10 +51,15 @@ CAMERA_LIKE = r"(?<![\w])((?:office|ofis|офис|cam|camera|kamera|камера
 @dataclass
 class Constraints:
     periods: list = field(default_factory=list)       # explicit periods in the order written
-    cameras: list = field(default_factory=list)       # explicit known cameras (authorised list only)
+    cameras: list = field(default_factory=list)       # explicit known cameras (authorised list only, aliases resolved)
+    exclude_cameras: list = field(default_factory=list)
     unknown_cameras: list = field(default_factory=list)
+    employees: list = field(default_factory=list)     # directory names mentioned (exact / unique token)
+    employee_tokens: list = field(default_factory=list)   # person-like words NOT resolved (unknown or ambiguous)
     review: str | None = None
-    issues: list = field(default_factory=list)        # "unparsed_date" | "too_long" | "time_of_day" | "future" | "too_many_dates"
+    time_window: dict = field(default_factory=dict)   # {"from_time": "HH:MM", "to_time": "HH:MM"}
+    temporal: bool = False                            # the question contains ANY time expression
+    issues: list = field(default_factory=list)        # "unparsed_date" | "too_long" | "time_of_day" | "future" | ...
 
     @property
     def period(self):
@@ -100,18 +105,132 @@ def _dates(q: str, today: date) -> tuple[list, list]:
     return uniq, issues
 
 
-def extract(question: str, cameras: list[str], today: date) -> Constraints:
+ALIAS_PREFIX = {"офис": "office", "ofis": "office", "камера": "cam", "kamera": "cam", "camera": "cam"}
+EXCLUDE = r"(?:excluding|except(?: for)?|without|other than|apart from|not including|кроме|за исключением|без|исключая)"
+EXCLUDE_AFTER = r"(?:dan tashqari|dan boshqa|siz)"
+TEMPORAL = (r"\d|today|yesterday|tomorrow|week|month|year|day|morning|afternoon|evening|night|noon|hour|monday|tuesday|"
+            r"wednesday|thursday|friday|saturday|sunday|now|recent|latest|сегодня|вчера|завтра|недел|месяц|год|дн|утр|"
+            r"вечер|ноч|полдн|обед|час|понедельн|вторник|сред|четверг|пятниц|суббот|воскресен|сейчас|недавн|bugun|kecha|"
+            r"ertaga|hafta|oy\b|yil|kun|ertalab|kechqurun|tush|soat|dushanba|seshanba|chorshanba|payshanba|juma|shanba|"
+            r"yakshanba|hozir|oxirgi|so'nggi|" + _MONTH_RE)
+PERSON_STOP = {"how", "what", "which", "who", "when", "show", "compare", "phone", "usage", "today", "yesterday", "the",
+               "and", "office", "camera", "hi", "hello", "numenor", "please", "only", "was", "is", "did", "does", "for",
+               "сколько", "кто", "покажи", "сравни", "сегодня", "вчера", "привет", "только", "bugun", "kecha", "kim",
+               "salom", "faqat", "qancha", "telefon", "a", "i", "и", "а", "это", "bu", "iphone", "samsung", "telegram",
+               "alerts", "incidents", "incident", "ignore", "list", "tell", "what's", "who's"}
+
+
+def _norm_cam(tok: str) -> str:
+    t = tok.lower()
+    for k, v in ALIAS_PREFIX.items():
+        if t.startswith(k):
+            t = v + t[len(k):]
+    return re.sub(r"[\s_\-.]", "", t)
+
+
+def camera_mentions(q: str, cameras: list[str]) -> tuple[list, list, list]:
+    """-> (known cameras in order, excluded known cameras, unknown camera-like tokens). Aliases such as
+    'office 2', 'office-2', 'офис 2' resolve to 'office2' only when that normalised form is a real camera."""
+    by_norm = {}
+    for c in cameras:
+        by_norm.setdefault(_norm_cam(c), []).append(c)
+    found, excluded, unknown = [], [], []
+    spans = []
+    for c in cameras:                                       # exact names first
+        for m in re.finditer(rf"(?<![\w]){re.escape(c.lower())}(?![\w])", q):
+            spans.append((m.start(), m.end(), c))
+    for m in re.finditer(CAMERA_LIKE, q):
+        if any(a <= m.start() < b for a, b, _ in spans):
+            continue
+        norm = _norm_cam(m.group(1))
+        hit = by_norm.get(norm)
+        if hit and len(hit) == 1:
+            spans.append((m.start(), m.end(), hit[0]))
+        elif norm not in {_norm_cam(c) for c in cameras}:
+            unknown.append(m.group(1).strip())
+    for a, b, c in sorted(spans):
+        before, after = q[max(0, a - 22):a], q[b:b + 18]
+        if re.search(EXCLUDE + r"\s+(?:camera\s+|камер\w*\s+|kamera\s+)?$", before) or re.match(r"\s*" + EXCLUDE_AFTER, after):
+            if c not in excluded:
+                excluded.append(c)
+        elif c not in found:
+            found.append(c)
+    return found, excluded, unknown
+
+
+def time_window(q: str) -> tuple[dict, bool]:
+    """Clock window inside a day -> ({from_time, to_time}, unrepresentable)."""
+    hm = lambda h, m=0: f"{int(h):02d}:{int(m or 0):02d}"      # noqa: E731
+    pm = lambda h, ap: (int(h) % 12 + (12 if ap == "pm" else 0)) if ap else int(h)   # noqa: E731
+    w = {}
+    if re.search(r"before (?:noon|midday|lunch|12(?::00)?(?!\d))|until (?:noon|midday)|in the morning hours|до (?:полудня|обеда|12(?::00)?\b)|"
+                 r"tushgacha|tushdan oldin|soat 12 gacha", q):
+        w["to_time"] = "12:00"
+    if re.search(r"after (?:noon|midday|lunch)|после полудня|tushdan so'ng", q):
+        w["from_time"] = "12:00"
+    m = re.search(r"(?:between|from|с)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s+(?:and|to|till|until|до|-)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?!\s*(?:days?|дн|kun))", q) \
+        or re.search(r"(?<![\d-])(?:soat\s+)?(\d{1,2})(?::(\d{2}))?()\s*(?:dan)\s+(\d{1,2})(?::(\d{2}))?()\s*gacha", q) \
+        or re.search(r"(?<![\d:-])(\d{1,2}):(\d{2})()\s*[-–]\s*(\d{1,2}):(\d{2})()", q)
+    if m and not re.search(r"\d{4}-\d{1,2}-\d{1,2}", q[m.start():m.end()]):
+        h1, h2 = pm(m.group(1), m.group(3)), pm(m.group(4), m.group(6))
+        if 0 <= h1 < h2 <= 24:
+            w = {"from_time": hm(h1, m.group(2)), "to_time": hm(h2, m.group(5)) if h2 < 24 else "24:00"}
+    m2 = re.search(r"(before|until|after|since|до|после)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?!\s*(?:days?|дн|kun|\d))", q)
+    if m2 and not w:
+        h = pm(m2.group(2), m2.group(4))
+        if 0 <= h <= 24:
+            w = {"to_time": hm(h, m2.group(3))} if m2.group(1) in ("before", "until", "до") else {"from_time": hm(h, m2.group(3))}
+    unrep = bool(re.search(r"\bat \d{1,2}(?::\d{2})?\b|\bв \d{1,2} час|\bsoat \d{1,2}(?! dan)(?!:)", q)) and not w
+    return w, unrep
+
+
+def people_mentions(question: str, people: list[str]) -> tuple[list, list]:
+    """-> (directory names mentioned exactly or by a unique token, unresolved person-like tokens).
+    Never guesses: a token shared by several people is returned as unresolved (ambiguous)."""
+    q = normalize(question)
+    found, unresolved = [], []
+    for name in people:                                     # full names first
+        if re.search(rf"(?<![\w]){re.escape(name.lower())}(?![\w])", q):
+            found.append(name)
+    rest = q
+    for name in found:
+        rest = rest.replace(name.lower(), " ")
+    tokens = {}
+    for name in people:
+        for tok in name.lower().split():
+            if len(tok) >= 3:
+                tokens.setdefault(tok, set()).add(name)
+    for tok, names in tokens.items():
+        if re.search(rf"(?<![\w]){re.escape(tok)}(?![\w'])", rest):
+            if len(names) == 1:
+                n = next(iter(names))
+                if n not in found:
+                    found.append(n)
+            else:
+                unresolved.append(tok)
+    # capitalised words in the ORIGINAL text that look like a person and are not in the directory
+    for m in re.finditer(r"(?:(?<=\bfor )|(?<=\bby )|(?<=\bdid )|(?<=\bdoes )|(?<=\bhas )|(?<=\bу )|(?<=\bдля ))([A-ZА-ЯЁ][\w'-]{2,})", question):
+        w = m.group(1).lower()
+        if w not in PERSON_STOP and w not in tokens and not any(w in f.lower() for f in found):
+            unresolved.append(m.group(1))
+    return found, unresolved
+
+
+def has_temporal_cue(question: str) -> bool:
+    return bool(re.search(TEMPORAL, normalize(question)))
+
+
+def extract(question: str, cameras: list[str], today: date, people: list[str] | None = None) -> Constraints:
     q = normalize(question)
     c = Constraints()
     # cameras: known ones by exact word; camera-like tokens that are not known -> unknown (never guessed)
-    known = {x.lower(): x for x in cameras}
-    for low, name in known.items():
-        if re.search(rf"(?<![\w]){re.escape(low)}(?![\w])", q):
-            c.cameras.append(name)
-    for m in re.finditer(CAMERA_LIKE, q):
-        tok = re.sub(r"[\s_-]", "", m.group(1))
-        if tok not in {k.replace("_", "").replace("-", "") for k in known} and m.group(1) not in known:
-            c.unknown_cameras.append(m.group(1))
+    c.cameras, c.exclude_cameras, c.unknown_cameras = camera_mentions(q, cameras)
+    if people:
+        c.employees, c.employee_tokens = people_mentions(question, people)
+    else:
+        c.employees, c.employee_tokens = people_mentions(question, [])
+    c.temporal = has_temporal_cue(question)
+    c.time_window, unrep_time = time_window(q)
     # review filters stated explicitly
     if re.search(r"false alarm|ложн\w* тревог|yolg'on signal", q):
         c.review = "false_alarm"
@@ -119,11 +238,12 @@ def extract(question: str, cameras: list[str], today: date) -> Constraints:
         c.review = "unreviewed"
     elif re.search(r"confirmed (?:incidents?|only)|only confirmed|подтвержденн\w* (?:инцидент|случа)|tasdiqlangan hodisa", q):
         c.review = "confirmed"
-    if re.search(TIME_OF_DAY, q):
+    if unrep_time or (re.search(TIME_OF_DAY, q) and not c.time_window):
         c.issues.append("time_of_day")
     if re.search(UNSUPPORTED_PERIOD, q):
         c.issues.append("unsupported_period")
-    part = next((p for rx, p in PARTS if re.search(rx, q)), None)
+    part_hits = sorted((m.start(), p) for rx, p in PARTS for m in re.finditer(rx, q))
+    part = part_hits[0][1] if part_hits else None
     dates, issues = _dates(q, today)
     c.issues += issues
     if len(dates) > 2:
@@ -155,14 +275,29 @@ def extract(question: str, cameras: list[str], today: date) -> Constraints:
             if any(h[0] <= mm.start() < h[1] for h in hits):
                 continue
             hits.append((mm.start(), mm.end(), kind))
-    for _, _, kind in sorted(hits):
+    rel_pos = []
+    for pos, end, kind in sorted(hits):
         p = {"kind": "date", "date": (today - timedelta(days=2)).isoformat()} if kind == "day_before" else {"kind": kind}
         if p not in c.periods:
             c.periods.append(p)
-    if part:
+            rel_pos.append((pos, end, len(c.periods) - 1))
+    if part_hits:
         if not c.periods:
             c.periods.append({"kind": "today"})
-        c.periods = [{**p, "part": part} for p in c.periods]
+            rel_pos.append((part_hits[0][0], part_hits[0][0], 0))
+        distinct = {p for _, p in part_hits}
+        if len(c.periods) > 1 and len(part_hits) >= 2 and rel_pos:
+            # several parts: each attaches to the NEAREST period mention ("today afternoon ... yesterday morning")
+            for ppos, pname in part_hits:
+                pos, end, i = min(rel_pos, key=lambda r: min(abs(ppos - r[0]), abs(ppos - r[1])))
+                c.periods[i] = {**c.periods[i], "part": pname}
+        elif len(distinct) == 1:
+            # one part word shared by an elliptical comparison ("this morning with yesterday('s)")
+            c.periods = [{**p, "part": part} for p in c.periods]
+    if c.time_window:
+        if not c.periods:
+            c.periods.append({"kind": "today"})
+        c.periods = [{**p, **c.time_window} for p in c.periods]
     for p in c.periods:
         d = p.get("date") or p.get("start")
         if d and date.fromisoformat(d) > today:
@@ -175,5 +310,5 @@ def period_matches(given: dict | None, explicit: dict | None) -> bool:
         return True
     if given is None:
         return False
-    keys = ("kind", "date", "start", "end", "n", "part")
+    keys = ("kind", "date", "start", "end", "n", "part", "from_time", "to_time")
     return all(given.get(k) == explicit.get(k) for k in keys)

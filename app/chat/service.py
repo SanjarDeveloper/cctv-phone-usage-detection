@@ -18,9 +18,11 @@ from collections import deque
 from app.analytics.periods import local_day
 from app.analytics.queries import Access, Reports, Snapshot, TooLarge
 from app.chat import policy, responses
-from app.chat.provider import Cancelled, ProviderError, RulesProvider, build as build_provider
+from app.chat.provider import Cancelled, ProviderError, RulesProvider, build as build_provider, interpret_rules_turn
 from app.chat.responses import MSG, SUGGESTIONS, render, simple, t
-from app.chat.schemas import Interpretation, ReportSpec
+from app.chat.schemas import Interpretation, ReportSpec, TurnPlan, to_turn
+from app.chat import turn as T
+from app.chat import narrate as N
 from app.analytics.schema import migrate_assistant
 
 log = logging.getLogger("phonewatch.assistant")
@@ -48,11 +50,33 @@ class RateLimited(Exception):
     pass
 
 
+class Capacity:
+    """Admission control for work that may outlive its caller (a timed-out report keeps running in its
+    worker): a slot is released only by the job's own completion callback, never by the waiter."""
+
+    def __init__(self, limit: int):
+        self.limit, self.inflight = max(1, int(limit)), 0
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self.inflight >= self.limit:
+                return False
+            self.inflight += 1
+            return True
+
+    def release(self, *_):
+        with self._lock:
+            self.inflight = max(0, self.inflight - 1)
+
+
 def execute_report(db_path, as_of, session, access, cams_cfg, tz, spec, periods) -> dict:
     """Run one approved report on one read-only snapshot. Module-level so it can run in a separate
     worker process: report arithmetic then never competes with the detection probe for the GIL."""
     with Snapshot(db_path, as_of, session) as snap:
         R = Reports(snap, access, cams_cfg, tz)
+        if spec.get("employee_ids"):
+            R.employees = dict(zip(spec["employee_ids"], spec.get("employees") or spec["employee_ids"]))
         P = periods.get("period")
         kw = dict(cameras=spec.get("cameras"), review=spec.get("review", "default"),
                   include_detector_only=bool(spec.get("include_detector_only")))
@@ -107,6 +131,8 @@ class Assistant:
         self._provider_cfg = None
         self._last_purge = 0.0
         self.clock = time.time                            # injectable for reproducible tests
+        self.report_cap = Capacity(int((get_cfg().get("assistant", {}) or {}).get("report_capacity", 4)))
+        self._progress: dict[str, str] = {}
         db = self._adb()
         migrate_assistant(db)
         db.close()
@@ -150,7 +176,8 @@ class Assistant:
         if not c.get("enabled", True) or role not in c.get("roles", ["admin", "superadmin"]):
             return None
         cams = tuple(x["name"] for x in self.get_cams())
-        return Access(username, role, cams, role in c.get("employee_report_roles", ["superadmin"]))
+        phone = tuple(x["name"] for x in self.get_cams() if x.get("vlm", True))
+        return Access(username, role, cams, role in c.get("employee_report_roles", ["superadmin"]), phone)
 
     def can_manage_people(self, role: str) -> bool:
         return role in self.cfg.get("people_manage_roles", ["admin", "superadmin"])
@@ -309,6 +336,19 @@ class Assistant:
             raise RateLimited()
         q.append(now)
 
+    def progress(self, user: str, request_id: str) -> str | None:
+        return self._progress.get(f"{user}:{request_id}")
+
+    def _people(self, access: Access) -> list[dict] | None:
+        if not access.employee_reports:
+            return None
+        try:
+            from app.analytics.identity import Identity
+            return Identity(self.db_path).list(include_inactive=False)
+        except Exception:
+            log.exception("people directory unavailable")
+            return []
+
     def cancel(self, user: str, request_id: str) -> bool:
         ev = self._cancels.get(f"{user}:{request_id}")
         if ev:
@@ -353,116 +393,209 @@ class Assistant:
         cancel = asyncio.Event()
         key = f"{access.username}:{request_id or secrets.token_hex(4)}"
         self._cancels[key] = cancel
-        usage, interpreter = None, "-"
+        stage = lambda st: self._progress.__setitem__(key, st)      # noqa: E731  (stage names only, never facts)
+        usage, interpreter, from_model = None, "-", False
+        rc = self.rcfg
+        tz = rc.get("timezone", "Asia/Tashkent")
+        as_of = self.clock()                                            # ONE clock reading per answer
+        deadline = time.monotonic() + float(self.cfg.get("turn_deadline_s", 60))
+        state = T.load_state(context)
+        new_state, outcome, rep_name, results = None, "error", None, []
         try:
+            stage("understanding")
+            people = self._people(access)
+            today = local_day(as_of, tz)
+            from datetime import date as _d
+            from app.chat.constraints import Constraints, extract
+            c = extract(question, list(access.cameras), _d.fromisoformat(today),
+                        [p["display_name"] for p in people or []]) if question else Constraints()
             if suggestion:
                 if suggestion == "what_supported":
-                    interp = Interpretation(intent="metric_help", term="supported_use")
+                    tp = TurnPlan(intent="metric_help", term="supported_use")
                 else:
-                    interp = Interpretation(intent="report", report=ReportSpec(**SUGGESTED_SPECS[suggestion]))
+                    tp = TurnPlan(intent="answer", requests=[ReportSpec(**SUGGESTED_SPECS[suggestion])])
                 interpreter = "suggested"
                 shown_q = SUGGESTIONS[suggestion][lang]
+                c = Constraints()
             else:
+                filled = T.fill_pending(state["pending"], c, question, people) if state.get("pending") else None
                 p = self.provider
                 if getattr(p, "ai", False) and not getattr(p, "configured", True):
                     p = RulesProvider()               # never pretend: the answer is labelled "basic matching"
-                today = local_day(self.clock(), self.rcfg.get("timezone", "Asia/Tashkent"))
-                interp, usage = await p.interpret(
-                    question, cameras=list(access.cameras), context=context, today=today, lang=lang, cancel=cancel)
-                interpreter = p.name
-                if getattr(p, "ai", False):
-                    # a model may paraphrase; it may not drop, widen or invent explicit constraints
-                    from datetime import date as _d
-                    from app.chat.constraints import extract
-                    code = policy.constraint_conflict(interp, extract(question, list(access.cameras), _d.fromisoformat(today)))
-                    if code:
-                        interp = Interpretation(intent="clarify", clarify=code)
+                if filled:
+                    tp = TurnPlan(intent="answer", requests=[ReportSpec(**{k: v for k, v in r.items()
+                                                                          if k in ReportSpec.model_fields}) for r in filled])
+                    interpreter = p.name
+                elif hasattr(p, "interpret_turn"):
+                    tp, usage = await p.interpret_turn(question, cameras=list(access.cameras),
+                                                       context=T.state_for_model(state, access), today=today,
+                                                       lang=lang, cancel=cancel)
+                    interpreter, from_model = p.name, True
+                elif isinstance(p, RulesProvider):
+                    tp = interpret_rules_turn(question, list(access.cameras), state, today)
+                    interpreter = p.name
+                else:                                                     # legacy single-report adapter
+                    interp, usage = await p.interpret(question, cameras=list(access.cameras),
+                                                      context=(state.get("last") or [None])[0], today=today,
+                                                      lang=lang, cancel=cancel)
+                    tp, interpreter, from_model = to_turn(interp), p.name, True
             if cancel.is_set():
                 raise Cancelled()
-            answer, new_ctx, outcome, rep_name = await self._execute(interp, context, access, lang, cancel)
+            tr = T.plan_turn(tp, state, access, c, question, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
+                             work=rc.get("work_schedule"), people=people, from_model=from_model)
+            stage("retrieving")
+            answer, new_state, outcome, rep_name, results = await self._answer_turn(tr, state, access, lang, as_of, tz,
+                                                                                    cancel, deadline)
+            narrate_on = bool(self.cfg.get("narrate", True)) and from_model and hasattr(self.provider, "narrate")
+            if narrate_on and results and answer.get("kind") == "report":
+                stage("preparing")
+                await self._narrate(answer, results, question, lang, access, people, cancel, deadline)
         except Cancelled:
-            answer, new_ctx, outcome, rep_name = simple("error", t(MSG, "e_cancelled", lang), code="cancelled"), \
-                None, "cancelled", None
+            answer, new_state, outcome = simple("error", t(MSG, "e_cancelled", lang), code="cancelled"), None, "cancelled"
         except ProviderError as e:
             self.stats["provider_errors"] += 1
             interpreter = self.provider.name
-            answer, new_ctx, outcome, rep_name = simple("error", t(MSG, "e_" + e.code, lang), code=e.code), \
-                None, e.code, None
+            answer, new_state, outcome = simple("error", t(MSG, "e_" + e.code, lang), code=e.code), None, e.code
         except Exception:
             self.stats["errors"] += 1
             log.exception("assistant request failed")
-            answer, new_ctx, outcome, rep_name = simple("error", t(MSG, "e_error", lang), code="error"), \
-                None, "error", None
+            answer, new_state, outcome = simple("error", t(MSG, "e_error", lang), code="error"), None, "error"
         finally:
             self._cancels.pop(key, None)
+            self._progress.pop(key, None)
         info = self.interpreter_info()
         answer["interpreter"] = {"name": interpreter, "ai": interpreter not in ("rules", "suggested", "-")
-                                 and info["ai"], "suggested": interpreter == "suggested"}
+                                 and info["ai"], "suggested": interpreter == "suggested",
+                                 "local": interpreter.startswith("local:")}
         ms = int((time.perf_counter() - t0) * 1000)
         answer["audit_id"] = self._audit(
             **audit, interpreter=interpreter, intent=answer.get("kind"), report=rep_name,
-            spec=json.dumps(new_ctx)[:2000] if new_ctx else None, outcome=outcome, latency_ms=ms,
+            spec=json.dumps(new_state)[:2000] if new_state else None, outcome=outcome, latency_ms=ms,
             provider_ms=usage.ms if usage else None, tokens_in=usage.tokens_in if usage else None,
             tokens_out=usage.tokens_out if usage else None)
         scope = answer.pop("_scope", None) or {"employee": False, "cameras": []}
-        await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer,
-                                new_ctx if outcome == "ok" else None, scope)
+        await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer, new_state, scope)
         return answer
 
-    async def _execute(self, interp: Interpretation, context, access: Access, lang: str, cancel):
-        rc = self.rcfg
-        tz = rc.get("timezone", "Asia/Tashkent")
-        as_of = self.clock()                              # ONE clock reading per answer
-        plan = policy.plan(interp, context, access, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
-                           work=rc.get("work_schedule"))
+    # ------------------------------------------------------------ one turn -> answer
+    async def _answer_turn(self, tr, state, access: Access, lang: str, as_of: float, tz: str, cancel, deadline):
         rule = self.get_cfg().get("episode", {})
-        if plan.kind == "out_of_scope":
-            return simple("out_of_scope", t(MSG, "judgement" if plan.code == "judgement" else "out_of_scope", lang)), \
-                None, "out_of_scope", None
-        if plan.kind == "metric_help":
-            txt = t(responses.HELP, plan.term, lang, ttl=rule.get("pos_ttl_s", 1.2), usage=rule.get("usage_s", 3.0),
+        keep = {"v": 2, "last": state.get("last") or [], "pending": None}
+        if tr.kind == "greeting":
+            return simple("greeting", t(MSG, "greeting", lang)), keep, "ok", None, []
+        if tr.kind == "capabilities":
+            a = simple("capabilities", t(MSG, "capabilities", lang))
+            return a, keep, "ok", None, []
+        if tr.kind == "out_of_scope":
+            return simple("out_of_scope", t(MSG, "judgement" if tr.code == "judgement" else "out_of_scope", lang)), \
+                keep, "out_of_scope", None, []
+        if tr.kind == "metric_help":
+            txt = t(responses.HELP, tr.term, lang, ttl=rule.get("pos_ttl_s", 1.2), usage=rule.get("usage_s", 3.0),
                     end=rule.get("end_s", 6.0))
             a = simple("metric_help", txt)
-            if plan.declined_unrelated:
+            if tr.declined:
                 a["notes"].append(t(MSG, "declined_part", lang))
-            return a, None, "ok", "metric_definition"
-        if plan.kind == "clarify":
-            kw = {"cams": ", ".join(access.cameras)} if plan.code == "which_camera" else {}
-            a = simple("clarify", t(MSG, "c_" + plan.code, lang, **kw), code=plan.code)
-            a["_scope"] = {"employee": False, "cameras": list(access.cameras) if kw else []}
-            return a, None, "clarify", None
-        if plan.kind == "denied":
-            fb = policy.plan(Interpretation(intent="report", report=ReportSpec(**plan.fallback)), None, access,
-                             as_of=as_of, tz=tz, day_parts=rc.get("day_parts"), work=rc.get("work_schedule"))
-            a, ctx, _, _ = await self._run(fb, access, lang, as_of, tz, rule, cancel)
-            a["notes"].insert(0, t(MSG, "denied_employee", lang))
-            a["kind"] = "report"
-            return a, ctx, "denied", "find_incidents"
-        return await self._run(plan, access, lang, as_of, tz, rule, cancel)
-
-    async def _run(self, plan, access, lang, as_of, tz, rule, cancel):
-        spec = plan.spec
-        cams_cfg = self.get_cams()
-
-        async with self.report_sem:
+            return a, keep, "ok", "metric_definition", []
+        if tr.kind == "clarify":
+            kw, emp = {}, False
+            if tr.code == "which_camera":
+                kw["cams"] = ", ".join(access.cameras)
+            if tr.code in ("which_employee", "unknown_employee"):
+                kw["names"] = ", ".join(tr.options)
+                emp = True
+            a = simple("clarify", t(MSG, "c_" + tr.code, lang, **kw), code=tr.code)
+            if tr.options and tr.code == "which_employee":
+                a["options"] = tr.options
+            a["_scope"] = {"employee": emp, "cameras": list(access.cameras) if "cams" in kw else []}
+            return a, {"v": 2, "last": keep["last"], "pending": tr.pending}, "clarify", None, []
+        if tr.kind == "denied" and tr.code == "employee_filter":
+            # a question about a named person without the permission: never fall back to everyone's total
+            return simple("denied", t(MSG, "denied_employee_filter", lang), code="employee_filter"), keep, "denied", None, []
+        plans = tr.plans
+        denied_note = False
+        if tr.kind == "denied":
+            fb = [policy.plan(Interpretation(intent="report", report=ReportSpec(**p.fallback)), None, access,
+                              as_of=as_of, tz=tz, day_parts=self.rcfg.get("day_parts"),
+                              work=self.rcfg.get("work_schedule")) for p in tr.denied_plans if p.fallback]
+            plans, denied_note = [p for p in fb if p.kind == "report"], True
+        elif tr.denied_plans:
+            denied_note = True
+        answers, outs, scope = [], [], {"employee": False, "cameras": []}
+        for plan in plans:
             if cancel.is_set():
                 raise Cancelled()
-            args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
-            pool = self._pool()
-            t1 = time.perf_counter()
-            try:
-                job = (asyncio.to_thread(execute_report, *args) if pool is None
-                       else asyncio.get_running_loop().run_in_executor(pool, execute_report, *args))
-                out = await asyncio.wait_for(job, timeout=float(self.cfg.get("report_timeout_s", 30)))
-            except asyncio.TimeoutError:
-                a = simple("incomplete", t(MSG, "e_report_timeout", lang), code="report_timeout")
-                a["_scope"] = {"employee": False, "cameras": []}
-                return a, None, "incomplete", spec["report"]
-            except TooLarge as e:
-                a = simple("incomplete", t(MSG, "e_too_large", lang, n=e.n, limit=e.limit), code="too_large")
-                a["_scope"] = {"employee": False, "cameras": []}
-                return a, None, "incomplete", spec["report"]
-            self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
+            a, out = await self._run(plan, access, lang, as_of, tz, rule, cancel, deadline)
+            answers.append(a)
+            if out is not None:
+                outs.append(out)
+                sc = answer_scope(out, plan.spec)
+                scope["employee"] = scope["employee"] or sc["employee"] or bool(plan.spec.get("employees"))
+                scope["cameras"] = sorted(set(scope["cameras"]) | set(sc["cameras"]))
+        if not answers:
+            return simple("clarify", t(MSG, "c_ambiguous", lang), code="ambiguous"), keep, "clarify", None, []
+        answer = answers[0]
+        for extra in answers[1:]:
+            answer["blocks"].append({"type": "heading", "text": extra.get("headline", "")})
+            answer["blocks"] += extra.get("blocks", [])
+            for k in ("notes", "limitations", "how", "chips"):
+                answer[k] = answer.get(k, []) + [x for x in extra.get(k, []) if x not in answer.get(k, [])]
+            ev, ex = answer.setdefault("evidence", {"incident_ids": [], "more": 0, "link": None}), extra.get("evidence") or {}
+            ev["incident_ids"] = sorted(set(ev.get("incident_ids", [])) | set(ex.get("incident_ids", [])), reverse=True)[:50]
+            if extra.get("kind") in ("incomplete", "busy") and answer.get("kind") == "report":
+                answer["partial_parts"] = True
+        answer["interpreted"] = [self._interpreted(p, o, access) for p, o in zip(plans, outs)]
+        notes = []
+        if denied_note:
+            notes.append(t(MSG, "denied_employee", lang))
+        if "default_period" in tr.notes:
+            notes.append(t(MSG, "note_default_period", lang))
+        if any(n.startswith("dropped_invented") for n in tr.notes):
+            notes.append(t(MSG, "note_dropped_invented", lang))
+        if tr.declined:
+            notes.append(t(MSG, "declined_part", lang))
+        answer["notes"] = notes + answer.get("notes", [])
+        answer["_scope"] = scope
+        specs = [{k: v for k, v in p.spec.items() if k != "employee_ids"} for p in plans]
+        outcome = "denied" if tr.kind == "denied" else "ok" if answer.get("kind") == "report" else answer.get("kind", "error")
+        return answer, {"v": 2, "last": specs, "pending": None}, outcome, ",".join(p.spec["report"] for p in plans), outs
+
+    def _interpreted(self, plan, out: dict, access: Access) -> dict:
+        s = plan.spec
+        d = {"report": s.get("report"), "period": (out.get("period") or {}).get("label"),
+             "period_spec": s.get("period"), "compare_spec": s.get("compare_to"),
+             "compare_to": (out.get("compare_period") or {}).get("label"),
+             "cameras": (out.get("cameras") or {}).get("included"), "excluded": s.get("exclude_cameras") or [],
+             "review": s.get("review", "default"), "timezone": out.get("timezone")}
+        if access.employee_reports and s.get("employees"):
+            d["employees"] = s["employees"]
+        return d
+
+    async def _run(self, plan, access, lang, as_of, tz, rule, cancel, deadline=None):
+        spec = plan.spec
+        cams_cfg = self.get_cams()
+        if cancel.is_set():
+            raise Cancelled()
+        if not self.report_cap.try_acquire():
+            a = simple("busy", t(MSG, "e_busy", lang), code="busy")
+            return a, None
+        args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
+        pool = self._pool()
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(pool, execute_report, *args)        # pool None -> default thread pool
+        fut.add_done_callback(self.report_cap.release)                  # released when the JOB ends, not the wait
+        t1 = time.perf_counter()
+        limit = float(self.cfg.get("report_timeout_s", 30))
+        if deadline is not None:
+            limit = max(0.5, min(limit, deadline - time.monotonic()))
+        try:
+            out = await asyncio.wait_for(asyncio.shield(fut), timeout=limit)
+        except asyncio.TimeoutError:
+            a = simple("incomplete", t(MSG, "e_report_timeout", lang), code="report_timeout")
+            return a, None
+        except TooLarge as e:
+            a = simple("incomplete", t(MSG, "e_too_large", lang, n=e.n, limit=e.limit), code="too_large")
+            return a, None
+        self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
         if cancel.is_set():
             raise Cancelled()
         out["_focus"] = spec.get("focus")
@@ -473,5 +606,27 @@ class Assistant:
             answer["evidence"] = fb["evidence"]
         if plan.declined_unrelated:
             answer["notes"].append(t(MSG, "declined_part", lang))
-        answer["_scope"] = answer_scope(out, spec)
-        return answer, spec, "ok", spec["report"]
+        return answer, out
+
+    async def _narrate(self, answer, outs, question, lang, access, people, cancel, deadline):
+        """Model-written reply grounded in server facts; shown only if it validates."""
+        facts = N.build_facts(outs, lang)
+        forbidden = set(access.cameras) | {p["display_name"] for p in people or []} | \
+            {tok for p in people or [] for tok in p["display_name"].split() if len(tok) >= 3}
+        answer["reply_state"] = "fallback"
+        if time.monotonic() > deadline:
+            return
+        try:
+            text, _ = await self.provider.narrate(question, facts, lang, cancel=cancel)
+        except Cancelled:
+            raise
+        except ProviderError as e:
+            answer["reply_fallback_reason"] = e.code
+            return
+        reason = N.validate(text, facts, forbidden)
+        if reason:
+            answer["reply_fallback_reason"] = reason
+            self.stats["narration_rejected"] = self.stats.get("narration_rejected", 0) + 1
+            return
+        answer["reply"] = N.render(text, facts)
+        answer["reply_state"] = "verified"

@@ -38,6 +38,7 @@ class Access:
     role: str
     cameras: tuple                     # camera names this user may query
     employee_reports: bool = False     # may see named employee rankings / assignments
+    phone_cameras: tuple = ()          # the subset of `cameras` that monitors phone use (defaults for exclusions)
 
 
 class SegList:
@@ -325,6 +326,8 @@ class Reports:
 
     def __init__(self, s: Snapshot, access: Access, cfg_cams: list[dict], tz: str):
         self.s, self.access, self.cfg_cams, self.tz = s, access, cfg_cams, tz
+        # optional filter resolved server-side from REVIEWED assignments: {employee_id: display_name}
+        self.employees: dict | None = None
         self._memo: dict = {}                     # (incident id, windows) -> supported_in(); one answer = one snapshot
 
     def _sup(self, e: "Incident", windows: list):
@@ -336,11 +339,14 @@ class Reports:
     # ------------------------------------------------------------ helpers
     def _base(self, period: Period, cameras, review, include_detector_only, report: str) -> dict:
         cams = _cam_meta(self.cfg_cams, self.access, cameras)
-        return {"report": report, "contract": CONTRACT_VERSION, "as_of": self.s.as_of, "timezone": self.tz,
-                "period": period.as_dict(),
-                "filters": {"review": review, "include_detector_only": include_detector_only,
-                            "cameras": cams["included"] or []},
-                "cameras": cams, "limitations": [], "evidence": {}}
+        out = {"report": report, "contract": CONTRACT_VERSION, "as_of": self.s.as_of, "timezone": self.tz,
+               "period": period.as_dict(),
+               "filters": {"review": review, "include_detector_only": include_detector_only,
+                           "cameras": cams["included"] or []},
+               "cameras": cams, "limitations": [], "evidence": {}}
+        if self.employees is not None:
+            out["filters"]["employees"] = sorted(self.employees.values())
+        return out
 
     def _query_cams(self, cameras) -> list[str]:
         """Authorised cameras; view-only cameras (no phone monitoring) only when asked for by name."""
@@ -352,7 +358,12 @@ class Reports:
 
     def _collect(self, period: Period, cameras, review, include_detector_only):
         evs = load_incidents(self.s, period.windows, self._query_cams(cameras))
-        return [e for e in evs if qualifies(e, review, include_detector_only)]
+        evs = [e for e in evs if qualifies(e, review, include_detector_only)]
+        if self.employees is not None:
+            if not self.access.employee_reports:          # defence in depth: policy already refuses this
+                return []
+            evs = [e for e in evs if e.employee_id in self.employees]
+        return evs
 
     def _evidence(self, out: dict, ids: list[int], period: Period, cameras, review):
         ids = sorted(set(ids), reverse=True)
@@ -364,6 +375,8 @@ class Reports:
 
     def _limits(self, out: dict, evs: list[Incident], period: Period, review: str, stats: dict):
         L = out["limitations"]
+        if self.employees is not None:
+            L.append("employee_filter_assigned_only")
         if review == "default" and any(e.feedback is None for e in evs):
             L.append("unreviewed_included")
         if stats.get("missing"):
@@ -380,7 +393,8 @@ class Reports:
             L.append("partial_period")
         if len(out["cameras"]["included"]) > 1:
             L.append("camera_observed_person_time")
-        L.append("no_identity_by_default")
+        if self.employees is None:
+            L.append("no_identity_by_default")
 
     def _sum(self, evs: list[Incident], windows: list, union: bool = False) -> dict:
         """Totals over the windows. Incidents are COUNTED by start time; supported time is ALLOCATED

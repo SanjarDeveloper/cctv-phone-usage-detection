@@ -45,6 +45,8 @@ class Period:
     part: str | None = None
     partial: bool = False                          # clipped at as_of (the period is still running)
     tz: str = ""
+    from_time: str | None = None
+    to_time: str | None = None
 
     @property
     def start(self) -> float:
@@ -60,6 +62,7 @@ class Period:
 
     def as_dict(self) -> dict:
         return {"kind": self.kind, "label": self.label, "part": self.part, "partial": self.partial,
+                "from_time": self.from_time, "to_time": self.to_time,
                 "timezone": self.tz, "days": self.days, "start": self.start, "end": self.end,
                 "windows": [[round(a, 3), round(b, 3)] for a, b in self.windows]}
 
@@ -146,6 +149,20 @@ def resolve(spec: dict, as_of: float, tz_name: str = "Asia/Tashkent", day_parts:
     if days and days[0] > today:
         raise PeriodError("future", "that period has not started yet")
     full = [w for d in days for w in _day_windows(d, part, tz, day_parts, work)]
+    ft, tt = spec.get("from_time"), spec.get("to_time")
+    if ft or tt:                                   # a clock window inside every day ("before noon", "9-11")
+        if ft and tt and _at(date(2000, 1, 3), ft, timezone.utc) >= _at(date(2000, 1, 3), tt, timezone.utc):
+            raise PeriodError("bad_time_window", "the start time must be before the end time")
+        cut = []
+        for a, b in full:
+            d = datetime.fromtimestamp(a, tz).date()
+            lo = _at(d, ft, tz) if ft else a
+            hi = _at(d, tt, tz) if tt else b
+            if min(b, hi) > max(a, lo):
+                cut.append((max(a, lo), min(b, hi)))
+        full = cut
+        if not full:
+            raise PeriodError("empty_window", "that time window is outside the selected part of the day")
     wins, partial = [], False
     for a, b in full:
         if a >= as_of:
@@ -157,7 +174,9 @@ def resolve(spec: dict, as_of: float, tz_name: str = "Asia/Tashkent", day_parts:
         wins.append((a, b))
     if part:
         label += f":{part}"
-    return Period(kind, label, _merge(wins), _merge(full), [d.isoformat() for d in days], part, partial, tz_name)
+    if ft or tt:
+        label += f"@{ft or '00:00'}-{tt or '24:00'}"
+    return Period(kind, label, _merge(wins), _merge(full), [d.isoformat() for d in days], part, partial, tz_name, ft, tt)
 
 
 def _merge(wins: list) -> list:
