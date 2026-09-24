@@ -44,6 +44,7 @@ class Player {
     const gen = ++this.gen;
     this.drop();
     this.set(this.retry ? 'reconnecting' : 'connecting', this.why || '');
+    this.video.onplaying = () => { if (gen === this.gen) { this.retry = 0; this.why = ''; this.set('live'); } };
     if (Player.mse) { try { await this.connectMse(gen); } finally { this.busy = false; } return; }
     try {
       const pc = this.pc = new RTCPeerConnection({iceServers: [], bundlePolicy: 'max-bundle'});
@@ -57,7 +58,6 @@ class Player {
           if (gen === this.gen && pc.connectionState === 'disconnected') this.later('Connection interrupted');
         }, 5000);
       };
-      this.video.onplaying = () => { if (gen === this.gen) { this.retry = 0; this.why = ''; this.set('live'); } };
       await pc.setLocalDescription(await pc.createOffer());
       await new Promise(res => {                  // non-trickle: wait for host candidates (max 1.5 s)
         if (pc.iceGatheringState === 'complete') return res();
@@ -97,7 +97,8 @@ class Player {
       if (b.length) {
         const end = b.end(b.length - 1);
         if (end - b.start(0) > 20) { try { sb.remove(b.start(0), end - 8); } catch {} return; }
-        if (end - v.currentTime > 3) v.currentTime = end - 0.3;        // stay at the live edge
+        if (end - v.currentTime > 5) v.currentTime = end - 1.5;        // fell behind: jump near the live edge
+        if (v.paused && end - v.currentTime > 0.5) v.play().catch(() => {});   // resume after an underrun
       }
       if (queue.length) { try { sb.appendBuffer(queue.shift()); } catch { this.later('Video decode error'); } }
     };
@@ -118,6 +119,7 @@ class Player {
     if (!this.want || this.timer) return;         // one pending retry at most
     if (!Player.mse && this.pc && (window.ManagedMediaSource || window.MediaSource)) {
       Player.mse = true;                          // WebRTC media blocked on this network: all players switch
+      try { sessionStorage.setItem('nm_mse', '1'); } catch {}
       this.drop(); this.schedule(0); return;
     }
     this.why = why;
@@ -127,6 +129,8 @@ class Player {
     this.schedule(Math.min(30000, 1500 * 2 ** (this.retry - 1)));
   }
 }
+
+try { Player.mse = sessionStorage.getItem('nm_mse') === '1' || new URLSearchParams(location.search).get('video') === 'mse'; } catch {}
 
 // ------------------------------------------------------------------ view
 export async function mount(el) {
