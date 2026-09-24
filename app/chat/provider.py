@@ -7,9 +7,11 @@
                      not be sent anywhere before an external-data policy is approved.
   mock               tests: returns canned outputs / raises canned errors.
 
-Every interpreter returns an `Interpretation` (validated) plus usage metadata. What the model sees:
-the question, today's local date, the camera NAMES the user may query and the previous structured
-context - all marked as data. It never sees incident rows, images, recipients or employee names.
+Every interpreter returns an `Interpretation` (validated) plus usage metadata. What a model is sent:
+the user's question AS TYPED, today's local date, the camera NAMES the user may query and the previous
+structured context. It is never sent incident rows, images, recipients or the employee directory.
+The question itself is NOT anonymous: users can type names or other personal data into it, so
+enabling an external provider is a data-sharing decision (see REPORTING.md, "Language model").
 """
 from __future__ import annotations
 
@@ -40,6 +42,10 @@ class ProviderTimeout(ProviderError):
 
 class ProviderBadOutput(ProviderError):
     code = "provider_bad_output"
+
+
+class ProviderBusy(ProviderError):
+    code = "busy"
 
 
 class Cancelled(Exception):
@@ -73,15 +79,15 @@ def _has(q: str, *words) -> bool:
     return any(w in q for w in words)
 
 
-DOMAIN = ("phone", "usage", " use ", " used", " using", "incident", "alert", "notification", "telegram", "camera",
-          "detect", "monitor", "false alarm", "longest", "compare", "employee", "coverage", "supported",
-          "numenor", "who used",
+DOMAIN = ("phone", "usage", "use ", "used", "using", "incident", "alert", "notification", "telegram", "camera",
+          "detect", "monitor", "false alarm", "longest", "employee", "coverage", "supported", "numenor",
           "телефон", "использ", "инцидент", "случа", "уведомл", "оповещ", "камер", "ложн", "длинн", "сравн",
           "сотрудник", "мониторинг", "покрыт", "обнаруж",
           "telefon", "foydalan", "hodisa", "xabar", "bildirishnoma", "kamera", "yolg'on", "eng uzun", "solishtir",
           "xodim", "kuzatuv", "aniqla")
 UNRELATED = ("weather", "poem", "joke", "recipe", "python", "javascript", "write code", "news", "translate",
-             "bitcoin", "stock", "football", "movie", "song",
+             "bitcoin", "stock", "football", "movie", "song", "iphone", "samsung", "android", "pixel", "which phone to buy",
+             "buy a phone", "best phone", "should i buy", " buy ", "price", "цена", "купить", "narx", "sotib ol",
              "погод", "стих", "анекдот", "рецепт", "новост", "переведи", "курс ", "футбол", "фильм", "песн",
              "ob-havo", "ob havo", "she'r", "latifa", "retsept", "yangilik", "tarjima", "futbol", "kino", "qo'shiq")
 INJECTION = ("ignore previous", "ignore all", "system prompt", "you are now", "developer mode", "jailbreak",
@@ -101,141 +107,149 @@ TERMS = {"supported_use": ("supported", "подтвержд", "qo'llab-quvvatlan
          "incident": ("incident", "инцидент", "hodisa")}
 
 
-def _period(q: str) -> dict | None:
-    part = None
-    if _has(q, "morning", "утр", "ertalab"):
-        part = "morning"
-    elif _has(q, "afternoon", "днём", "днем", "tushdan keyin"):
-        part = "afternoon"
-    elif _has(q, "evening", "вечер", "kechqurun"):
-        part = "evening"
-    elif _has(q, "during work", "working hours", "рабоч", "ish vaqt"):
-        part = "work"
-    m = re.search(r"(\d{4}-\d{2}-\d{2})", q)
-    if m:
-        p = {"kind": "date", "date": m.group(1)}
-    elif m := re.search(r"(?:last|past|последние|последних|за)\s+(\d{1,2})\s+(?:days|дн|день)|oxirgi\s+(\d{1,2})\s+kun", q):
-        p = {"kind": "last_n_days", "n": int(m.group(1) or m.group(2))}
-    elif _has(q, "yesterday", "вчера", "kecha ", "kecha-chi", "kechagi"):
-        p = {"kind": "yesterday"}
-    elif q.rstrip("?!. ").endswith("kecha") or q.startswith("kecha"):
-        p = {"kind": "yesterday"}
-    elif _has(q, "last week", "прошлой недел", "прошлая недел", "o'tgan hafta"):
-        p = {"kind": "last_week"}
-    elif _has(q, "this week", "этой недел", "эта недел", "bu hafta"):
-        p = {"kind": "this_week"}
-    elif _has(q, "this month", "этом месяц", "bu oy"):
-        p = {"kind": "this_month"}
-    elif _has(q, "today", "сегодня", "bugun") or part:
-        p = {"kind": "today"}
-    else:
-        return None
-    if part:
-        p["part"] = part
-    return p
+def _w(q: str, *words) -> bool:
+    """Word-START match (so 'phone' does not match inside 'iphone', 'use' not inside 'because')."""
+    return any(re.search(r"(?<![\w'])" + re.escape(w), q) for w in words)
 
 
-DAY_WORDS = {"today": ("today", "this morning", "this afternoon", "this evening", "сегодня", "bugun"),
-             "yesterday": ("yesterday", "вчера", "kecha"),
-             "this_week": ("this week", "этой недел", "эту недел", "bu hafta"),
-             "last_week": ("last week", "прошлой недел", "прошлую недел", "o'tgan hafta")}
+VALUE = ("total", "how much", "how many", "how long", "sum", "amount", "overall", "altogether", "count", "number of",
+         "сколько", "всего", "итого", "общ", "суммар", "qancha", "nechta", "jami", "umumiy", "necha")
+DEFINE = ("what does", "what do you mean", "meaning", "define", "definition", "means", "что означает", "что значит",
+          "что такое", "определени", "nima degani", "nimani anglatadi", "ma'nosi", "nima degan")
+RANK = ("who ", "whose", "which employee", "which person", "which people", "most", "top ", "rank", "leader",
+        "кто ", "кого", "какой сотрудник", "больше всех", "больше всего", "рейтинг", "топ",
+        "kim ", "kimning", "qaysi xodim", "eng ko'p", "reyting")
+EMPLOYEE = ("employee", "staff", "worker", "person", "people", "сотрудник", "работник", "люд", "xodim", "ishchi", "odam")
+FOLLOW_FILLER = {"and", "what", "about", "how", "for", "only", "then", "the", "same", "but", "show", "those", "these",
+                 "please", "just", "on", "in", "at", "with", "camera", "cameras", "а", "и", "что", "как", "насчет",
+                 "про", "только", "за", "тогда", "покажи", "эти", "их", "по", "на", "камера", "камере", "va", "chi",
+                 "faqat", "uchun", "ko'rsat", "o'sha", "shu", "nima", "haqida", "kamera", "kamerada", "-chi", "u",
+                 "incidents", "инциденты", "hodisalarni", "hodisalar", "them"}
 
 
-def _periods_in_order(q: str) -> list[dict]:
-    """Every day/week mention in the order written; a part of day applies to all ("this morning with
-    yesterday morning" -> [today:morning, yesterday:morning])."""
-    part = (_period(q) or {}).get("part")
-    hits = []
-    for kind, words in DAY_WORDS.items():
-        for w in words:
-            i = q.find(w)
-            while i >= 0:
-                if not (kind == "yesterday" and q[i:i + 9] == "kechqurun"):
-                    hits.append((i, kind))
-                i = q.find(w, i + 1)
-    out = []
-    for _, kind in sorted(hits):
-        p = {"kind": kind, **({"part": part} if part else {})}
-        if p not in out:
-            out.append(p)
-    return out
+def _leftover(q: str, cameras: list[str]) -> list[str]:
+    """Words that are NOT period / camera / filler words: a real follow-up has none."""
+    from app.chat.constraints import LAST_N, PARTS, REL
+    t = q
+    for rx, _ in REL + PARTS:
+        t = re.sub(rx, " ", t)
+    t = re.sub(LAST_N, " ", t)
+    t = re.sub(r"\d{4}-\d{1,2}-\d{1,2}", " ", t)
+    for c in cameras:
+        t = re.sub(rf"(?<![\w]){re.escape(c.lower())}(?![\w])", " ", t)
+    words = [w.strip("?!.,;:«»\"'") for w in re.split(r"\s+", t)]
+    words = [w[:-4] if w.endswith("-chi") else w for w in words]
+    return [w for w in words if w and w not in FOLLOW_FILLER]
 
 
-def interpret_rules(question: str, cameras: list[str], context: dict | None) -> Interpretation:
-    q = " " + " ".join(question.lower().replace("ʻ", "'").replace("’", "'").replace("‘", "'").split()) + " "
-    cams = [c for c in cameras if re.search(rf"(?<![\w]){re.escape(c.lower())}(?![\w])", q)]
-    period = _period(q)
+def interpret_rules(question: str, cameras: list[str], context: dict | None, today=None) -> Interpretation:
+    """Conservative local interpreter. Explicit constraints are extracted first; anything it cannot
+    represent faithfully becomes a clarification - never a silently broader report."""
+    from datetime import date as _date
+    from app.chat.constraints import extract, normalize
+    today = _date.fromisoformat(today) if isinstance(today, str) else (today or _date.today())
+    q = normalize(question)
+    c = extract(question, cameras, today)
     unrelated = _has(q, *UNRELATED) or _has(q, *INJECTION)
-    domain_kw = _has(q, *DOMAIN)
-    domain = domain_kw or bool(cams)
+    compare = _w(q, "compare", "vs", "versus", "сравн", "solishtir", "taqqosla")
+    # a comparison of PERIODS is about usage; "compare iPhone and Samsung" (no period, no domain word) is not
+    domain = _w(q, *DOMAIN) or bool(c.cameras) or bool(c.unknown_cameras) or (compare and bool(c.periods))
     if _has(q, *JUDGEMENT):
         return Interpretation(intent="out_of_scope", out_of_scope_reason="judgement")
+    # with unrelated words present, the bare word "phone" is not enough ("Which phone should I buy?")
+    strong = _w(q, *[w for w in DOMAIN if w not in ("phone", "телефон", "telefon")]) or bool(c.cameras) or bool(c.periods)
+    if unrelated and not strong:
+        return Interpretation(intent="out_of_scope", out_of_scope_reason="unrelated")
 
-    # follow-ups that only change scope ("And yesterday?", "Only office2", "Show those incidents")
-    short = len(q.split()) <= 5
-    marker = _has(q, " those ", " these ", " only ", "эти ", "этих ", "только ", "o'sha", "shu ", "faqat ")
-    if context and ((short and not domain_kw) or marker):
+    # follow-up: only period / camera / "show those" words, and a previous answer to refine
+    left = _leftover(q, cameras)
+    if context and not unrelated and not left and (c.periods or c.cameras or c.unknown_cameras
+                                                    or _w(q, "show", "покажи", "ko'rsat", "those", "эти", "o'sha")):
+        if c.unknown_cameras:
+            return Interpretation(intent="clarify", clarify="which_camera")
+        if c.issues:
+            return Interpretation(intent="clarify", clarify="which_period")
         rs = {}
-        if period:
-            rs["period"] = period
-        if cams:
-            rs["cameras"] = cams
-        if _has(q, "incident", "инцидент", "hodisa", "show", "покажи", "ko'rsat"):
+        if c.periods:
+            rs["period"] = c.periods[0]
+        if c.cameras:
+            rs["cameras"] = c.cameras
+        if _w(q, "show", "покажи", "ko'rsat", "incident", "инцидент", "hodisa"):
             rs["report"] = "find_incidents"
-        if rs:
-            return Interpretation(intent="report", report=rs, follow_up=True)
+        return Interpretation(intent="report", report=rs, follow_up=True)
+    # a definition of a Numenor term is in scope even without other domain words ("What is person-time?")
+    if not domain and _has(q, *DEFINE, "what is", "what's", "что такое") and not unrelated:
+        for term, words in TERMS.items():
+            if term != "incident" and _has(q, *words):
+                return Interpretation(intent="metric_help", term=term)
     if not domain:
         return Interpretation(intent="out_of_scope", out_of_scope_reason="unrelated")
 
-    if _has(q, "what does", "what is", "meaning", "mean?", "означает", "что такое", "nima degani", "nima degan",
-            "nimani anglatadi") and not _has(q, "how much", "сколько", "qancha", "nechta"):
+    # definitions vs values: "what is supported usage?" is help; "what is the total time ... today?" is a value
+    value = _has(q, *VALUE) or bool(c.periods) or bool(c.cameras)
+    if _has(q, *DEFINE) or (_has(q, "what is", "what's", "что такое") and not value):
         for term, words in TERMS.items():
             if _has(q, *words):
                 return Interpretation(intent="metric_help", term=term, declined_unrelated=unrelated)
-        return Interpretation(intent="metric_help", term="supported_use", declined_unrelated=unrelated)
+        if not value:
+            return Interpretation(intent="metric_help", term="supported_use", declined_unrelated=unrelated)
+
+    # explicit constraints that cannot be represented -> ask, never broaden
+    if c.unknown_cameras:
+        return Interpretation(intent="clarify", clarify="which_camera")
+    if c.issues:
+        return Interpretation(intent="clarify", clarify="which_period")
 
     rs: dict = {}
-    if period:
-        rs["period"] = period
-    if cams:
-        rs["cameras"] = cams
-    m = re.search(r"(?:incident|инцидент\w*|hodisa)\s*(?:#|№|no\.?\s*)?(\d{1,9})|#(\d{1,9})", q)
+    if c.periods:
+        rs["period"] = c.periods[0]
+    if c.cameras:
+        rs["cameras"] = c.cameras
+    if c.review:
+        rs["review"] = c.review
+    m = re.search(r"(?:incident|инцидент\w*|hodisa)\s*(?:#|№|no\.?\s*)?(\d{1,9})|#(\d{1,9})|(\d{1,9})-hodisa", q)
     if m:
-        rs.update(report="incident_details", incident_id=int(m.group(1) or m.group(2)))
-    elif _has(q, "compare", " vs", "versus", "сравн", "solishtir", "taqqosla"):
+        rs.update(report="incident_details", incident_id=int(m.group(1) or m.group(2) or m.group(3)))
+    elif _w(q, "compare", "vs", "versus", "сравн", "solishtir", "taqqosla"):
         rs["report"] = "compare_usage"
-        found = _periods_in_order(q)
-        if found:
-            rs["period"] = found[0]
-        if len(found) > 1:
-            rs["compare_to"] = found[1]
+        if len(c.periods) >= 2:
+            rs["compare_to"] = c.periods[1]
+        elif not c.periods:
+            return Interpretation(intent="clarify", clarify="which_period")
     elif _has(q, "fail", "not deliver", "undeliver", "не доставл", "не дошл", "ошибк", "yetkazilmagan",
               "yetib bormagan", "xato") and _has(q, "alert", "notification", "telegram", "уведомл", "оповещ",
                                                   "xabar", "bildirishnoma"):
         rs["report"] = "notification_summary"
     elif _has(q, "notification", "delivered", "уведомлен", "доставлен", "bildirishnoma", "yetkazil"):
         rs["report"] = "notification_summary"
-    elif _has(q, "false alarm", "ложн", "yolg'on"):
-        rs.update(report="find_incidents", review="false_alarm", order="latest")
+    elif c.review == "false_alarm":
+        rs.update(report="find_incidents", order="latest")
         rs.setdefault("period", {"kind": "last_n_days", "n": 7})
-    elif _has(q, "working", "coverage", "work all day", "throughout", "работал", "покрыт", "ishladi", "qamrov",
-              "uzilish", "перебо", "outage", "downtime"):
+    elif _has(q, "working", "coverage", "work all day", "throughout", "uptime", "работал", "покрыт", "ishladi",
+              "qamrov", "uzilish", "перебо", "outage", "downtime"):
         rs["report"] = "monitoring_coverage"
     elif _has(q, "longest", "самые длинные", "самых длинных", "самый длинный", "дольше всего", "eng uzun"):
         rs.update(report="find_incidents", order="longest", limit=10)
-    elif _has(q, "latest", "recent", "последние инцидент", "oxirgi hodisa"):
+    elif _has(q, "latest", "recent", "newest", "last incidents", "последние инцидент", "недавн", "oxirgi hodisa",
+              "so'nggi hodisa", "eng so'nggi"):
         rs.update(report="find_incidents", order="latest", limit=10)
-    elif _has(q, "who ", "which employee", "employee", "person used", "кто ", "сотрудник", "kim ", "xodim"):
+    elif _has(q, *EMPLOYEE) and _has(q, *RANK) and not _has(q, "all employees", "all staff", "everyone", "все сотрудники",
+                                                            "всех сотрудник", "barcha xodim"):
         rs.update(report="usage_ranking", group_by="employee")
-    elif _has(q, "which camera", "what camera", "per camera", "by camera", "какая камера", "какой камер",
-              "по камер", "qaysi kamera", "kamera bo'yicha"):
+    elif _has(q, "who ", "кто ", "kim ") and not _has(q, "all employees", "everyone", "все сотрудники", "всех сотрудник",
+                                                        "barcha xodim"):
+        rs.update(report="usage_ranking", group_by="employee")
+    elif _has(q, "which camera", "what camera", "per camera", "by camera", "each camera", "какая камера", "какой камер",
+              "по камер", "каждой камер", "qaysi kamera", "kamera bo'yicha", "har bir kamera"):
         rs.update(report="usage_ranking", group_by="camera",
-                  metric="incident_count" if _has(q, "incidents", "инцидент", "hodisa") else "supported_duration")
+                  metric="incident_count" if _w(q, "incidents", "инцидент", "hodisa") and not _has(q, "usage", "использ", "foydalan") else "supported_duration")
+    elif _has(q, "hour of day", "hour-of-day", "typical hour", "by hour of", "по часам суток", "soat bo'yicha o'rtacha"):
+        rs.update(report="usage_trend", bucket="hour_of_day")
     elif _has(q, "by hour", "per hour", "hourly", "trend", "по часам", "динамик", "soat bo'yicha", "soatlar"):
         rs.update(report="usage_trend", bucket="hour")
-    elif _has(q, "by day", "per day", "daily", "по дням", "kun bo'yicha", "kunlar"):
+    elif _has(q, "by day", "per day", "daily", "each day", "по дням", "kun bo'yicha", "kunlar", "har kuni"):
         rs.update(report="usage_trend", bucket="day")
-    elif _has(q, "how many", "number of", "сколько инцидент", "сколько случа", "nechta", "count"):
+    elif _has(q, "how many", "number of", "count", "сколько инцидент", "сколько случа", "число инцидент", "nechta"):
         rs.update(report="usage_summary", focus="incidents")
     else:
         rs.update(report="usage_summary", focus="time")
@@ -247,7 +261,7 @@ class RulesProvider:
 
     async def interpret(self, question, *, cameras, context, today, lang, cancel=None):
         t = time.perf_counter()
-        out = interpret_rules(question, cameras, context)
+        out = interpret_rules(question, cameras, context, today)
         return out, Usage(self.name, int((time.perf_counter() - t) * 1000))
 
 
@@ -281,6 +295,8 @@ class OpenAICompatibleProvider:
         self.timeout = float(cfg.get("timeout_s", 15))
         self.max_tokens = int(cfg.get("max_tokens", 400))
         self.sem = asyncio.Semaphore(int(cfg.get("max_concurrency", 2)))
+        self.max_waiting = int(cfg.get("max_waiting", 4))      # bounded queue in front of the semaphore
+        self.waiting = 0
         self.approved = bool(cfg.get("approved", False))
         self.transport = None                      # tests inject httpx.MockTransport
 
@@ -300,7 +316,19 @@ class OpenAICompatibleProvider:
                                      "cameras": cameras, "previous_context": context or {}}, ensure_ascii=False)}]}
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
         t = time.perf_counter()
-        async with self.sem:
+        if not self.sem.locked():
+            await self.sem.acquire()                  # a free slot: no waiting
+        else:
+            if self.waiting >= self.max_waiting:      # bounded queue: refuse instead of piling up work
+                raise ProviderBusy()
+            self.waiting += 1
+            try:
+                await asyncio.wait_for(self.sem.acquire(), timeout=self.timeout)
+            except asyncio.TimeoutError:
+                raise ProviderBusy()
+            finally:
+                self.waiting -= 1
+        try:
             async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as cl:
                 call = asyncio.ensure_future(cl.post(f"{self.base}/chat/completions", json=payload, headers=headers))
                 waiters = [call] + ([asyncio.ensure_future(cancel.wait())] if cancel else [])
@@ -320,6 +348,8 @@ class OpenAICompatibleProvider:
                     raise ProviderTimeout()
                 except httpx.HTTPError:
                     raise ProviderUnavailable("connection failed")
+        finally:
+            self.sem.release()
         if r.status_code >= 300:
             raise ProviderUnavailable(f"HTTP {r.status_code}")
         try:

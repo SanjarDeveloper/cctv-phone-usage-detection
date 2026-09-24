@@ -29,6 +29,31 @@ class Plan:
     fallback: dict | None = None               # a safe alternative report (e.g. longest incidents)
 
 
+def constraint_conflict(interp: Interpretation, c) -> str | None:
+    """Model output must PRESERVE explicit constraints found deterministically in the question
+    (app/chat/constraints.py). Returns a clarify code on any conflict - never a silent rewrite."""
+    from app.chat.constraints import period_matches
+    if c.unknown_cameras:
+        return "which_camera"
+    if c.issues:
+        return "which_period"
+    if interp.intent != "report":
+        return None
+    r = (interp.report.model_dump(exclude_none=True) if interp.report else {})
+    if c.cameras and sorted(r.get("cameras") or []) != sorted(c.cameras):
+        return "which_camera"
+    if r.get("cameras") and not c.cameras:
+        return "which_camera"                         # the model invented a camera filter the user did not state
+    if c.periods:
+        if not period_matches(r.get("period"), c.periods[0]):
+            return "which_period"
+        if len(c.periods) > 1 and not period_matches(r.get("compare_to"), c.periods[1]):
+            return "which_period"
+    if c.review and r.get("review") != c.review:
+        return "ambiguous"
+    return None
+
+
 def merge(interp: Interpretation, context: dict | None) -> dict:
     new = (interp.report or ReportSpec()).model_dump(exclude_none=True)
     if interp.follow_up and context:
@@ -95,4 +120,6 @@ def plan(interp: Interpretation, context: dict | None, access: Access, *, as_of:
     except PeriodError as e:
         code = "work_schedule" if e.code == "no_work_schedule" else "which_period"
         return Plan("clarify", spec=spec, code=code)
+    if rep == "usage_trend" and spec["bucket"] == "hour" and len(periods["period"].days) > 7:
+        return Plan("clarify", spec=spec, code="which_period")      # >7 days of hourly bars: ask (day / hour_of_day)
     return Plan("report", spec=spec, periods=periods, declined_unrelated=interp.declined_unrelated)

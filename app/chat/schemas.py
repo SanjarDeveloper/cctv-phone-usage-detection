@@ -37,7 +37,7 @@ class ReportSpec(BaseModel):
     metric: Optional[Literal["supported_duration", "incident_count"]] = None
     order: Optional[Literal["longest", "latest"]] = None
     limit: Optional[int] = Field(None, ge=1, le=50)
-    bucket: Optional[Literal["hour", "day"]] = None
+    bucket: Optional[Literal["hour", "day", "hour_of_day"]] = None
     incident_id: Optional[int] = Field(None, ge=1)
     focus: Optional[Literal["time", "incidents"]] = None
 
