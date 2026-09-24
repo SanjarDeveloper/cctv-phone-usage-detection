@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 
 DEFAULT_PROMPT = "Is the person holding a mobile phone in their hand AND looking at its screen? Answer yes or no."
@@ -149,6 +150,15 @@ class Settings:
         set_path(cfg, "alerting.telegram_enabled", get_path(cfg, "alerting.telegram_enabled", True))
         for k, v in self.overrides.items():
             set_path(cfg, k, v)
+        # quick Cloudflare tunnel: scripts/tunnel_url.sh writes its (changing) URL here; it becomes the
+        # primary public address (Telegram button), and the configured one stays accepted as an alternative
+        try:
+            t = Path(os.environ.get("PW_TUNNEL_URL_FILE", "data/tunnel_url")).read_text().strip()
+        except OSError:
+            t = ""
+        if t.startswith("https://") and t != cfg.get("public_url"):
+            cfg["public_url_alt"] = cfg.get("public_url", "")
+            cfg["public_url"] = t
         return cfg
 
     def update(self, changes: dict) -> tuple[dict, bool]:

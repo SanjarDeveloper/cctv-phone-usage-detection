@@ -64,3 +64,11 @@ rollback, if ever wanted: stop the container, copy `data/phonewatch_ds.pre_v10.d
 bash scripts/test_container.sh up <package.tgz>   # port 8021, own DB, mock Telegram on 127.0.0.1:8099
 bash scripts/test_container.sh down
 ```
+
+## Public access: Cloudflare quick tunnel (primary) + Tailscale Funnel (backup)
+- `numenor-tunnel.service` (system unit, runs `scripts/cf_tunnel.sh` as egox) opens a free trycloudflare.com
+  tunnel to 127.0.0.1:8020. Its URL changes whenever cloudflared restarts (reboot/crash); the script writes it to
+  `data/tunnel_url` and restarts phonewatch-ds, which then uses it as `public_url` (Telegram Open/menu button).
+  Current URL: `cat data/tunnel_url`. ~80-120 Mbit/s vs ~3 Mbit/s over Funnel.
+- The configured Funnel URL (`public_url` in config.yaml) keeps working as `public_url_alt`.
+- Remove: `sudo systemctl disable --now numenor-tunnel && rm data/tunnel_url && docker restart phonewatch-ds`.

@@ -1,0 +1,14 @@
+[Unit]
+Description=Numenor public access via Cloudflare quick tunnel
+After=network-online.target docker.service
+Wants=network-online.target
+RequiresMountsFor=/media/egox/42
+
+[Service]
+User=egox
+ExecStart=/bin/bash /media/egox/42/PHONEWATCH_DS/scripts/cf_tunnel.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

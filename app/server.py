@@ -69,16 +69,16 @@ def _auth_cfg() -> dict:
     return (_core.cfg.get("auth", {}) if _core else {}) or {}
 
 
-def _public_host() -> str:
-    u = (_core.cfg.get("public_url", "") if _core else "") or ""
-    return urlparse(u).netloc if u.startswith("https://") else ""
+def _public_hosts() -> set[str]:
+    c = _core.cfg if _core else {}
+    return {urlparse(u).netloc for u in (c.get("public_url", ""), c.get("public_url_alt", ""))
+            if u and u.startswith("https://")}
 
 
 def _via_public(req) -> bool:
-    """Request came in through the HTTPS public address (Tailscale Funnel proxies it to localhost)."""
-    ph = _public_host()
+    """Request came in through an HTTPS public address (Cloudflare tunnel / Tailscale Funnel proxy to localhost)."""
     peer = req.client.host if req.client else ""
-    return bool(ph) and req.headers.get("host", "") == ph and peer in ("127.0.0.1", "::1")
+    return req.headers.get("host", "") in _public_hosts() and peer in ("127.0.0.1", "::1")
 
 
 def _is_https(req) -> bool:
