@@ -103,6 +103,9 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
 </header>
 <main>
   <div id="outage"></div>
+  <div style="grid-column:1/-1;color:var(--muted);font-size:12px;margin:-6px 0 -4px">
+    Pilot coverage: <b style="color:var(--text)">screen use only</b> — phone calls are <b>not</b> detected.
+    Person numbers are temporary tracking ids, not employees.</div>
   <section class="stats">
     <div class="stat" id="s-active"><div class="k">Using phone now</div><div class="v" id="v-active">0</div><div class="s">people &gt; <span id="v-rule">3</span>s continuous</div></div>
     <div class="stat"><div class="k">Incidents · 24h</div><div class="v" id="v-events">–</div><div class="s" id="v-percam">&nbsp;</div></div>
@@ -263,11 +266,14 @@ async function loadEvents(freshId) {
     const cam = CFG.cameras.find(c => c.name === e.camera);
     const fb = e.feedback === 'correct' ? '<span class="badge ok">✅ confirmed</span>'
              : e.feedback === 'false_alarm' ? '<span class="badge bad">❌ false alarm</span>' : '';
-    const tg = e.delivered ? `<span class="badge ${e.delivered.startsWith('0/') ? 'bad' : 'ok'}">sent ${e.delivered}</span>`
+    const tg = e.delivered === 'suppressed' ? ''
+             : e.delivered ? `<span class="badge ${e.delivered.startsWith('0/') ? 'bad' : 'ok'}">sent ${e.delivered}</span>`
              : (cam && !cam.alerts ? '<span class="badge mute">view only</span>' : '');
     let t = {}; try { t = e.timing ? JSON.parse(e.timing) : {}; } catch {}
-    const ob = t.outbox === 'suppressed' ? '<span class="badge warn">overload: not sent</span>' : '';
-    const dur = e.duration != null ? `${(e.active_use_s ?? e.duration).toFixed(1)}s use` : '<span style="color:var(--bad)">ongoing</span>';
+    const ob = e.delivered === 'suppressed' || t.outbox === 'suppressed' ? '<span class="badge warn">overload: not sent</span>' : '';
+    const dur = e.duration != null
+      ? `${(e.active_use_s ?? e.duration).toFixed(1)}s supported use` + (e.active_use_s != null && e.duration - e.active_use_s > 0.5 ? ` over ${e.duration.toFixed(1)}s` : '')
+      : '<span style="color:var(--bad)">ongoing</span>';
     const shadow = e.judge === 'fpi_shadow';
     const jb = e.judge === 'vlm' ? '<span class="badge vlm">verified</span>'
              : e.judge === 'yolo' && e.verified === 0 && CFG.judge === 'vlm' ? '<span class="badge warn">UNVERIFIED</span>'

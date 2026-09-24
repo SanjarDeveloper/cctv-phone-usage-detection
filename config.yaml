@@ -45,8 +45,9 @@ episode:
   usage_s: 3.0                 # alert once >= 3 s of verified-positive time has been credited
   pos_ttl_s: 1.2               # a positive answer credits the time until the next answer, at most 1.2 s
   pause_max_s: 2.5             # no positive for 2.5 s (unknowns / no answers) -> candidate starts over
-  neg_reset_n: 2               # 2 negatives in a row -> candidate starts over
-  neg_penalty_s: 0.5           # each negative removes 0.5 s of build-up (yes/no/yes/no never alerts)
+  neg_reset_n: 2               # 2 negatives in a row -> candidate starts over (sustained negative)
+  neg_debounce_n: 1            # one isolated negative per 3 s window is tolerated (not credited)...
+  neg_window_s: 3.0            # ...a second one inside 3 s resets the candidate (yes/no/yes/no never alerts)
   end_s: 6.0                   # an alerted episode ends 6 s after the last positive; shorter pauses = same episode
   track_lost_s: 1.0            # a person unseen for 1 s is "lost"
   handover_s: 2.0              # ...and may hand the episode to ONE new, never co-visible, overlapping track within 2 s
@@ -56,7 +57,8 @@ episode:
 # the detector rule (shadow, or the judge in judge.mode "yolo") sees evidence every frame
 detector_rule:
   neg_reset_n: 6
-  neg_penalty_s: 0.1
+  neg_debounce_n: 5
+  neg_window_s: 1.0
 
 watchdog:
   first_frame_s: 60            # a camera without a first frame after 60 s gets its source restarted

@@ -16,15 +16,23 @@ alongside only for the database / UI / latency reports.
 Evidence semantics (the 3-second rule)
 --------------------------------------
 Observations are POS (verified phone use), NEG (verified not using) or UNK (uncertain / malformed).
-  * A POS at time t credits the time until the NEXT observation of that person, capped at
-    `pos_ttl_s`. So credit only accrues while positives keep coming: a single "yes" expires after
-    pos_ttl_s and can never authorise indefinite use, and an unobserved gap longer than
-    pos_ttl_s is not counted as usage.
-  * UNK pauses accumulation (no credit, no reset). NEG pauses AND removes `neg_penalty_s` of the
-    build-up credit (floor 0), so a verifier flipping yes/no/yes/no never reaches the threshold;
-    `neg_reset_n` consecutive NEG answers reset a candidate (credit -> 0).
+  * SUPPORTED use = the sum of the gaps between CONSECUTIVE positive answers of that person, each
+    gap capped at `pos_ttl_s`. An interval that ends in an uncertain or negative answer is never
+    credited (we do not know when the use stopped), a single "yes" credits nothing on its own and
+    can never authorise indefinite use, and an unobserved gap counts at most pos_ttl_s. Every
+    interval between two answers is visited exactly once, so nothing is double-counted.
+  * UNK (uncertain / occluded / malformed) PAUSES: no credit, no reset, and it is never counted
+    as negative evidence.
+  * NEG is explicit counter-evidence, never treated like an occlusion. Continuity rule:
+      - the time after a NEG is never credited;
+      - negative debounce: at most `neg_debounce_n` isolated NEG answers are tolerated within any
+        `neg_window_s` window of a candidate (a single misread frame does not restart the clock);
+      - sustained negative evidence resets the candidate: `neg_reset_n` NEGs in a row, or more
+        than `neg_debounce_n` NEGs inside `neg_window_s` (so yes/no/yes/no alternation resets).
   * No POS for longer than `pause_max_s` (unknowns, negatives or no observations at all)
     resets a candidate.
+  * Reported durations: `credit` / `active_use_s` = SUPPORTED use (only credited intervals);
+    span = first to last positive (ELAPSED). They differ whenever evidence was paused.
   * ALERT when accumulated credit >= `usage_s`, evaluated only when a POS arrives, so the
     confirmation is always fresh. Evidence therefore spans >= usage_s by construction.
   * An alerted (ACTIVE) episode keeps counting `active_use_s` with the same rule and ends after
@@ -64,8 +72,9 @@ class EpisodeConfig:
     usage_s: float = 3.0
     pos_ttl_s: float = 1.2
     pause_max_s: float = 2.5
-    neg_reset_n: int = 2
-    neg_penalty_s: float = 0.5
+    neg_reset_n: int = 2             # consecutive NEG answers that reset a candidate
+    neg_debounce_n: int = 1          # isolated NEG answers tolerated per window
+    neg_window_s: float = 3.0
     end_s: float = 6.0
     track_lost_s: float = 1.0        # not seen for this long -> lost (handover / end)
     handover_s: float = 2.0
@@ -87,12 +96,18 @@ class Episode:
     last_kind: str = POS
     credit: float = 0.0              # credited seconds of the build-up (the 3 s clock)
     active_use_s: float = 0.0        # credited seconds over the whole episode
-    negs: int = 0
+    negs: int = 0                    # consecutive NEG answers
+    neg_times: list = field(default_factory=list)   # capture times of recent NEGs (candidate)
     alert_mono: float | None = None
     alert_wall: float | None = None
     threshold_mono: float | None = None   # capture time of the POS that crossed usage_s
     db_id: int | None = None
     box: tuple | None = None
+
+    @property
+    def span_s(self) -> float:
+        """Elapsed time from the first to the last positive (supported use is `credit` / `active_use_s`)."""
+        return max(0.0, self.last_pos - self.first_pos)
 
     def view(self, now: float) -> dict:
         return {"episode": self.id, "state": self.state, "credit": round(self.credit, 2),
@@ -200,8 +215,8 @@ class EpisodeManager:
                              box=tr.box)
                 self._eps[key] = ep
                 return self._check_alert(ep, t, wall)
-            # credit the time since the previous observation if that one was positive
-            if ep.last_kind == POS:
+            # credit the gap between two CONSECUTIVE positives (capped)
+            if ep.last_kind == POS and kind == POS:
                 c = min(t - ep.last_obs, self.cfg.pos_ttl_s)
                 if c > 0:
                     ep.active_use_s += c
@@ -216,14 +231,16 @@ class EpisodeManager:
             elif kind == NEG:
                 ep.negs += 1
                 if ep.state == CANDIDATE:
-                    ep.credit = max(0.0, ep.credit - self.cfg.neg_penalty_s)
-                if ep.state == CANDIDATE and ep.negs >= self.cfg.neg_reset_n:
-                    out += self._drop(ep, "negative")
+                    ep.neg_times = [x for x in ep.neg_times if t - x < self.cfg.neg_window_s] + [t]
+                    if ep.negs >= self.cfg.neg_reset_n:
+                        out += self._drop(ep, "negative_sustained")
+                    elif len(ep.neg_times) > self.cfg.neg_debounce_n:
+                        out += self._drop(ep, "negative_repeated")
             return out
 
     def _restart(self, ep: Episode, t: float, wall):
         ep.first_pos, ep.first_pos_wall, ep.credit, ep.negs = t, wall or time.time(), 0.0, 0
-        ep.active_use_s = 0.0
+        ep.active_use_s, ep.neg_times = 0.0, []
 
     def _check_alert(self, ep: Episode, t: float, wall) -> list[Transition]:
         if ep.state == CANDIDATE and ep.credit >= self.cfg.usage_s - 1e-6:

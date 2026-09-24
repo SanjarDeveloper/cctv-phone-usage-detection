@@ -9,8 +9,11 @@
 * A request that timed out AFTER it may have reached Telegram is retried and flagged
   `maybe_duplicate`: delivery is at-least-once, NOT exactly-once.
 * After a restart, rows left in `sending` go back to `pending` (flagged maybe_duplicate).
-* Overload: beyond `max_alerts_per_hour` new alerts are stored as `suppressed` (visible in the
-  dashboard and /health) and each chat gets ONE notice per hour saying so. Pending alerts older
+* Overload: beyond `max_alerts_per_hour` new alerts are NOT sent: they are stored as `suppressed`
+  (persistent, shown on the dashboard as "overload: not sent" and in /health, never as delivered)
+  and each chat gets ONE notice per hour saying so.
+* A resolved message is only sent to a chat after that chat's initial alert was delivered; if the
+  alert failed / expired there, the resolved message is skipped. Pending alerts older
   than `alert_expire_s` become `expired` instead of arriving uselessly late. Nothing is dropped
   silently.
 A long-poll thread handles the ✅/❌ feedback buttons, /start and /stats.
@@ -45,6 +48,7 @@ class Alert:
     duration: float
     image_path: str
     verified: bool = True
+    span_s: float = 0.0          # elapsed first -> last positive (duration = supported use)
 
 
 def _fmt_dur(seconds: float) -> str:
@@ -65,7 +69,8 @@ def format_alert(a: Alert) -> str:
         f"📍 <b>Camera:</b> {html.escape(a.camera)}",
         f"👤 <b>Person:</b> track #{a.track_id} <i>(temporary tracking id)</i>",
         f"🕒 <b>Detected At:</b> {t:%H:%M:%S} ({t:%d %b %Y})",
-        f"⚠️ <b>Status:</b> ACTIVE USAGE (&gt; {a.duration:.0f}s)",
+        f"⚠️ <b>Status:</b> ACTIVE USAGE — {a.duration:.1f}s supported use over {a.span_s:.1f}s",
+        "<i>Pilot: screen use only — phone calls are not detected.</i>",
     ])
 
 
@@ -145,6 +150,7 @@ class Telegram:
         payload = {"caption": format_alert(a), "photo": a.image_path, "keyboard": _keyboard(a.event_id)}
         if self.store.alerts_enqueued_since(time.time() - 3600) >= self.max_per_hour:
             self.store.outbox_add(a.event_id, self.chat_ids, "alert", OUTBOX_ALERT, payload, state="suppressed")
+            self.store.update_event(a.event_id, delivered="suppressed", alerted=0)
             self.suppressed += 1
             log.warning("OVERLOAD: more than %d alerts in the last hour - event %d stored as suppressed "
                         "(visible in the dashboard)", self.max_per_hour, a.event_id)

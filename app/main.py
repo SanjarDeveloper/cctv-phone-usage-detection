@@ -575,6 +575,7 @@ class App:
                       if ep.threshold_mono is not None else None,
                       "decided_wall": round(ep.alert_wall, 3), "snapshot_age_s":
                       round(t_dec - cam.snap[1], 2) if (authoritative and cam.snap) else None}
+            timing.update(supported_s=round(ep.credit, 2), span_s=round(ep.span_s, 2))
             eid = self.store.open_event(cam.name, ep.key.tid, ep.first_pos_wall, str(path) if path else None,
                                         judge, episode=ep.id, verified=verified, timing=timing)
             t_pers = time.time()
@@ -585,7 +586,7 @@ class App:
                 if not verified:
                     self.counts["unverified_alerts"] += 1
                 outcome = self.tg.enqueue_alert(Alert(eid, cam.name, ep.key.tid, ep.first_pos_wall, ep.credit,
-                                                      str(path) if path else "", verified))
+                                                      str(path) if path else "", verified, ep.span_s))
                 self.lat["enqueue_ms"].add((time.time() - ep.alert_wall) * 1000)
             self.store.add_timing(eid, persisted_wall=round(t_pers, 3), enqueued_wall=round(time.time(), 3),
                                   outbox=outcome)

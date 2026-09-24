@@ -10,7 +10,9 @@ Production: container `phonewatch-ds` (project mounted at `/app` from `/media/eg
 | Tracking / overlay | 2 fps, boxes every 4th frame | 10 fps, boxes every frame (timestamped, expire after 1 s) |
 | Who alerts | VLM timer + YOLO timer (fallback alerts looked identical) | one episode manager; verifier down = alerts **held** + red banner |
 | VLM prompt / parsing | yes/no, loose parsing ("phone" in any answer = yes) | same yes/no question, strict parsing |
-| Telegram | in-memory queue, "delivered" if any chat got it, silent hourly cap | SQLite outbox per chat, retries, `retry_after`, visible overload |
+| Coverage | — | **screen use only; phone calls not detected** (stated on the dashboard and in each alert) |
+| 3 s rule | ratio window | supported use between consecutive yes answers, uncertain pauses, 1-answer negative debounce |
+| Telegram | in-memory queue, "delivered" if any chat got it, silent hourly cap | SQLite outbox per chat, retries, `retry_after`; >60/hour still NOT sent but stored + shown as suppressed |
 | Settings / restart / bench | open | need the admin token (`data/admin_token`) |
 | Database | — | additive only: new `events` columns + `outbox` table (old code ignores them) |
 
@@ -51,7 +53,9 @@ tar xzf backup_v10_<TS>.tgz            # restores app/ ui/ scripts/ models/*.txt
 docker start phonewatch-ds
 ```
 
-The database does not need restoring (the new columns / outbox table are ignored by the old code). A full DB
+The database does not need restoring: tested on a consistent copy of the production DB, migrated by the new code,
+then exercised with the v9 store / samples code (every call the old app makes) with integrity_check ok.
+Alerts still pending in the new outbox at rollback time are NOT sent by the old code. A full DB
 rollback, if ever wanted: stop the container, copy `data/phonewatch_ds.pre_v10.db` over `data/phonewatch_ds.db`
 (and remove its `-wal` / `-shm` files), start it.
 

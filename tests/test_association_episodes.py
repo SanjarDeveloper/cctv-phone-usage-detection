@@ -95,10 +95,12 @@ def test_single_yes_cannot_authorise_long_use():
 def test_unknown_pauses_but_does_not_reset():
     m = EpisodeManager(CFG, session="s")
     k = m.sighting(0, 1, (0, 0, 10, 10), 0.0)
-    feed(m, k, [(0.0, POS), (0.5, POS), (1.0, POS), (1.5, UNK), (2.0, UNK), (2.5, POS), (3.0, POS), (3.5, POS)])
+    feed(m, k, [(0.0, POS), (0.5, POS), (1.0, POS), (1.5, UNK), (2.0, UNK), (2.5, POS), (3.0, POS), (3.5, POS),
+                (4.0, POS)])
     ep = m.episode_of(k)
-    assert ep.state == CANDIDATE and abs(ep.credit - 2.5) < 1e-6     # unknown time not credited
-    assert m.observe(k, POS, 4.0)[0].kind == "alert"
+    # 1.0 -> 2.5 contains uncertain answers: not credited, not reset
+    assert ep.state == CANDIDATE and abs(ep.credit - 2.5) < 1e-6 and abs(ep.span_s - 4.0) < 1e-6
+    assert m.observe(k, POS, 4.5)[0].kind == "alert"
 
 
 def test_sustained_negative_resets_candidate():
@@ -128,9 +130,8 @@ def test_active_episode_survives_short_pause_and_ends_after_end_s():
     m.sighting(0, 1, (0, 0, 10, 10), 13.5)
     tr = m.tick(13.5)
     assert [t.kind for t in tr] == ["end"]
-    # 3.0 s build-up + the last yes before the pause (credited up to pos_ttl_s = 1.2 s); the
-    # 3 s gap and the negatives are not counted; the final yes has no later observation
-    assert abs(ep.active_use_s - 4.2) < 1e-6
+    # only gaps between consecutive yes answers count: 0 -> 3.0; the pause and negatives do not
+    assert abs(ep.active_use_s - 3.0) < 1e-6 and abs(ep.span_s - 7.0) < 1e-6
 
 
 def test_stale_generation_result_is_rejected():
@@ -193,3 +194,73 @@ def test_verifier_outage_never_produces_confirmed_alerts_from_the_detector():
     assert alert_policy("fpi", "vlm", False, "unverified") == (True, False)  # labelled UNVERIFIED
     assert alert_policy("fpi", "yolo", True) == (True, False)
     assert alert_policy("vlm", "yolo", True)[0] is False                   # vlm answers never alert in yolo mode
+
+
+# ------------------------------------------------------------------ temporal semantics (review B)
+def _run(seq, cfg=CFG):
+    m = EpisodeManager(cfg, session="s")
+    k = m.sighting(0, 1, (0, 0, 10, 10), 0.0)
+    log = []
+    for t, kind in seq:
+        m.sighting(0, 1, (0, 0, 10, 10), t)
+        for tr in m.observe(k, kind, t):
+            log.append((t, tr.kind, tr.reason))
+    return m, k, log
+
+
+def test_continuous_use_alerts_at_exactly_three_seconds_of_support():
+    m, k, log = _run([(i * 0.5, POS) for i in range(8)])
+    assert log == [(3.0, "alert", "")]
+
+
+def test_alternating_yes_no_never_alerts_and_resets():
+    m, k, log = _run([(i * 0.5, POS if i % 2 == 0 else NEG) for i in range(40)])
+    assert all(kind != "alert" for _, kind, _ in log)
+    assert ("reset" in {kind for _, kind, _ in log})
+
+
+def test_one_isolated_negative_is_debounced_but_not_credited():
+    m, k, log = _run([(0.0, POS), (0.5, POS), (1.0, POS), (1.5, NEG)] + [(2.0 + i * 0.5, POS) for i in range(5)])
+    assert log == [(4.0, "alert", "")]          # 1.0 s before + 2.0 s after; 1.0 -> 2.0 not credited
+
+
+def test_explicit_negative_is_not_treated_like_an_occlusion():
+    unk = _run([(0.0, POS), (0.5, POS), (1.0, UNK), (1.5, UNK), (2.0, POS)])[0]
+    neg = _run([(0.0, POS), (0.5, POS), (1.0, NEG), (1.5, NEG), (2.0, POS)])[0]
+    k = unk.key_for(0, 1)
+    assert unk.episode_of(k) and abs(unk.episode_of(k).credit - 0.5) < 1e-6     # paused, kept
+    assert neg.episode_of(k).credit == 0.0 and neg.episode_of(k).first_pos == 2.0   # reset, started over
+
+
+def test_long_missing_evidence_resets_instead_of_counting():
+    m, k, log = _run([(0.0, POS), (0.5, POS), (1.0, POS), (4.0, POS), (4.5, POS)])
+    ep = m.episode_of(k)
+    assert ep.first_pos == 4.0 and abs(ep.credit - 0.5) < 1e-6
+
+
+def test_delayed_answer_uses_capture_time_and_late_older_answer_is_rejected():
+    m, k, log = _run([(0.0, POS), (0.5, POS), (1.5, POS), (1.0, POS), (2.0, POS), (2.5, POS), (3.0, POS)])
+    assert m.stats["out_of_order"] == 1 and log == [(3.0, "alert", "")]
+
+
+def test_property_no_early_alert_no_double_counting():
+    import random
+    rng = random.Random(3)
+    for _ in range(300):
+        t, seq = 0.0, []
+        for _ in range(rng.randint(5, 60)):
+            t += rng.choice([0.2, 0.4, 0.5, 0.7, 1.0, 1.5, 3.0])
+            seq.append((round(t, 3), rng.choice([POS, POS, POS, NEG, UNK])))
+        m = EpisodeManager(CFG, session="s")
+        k = m.sighting(0, 1, (0, 0, 10, 10), 0.0)
+        prev_pos = None
+        for tt, kind in seq:
+            m.sighting(0, 1, (0, 0, 10, 10), tt)
+            for tr in m.observe(k, kind, tt):
+                if tr.kind == "alert":
+                    ep = tr.episode
+                    assert kind == POS and ep.credit >= CFG.usage_s - 1e-6      # fresh yes, enough support
+                    assert ep.credit <= ep.span_s + 1e-6                      # support within the elapsed span
+            ep = m.episode_of(k)
+            if ep:
+                assert ep.active_use_s <= ep.span_s + 1e-6                    # nothing counted twice

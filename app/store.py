@@ -144,9 +144,17 @@ class Store:
 
     def outbox_next(self, now: float):
         with self._lock:
-            r = self.db.execute("SELECT * FROM outbox WHERE state='pending' AND next_at<=? "
-                                "ORDER BY priority, created LIMIT 1", (now,)).fetchone()
+            # a resolved message waits for ITS alert to that chat; it is skipped if that alert failed
+            self.db.execute(
+                "UPDATE outbox SET state='skipped', last_error='initial alert not delivered to this chat' "
+                "WHERE kind='end' AND state='pending' AND EXISTS (SELECT 1 FROM outbox a WHERE a.kind='alert' "
+                "AND a.event_id=outbox.event_id AND a.chat_id=outbox.chat_id AND a.state IN ('failed','expired'))")
+            r = self.db.execute(
+                "SELECT * FROM outbox o WHERE state='pending' AND next_at<=? AND NOT (kind='end' AND EXISTS ("
+                "SELECT 1 FROM outbox a WHERE a.kind='alert' AND a.event_id=o.event_id AND a.chat_id=o.chat_id "
+                "AND a.state IN ('pending','sending'))) ORDER BY priority, created LIMIT 1", (now,)).fetchone()
             if r is None:
+                self.db.commit()
                 return None
             self.db.execute("UPDATE outbox SET state='sending', attempts=attempts+1 WHERE id=?", (r["id"],))
             self.db.commit()

@@ -26,7 +26,8 @@ timing against your own labelled examples. Everything runs locally on one GPU.
 |---|---|
 | 🎯 **Right person, right phone** | Every phone detection keeps its DeepStream *parent* (the person crop it came from). Duplicates from overlapping crops are merged; each phone goes to at most one person; unclear ownership = nobody is credited. Wrists are supporting evidence; no pose = *uncertain*, never "not using" |
 | 🧠 **A VLM verifies** | moondream2 (Photon/kestrel) answers a strict *yes / no* about the target person. Anything else is *uncertain* |
-| ⏱️ **Exact 3-second rule** | One authoritative episode manager: a *yes* only counts until the next answer (max 1.2 s), unknowns pause, negatives cost credit, sustained negatives reset. Monotonic time at crop capture |
+| ⏱️ **3 s of supported use** | One authoritative episode manager: only gaps between consecutive *yes* answers count (each ≤ 1.2 s); *uncertain* pauses; one isolated *no* per 3 s is debounced (never credited); sustained *no* resets. Supported use and elapsed span are reported separately |
+| 📵 **Pilot coverage** | **Screen use only. Phone calls are not detected** (shown on the dashboard and in every alert) |
 | 🪪 **No wrong-person carry-over** | Tracks are (camera, session, tracker id, generation); late answers for expired / reused ids are rejected; a timer moves to a new tracker id only if the two were never visible together and the match is unique |
 | 🚦 **Fair, bounded verification** | One scheduler for all cameras: candidates close to confirmation first, a reserved share for new candidates and periodic discovery; newest crop replaces older ones; stale work dropped; circuit breaker on failures |
 | 📨 **Reliable Telegram** | SQLite outbox, delivery state per recipient, alerts before "resolved", backoff + `retry_after`, survives restarts, overload is explicit (never silently dropped). At-least-once, not exactly-once |
@@ -65,36 +66,53 @@ flowchart LR
    goes to the oldest non-confirm job. One request in flight (the service is sequential; more only queues).
 4. **Verify.** Person box + 50 % margin from the 2K frame, 756 px, prompt
    *"Is the person holding a mobile phone in their hand AND looking at its screen? Answer yes or no."*
-5. **Decide** (`app/episodes.py`, exact semantics in its docstring). Alert when ≥ 3 s of positive credit has
-   accrued; the alert is decided on the fresh *yes* that crossed the threshold.
+5. **Decide** (`app/episodes.py`, exact semantics in its docstring). Alert when ≥ 3 s of *supported* use has
+   accrued, decided on the fresh *yes* that crossed the threshold. This is accumulated supported evidence with a
+   continuity rule (pauses for *uncertain*, a one-answer negative debounce), not proof of uninterrupted use:
+   alerts and incidents report both supported use and the elapsed span. `python scripts/episode_scenarios.py`
+   prints timestamped traces for continuous use, alternating yes/no, occlusion, a misread *no*, sustained *no*,
+   missing evidence and a late answer.
 
 ```mermaid
 stateDiagram-v2
     [*] --> CANDIDATE: first yes
-    CANDIDATE --> CANDIDATE: yes → credit += min(gap to next answer, 1.2 s)<br/>unknown → pause · no → −0.5 s
-    CANDIDATE --> [*]: 2 no in a row, or no yes for 2.5 s
+    CANDIDATE --> CANDIDATE: yes after yes → support += min(gap, 1.2 s)<br/>uncertain → pause · 1 isolated no → debounced
+    CANDIDATE --> [*]: 2 no in a row, 2 no within 3 s, or no yes for 2.5 s
     CANDIDATE --> ACTIVE: credit ≥ 3 s → 🚨 alert
     ACTIVE --> ACTIVE: pauses < 6 s = same episode (active use counts credited time only)
     ACTIVE --> [*]: no yes for 6 s → ✅ resolved (confirmed use X s within the window)
 ```
 
-**Verifier down:** `judge.outage_policy: hold` (default) → no alerts, the dashboard shows a red banner; `unverified`
-→ the detector rule may alert, every message labelled **UNVERIFIED**. Never a silent fallback.
+**Verifier down:** `judge.outage_policy: hold` (pilot setting) → no alerts, the dashboard shows a red banner;
+`unverified` → the detector rule may alert, every message labelled **UNVERIFIED**. Never a silent fallback.
 
-## 📊 Measured (RTX 5060 8 GB, shared with moondream2; 2026-09-24)
+**Overload:** beyond `alerting.max_alerts_per_hour` (60) alerts **are still not sent** to Telegram. They are stored
+as *suppressed* (persistent, shown as "overload: not sent", never counted as delivered) and each chat gets one
+notice per hour.
+
+**Restart:** episode state is in memory. Someone still using a phone across a restart starts a new 3 s window and
+can receive **one** new alert (accepted for the pilot).
+
+## 📊 Measured (RTX 5060 8 GB; 2026-09-24, isolated test container running NEXT TO the old production pipeline)
+
+All figures below come from a GPU shared with the old production pipeline and vlm-service; they describe that
+combined workload, not the new pipeline alone.
 
 | | |
 |---|---|
-| Tracking / overlay rate | **10 fps per camera** (2 cameras), frame age mux→probe p50 **84 ms** |
+| Tracking / overlay rate | 10 fps per camera (2 cameras), frame age mux→probe p50 81 ms, p90 112 ms |
 | Probe cost | p50 0.1 ms, p99 ~5 ms per frame (no JPEG / HTTP / disk on the video thread) |
-| Verifier round trip (756 px) | p50 **~350 ms** with 2 pipelines on the GPU; vlm-service reports ~300 ms inference |
-| GPU at 2 cameras | 72 % util, 7.5 of 8.0 GB (includes the production pipeline running in parallel during tests) |
-| 5 cameras | GPU 99 %, fps 8.5–10.5, frame age p50 384 ms, **verifier RTT 1.1 s** (VLM starved by detection) |
-| 10 cameras | **does not fit**: NvDCF tracker out of GPU memory (VPI) |
+| Verifier round trip (756 px) | p50 343 ms, p90 644 ms (365 requests) |
+| Threshold crossing → alert decision | **two observations: 300 ms and 724 ms** (too few for any percentile or target claim) |
+| Decision → DB row / → outbox | 28 ms / 30 ms; mock Telegram ack +6 ms (real Telegram not measured) |
+| 5 / 10 cameras | **shared-GPU stress tests only**: 5 cams → GPU 99 %, 8.5–10.5 fps, verifier RTT 1.1 s; 10 cams → tracker out of GPU memory. Capacity of the new pipeline alone is **not measured** |
 | Person / pose engines | static batch 2 (N cameras → ⌈N/2⌉ inferences per batch); phone engine dynamic 1–16 |
 
-**VLM evaluation** (374 manually labelled crops, 187 phone / 187 not, 378 px, day 09-23 only; labels never taken
-from model output):
+**VLM crop evaluation.** Labels are manual reviews, never model output. Crop precision is NOT alert (episode)
+precision; episode accuracy is unmeasured.
+
+*Development set* (used to CHOOSE the prompt, so not an independent validation): 374 crops, 187 phone / 187 not,
+378 px, day 09-23:
 
 | Prompt / crop | False yes | Missed | Precision | Recall |
 |---|---|---|---|---|
@@ -106,6 +124,12 @@ from model output):
 
 moondream2 does not follow the 4-label format (it answers *phone_call* for most people), so the strict yes/no
 equivalent is used. Its `query` API takes one image; multi-image is not exposed and not used.
+
+*Deployed configuration* (yes/no screen prompt, 50 % margin, **756 px**) on 154 reviewed crops captured at exactly
+that setting (09-24, not used for prompt selection; 16 phone / 12 no-phone tracks): **TP 112, FP 33, FN 0, TN 9,
+uncertain 0**. The crops were kept by the sampler (all VLM *yes*, 8 % of *no*), so the negatives are mostly hard
+cases the VLM already got wrong: specificity cannot be estimated from it, and on those hard negatives the verifier
+alone says *yes* to most. The 3 s rule is the only extra protection and its effect is unmeasured.
 
 ## ⚙️ Configurator (`/settings`)
 
@@ -135,7 +159,7 @@ app/
 ui/index.html · ui/settings.html
 scripts/test_container.sh   isolated test instance (port 8021, mock Telegram)
 scripts/mock_telegram.py    local Bot API stand-in with fault injection
-tests/                      78 unit tests
+tests/                      89 unit tests
 ```
 
 ## 🧪 Tests
@@ -144,7 +168,7 @@ tests/                      78 unit tests
 pip install numpy pytest httpx pyyaml opencv-python-headless && python -m pytest -q tests
 ```
 
-78 tests, including regressions for: wrong-person phone assignment, duplicate detections from overlapping crops,
+89 tests, including regressions for: wrong-person phone assignment, duplicate detections from overlapping crops,
 missing pose, co-visible and ambiguous handovers, intermittent yes/no evidence, a single stale *yes*, stale-generation
 and out-of-order answers, verifier failure / circuit breaker, verifier outage policy, bounded pending work and stale
 crops, bench never pre-empting production, Telegram per-recipient state, `retry_after`, bounded retries, permanent
@@ -193,4 +217,5 @@ Upgrading a running installation: see [DEPLOY.md](DEPLOY.md) (backup, deploy, ve
 - [ ] Episode-level ground truth: label complete clips (calls, screen use, desk phones, typing, face touching,
       occlusion, several users) on more days; report episode precision/recall and false alerts per camera-hour
 - [ ] Phone-call coverage: the yes/no screen prompt is not evaluated on calls (almost no labelled calls)
-- [ ] Scaling beyond ~3 cameras: a second GPU or a smaller verifier; rebuild person/pose engines with batch = cameras
+- [ ] Controlled capacity test of the new pipeline ALONE (production stopped, recorded input) before any
+      camera is added; rebuild person/pose engines with batch = cameras

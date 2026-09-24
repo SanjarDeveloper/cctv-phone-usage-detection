@@ -149,3 +149,52 @@ def test_store_migrates_old_db(tmp_path):
     assert st.stats(0)["events"] == 2
     assert st.stats(0, "vlm")["events"] == 1 and st.stats(0, "yolo")["events"] == 1
     assert st.recent(10)[0]["episode"] == "s-1"
+
+
+def test_retry_of_one_recipient_does_not_block_ready_alerts_to_others(tg, monkeypatch):
+    import time
+    def fake(method, data, files=None):
+        return (False, None, 429, 60, "slow down", False) if data["chat_id"] == "222" else \
+               (True, {"message_id": 1}, 200, None, "", False)
+    monkeypatch.setattr(tg, "_call", fake)
+    a1 = mk_alert(tg); tg.enqueue_alert(a1); drain(tg)          # chat 222 now waits 60 s
+    a2 = mk_alert(tg); tg.enqueue_alert(a2)
+    out = drain(tg)
+    assert ("111", "alert", "sent") in out                        # not blocked by 222's backoff
+    assert tg.store.outbox_delivery(a2.event_id)["111"] == "sent"
+
+
+def test_resolved_message_never_precedes_its_alert(tg, monkeypatch):
+    sent = []
+    state = {"fail": True}
+    def fake(method, data, files=None):
+        if data["chat_id"] == "222" and files and state["fail"]:
+            return False, None, 502, None, "bad gateway", False
+        sent.append((data["chat_id"], "photo" if files else "text"))
+        return True, {"message_id": 1}, 200, None, "", False
+    monkeypatch.setattr(tg, "_call", fake)
+    a = mk_alert(tg); tg.enqueue_alert(a)
+    drain(tg)                                                     # 111 gets the alert, 222 in backoff
+    tg.enqueue_end(a.event_id, "office2", 5, 100, 110, 7.0)
+    drain(tg, now=9e12)                                           # even when everything is due...
+    assert ("222", "text") not in sent[:sent.index(("222", "photo"))] if ("222", "photo") in sent else \
+        ("222", "text") not in sent                               # ...222's end never goes before its alert
+
+
+def test_resolved_message_skipped_when_alert_failed_for_that_chat(tg, monkeypatch):
+    monkeypatch.setattr(tg, "_call", lambda m, d, files=None: (False, None, 403, None, "blocked", False)
+                        if d["chat_id"] == "222" and files else (True, {"message_id": 1}, 200, None, "", False))
+    a = mk_alert(tg); tg.enqueue_alert(a); drain(tg)
+    tg.store.outbox_add(a.event_id, ["222"], "end", 1, {"text": "x"})   # even if it were queued
+    drain(tg)
+    assert tg.store.outbox_delivery(a.event_id, "end")["222"] == "skipped"
+
+
+def test_suppressed_is_persistent_and_distinct_from_delivery(tg, monkeypatch):
+    monkeypatch.setattr(tg, "_call", lambda *a, **k: (True, {"message_id": 1}, 200, None, "", False))
+    ids = [mk_alert(tg) for _ in range(4)]
+    res = [tg.enqueue_alert(a) for a in ids]
+    drain(tg)
+    ev = tg.store.get(ids[3].event_id)
+    assert res[3] == "suppressed" and ev["delivered"] == "suppressed" and ev["alerted"] == 0
+    assert set(tg.store.outbox_delivery(ids[3].event_id).values()) == {"suppressed"}
