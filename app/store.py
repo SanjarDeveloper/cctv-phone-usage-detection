@@ -1,9 +1,12 @@
-"""SQLite event log. One row per usage episode: inserted at alert time, closed at end."""
+"""SQLite: one row per usage episode (events) + the Telegram outbox (per-recipient delivery)."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
+
+OUTBOX_ALERT, OUTBOX_END, OUTBOX_NOTICE = 0, 1, 2      # priority: lower is sent first
 
 
 class Store:
@@ -27,35 +30,69 @@ class Store:
             feedback_by TEXT
         );
         CREATE INDEX IF NOT EXISTS ix_events_started ON events(started_at);
+        CREATE TABLE IF NOT EXISTS outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER,
+            chat_id TEXT NOT NULL,
+            kind TEXT NOT NULL,              -- alert | end | notice
+            priority INTEGER NOT NULL,
+            payload TEXT NOT NULL,           -- json: caption/text, photo path, keyboard
+            state TEXT NOT NULL DEFAULT 'pending',   -- pending | sending | sent | failed | suppressed | expired
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_at REAL NOT NULL,
+            created REAL NOT NULL,
+            sent_at REAL,
+            message_id INTEGER,
+            last_error TEXT,
+            maybe_duplicate INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS ix_outbox_due ON outbox(state, priority, next_at);
         """)
         cols = [r[1] for r in self.db.execute("PRAGMA table_info(events)")]
-        if "judge" not in cols:           # migrate pre-VLM databases; old rows were all YOLO
-            self.db.execute("ALTER TABLE events ADD COLUMN judge TEXT DEFAULT 'yolo'")
+        for col, decl in (("judge", "TEXT DEFAULT 'yolo'"),      # pre-VLM rows were all YOLO
+                          ("episode", "TEXT"), ("verified", "INTEGER DEFAULT 1"),
+                          ("active_use_s", "REAL"), ("track_ids", "TEXT"), ("delivered", "TEXT"),
+                          ("timing", "TEXT")):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE events ADD COLUMN {col} {decl}")
         self.db.commit()
 
-    def open_event(self, camera, track_id, started_at, image_path, judge="yolo") -> int:
+    # ------------------------------------------------------------------ events
+    def open_event(self, camera, track_id, started_at, image_path, judge="vlm", episode=None,
+                   verified=True, timing: dict | None = None) -> int:
         with self._lock:
             cur = self.db.execute(
-                "INSERT INTO events(camera, track_id, started_at, alert_at, image_path, judge) VALUES (?,?,?,?,?,?)",
-                (camera, track_id, started_at, time.time(), image_path, judge))
+                "INSERT INTO events(camera, track_id, started_at, alert_at, image_path, judge, episode, verified,"
+                " track_ids, timing) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (camera, track_id, started_at, time.time(), image_path, judge, episode, int(bool(verified)),
+                 str(track_id), json.dumps(timing or {})))
             self.db.commit()
             return cur.lastrowid
 
-    def mark_alerted(self, event_id: int):
+    def update_event(self, event_id: int, **cols):
+        if not cols:
+            return
         with self._lock:
-            self.db.execute("UPDATE events SET alerted=1 WHERE id=?", (event_id,))
+            self.db.execute(f"UPDATE events SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
+                            (*cols.values(), event_id))
             self.db.commit()
 
-    def close_event(self, event_id: int, ended_at: float, duration: float):
+    def add_timing(self, event_id: int, **kv):
         with self._lock:
-            self.db.execute("UPDATE events SET ended_at=?, duration=? WHERE id=?",
-                            (ended_at, duration, event_id))
+            r = self.db.execute("SELECT timing FROM events WHERE id=?", (event_id,)).fetchone()
+            t = json.loads(r["timing"] or "{}") if r else {}
+            t.update(kv)
+            self.db.execute("UPDATE events SET timing=? WHERE id=?", (json.dumps(t), event_id))
             self.db.commit()
+
+    def mark_alerted(self, event_id: int):
+        self.update_event(event_id, alerted=1)
+
+    def close_event(self, event_id: int, ended_at: float, duration: float, active_use_s: float | None = None):
+        self.update_event(event_id, ended_at=ended_at, duration=duration, active_use_s=active_use_s)
 
     def set_feedback(self, event_id: int, kind: str, by: str):
-        with self._lock:
-            self.db.execute("UPDATE events SET feedback=?, feedback_by=? WHERE id=?", (kind, by, event_id))
-            self.db.commit()
+        self.update_event(event_id, feedback=kind, feedback_by=by)
 
     def get(self, event_id: int):
         with self._lock:
@@ -84,3 +121,90 @@ class Store:
                 "feedback": {"correct": r["ok"] or 0, "false_alarm": r["bad"] or 0},
                 "per_camera": {p["camera"]: p["n"] for p in per},
                 "per_judge": {x["judge"]: x["n"] for x in sh}}
+
+    # ------------------------------------------------------------------ outbox
+    def outbox_add(self, event_id, chat_ids, kind: str, priority: int, payload: dict, state="pending") -> list[int]:
+        now = time.time()
+        ids = []
+        with self._lock:
+            for cid in chat_ids:
+                cur = self.db.execute(
+                    "INSERT INTO outbox(event_id, chat_id, kind, priority, payload, state, next_at, created)"
+                    " VALUES (?,?,?,?,?,?,?,?)", (event_id, str(cid), kind, priority, json.dumps(payload), state, now, now))
+                ids.append(cur.lastrowid)
+            self.db.commit()
+        return ids
+
+    def outbox_recover(self) -> int:
+        """After a restart: rows that were being sent may or may not have been delivered."""
+        with self._lock:
+            n = self.db.execute("UPDATE outbox SET state='pending', maybe_duplicate=1 WHERE state='sending'").rowcount
+            self.db.commit()
+        return n
+
+    def outbox_next(self, now: float):
+        with self._lock:
+            r = self.db.execute("SELECT * FROM outbox WHERE state='pending' AND next_at<=? "
+                                "ORDER BY priority, created LIMIT 1", (now,)).fetchone()
+            if r is None:
+                return None
+            self.db.execute("UPDATE outbox SET state='sending', attempts=attempts+1 WHERE id=?", (r["id"],))
+            self.db.commit()
+        d = dict(r)
+        d["attempts"] += 1
+        d["payload"] = json.loads(d["payload"])
+        return d
+
+    def outbox_done(self, oid: int, message_id=None):
+        with self._lock:
+            self.db.execute("UPDATE outbox SET state='sent', sent_at=?, message_id=?, last_error=NULL WHERE id=?",
+                            (time.time(), message_id, oid))
+            self.db.commit()
+
+    def outbox_retry(self, oid: int, next_at: float, error: str, maybe_duplicate: bool = False):
+        with self._lock:
+            self.db.execute("UPDATE outbox SET state='pending', next_at=?, last_error=?, "
+                            "maybe_duplicate=MAX(maybe_duplicate, ?) WHERE id=?",
+                            (next_at, error[:300], int(maybe_duplicate), oid))
+            self.db.commit()
+
+    def outbox_defer(self, oid: int, next_at: float):
+        """Not an attempt (per-chat pacing): back to pending without counting it."""
+        with self._lock:
+            self.db.execute("UPDATE outbox SET state='pending', next_at=?, attempts=MAX(0, attempts-1) WHERE id=?",
+                            (next_at, oid))
+            self.db.commit()
+
+    def outbox_set(self, oid: int, state: str, error: str = ""):
+        with self._lock:
+            self.db.execute("UPDATE outbox SET state=?, last_error=? WHERE id=?", (state, error[:300], oid))
+            self.db.commit()
+
+    def outbox_expire(self, kind: str, older_than: float) -> int:
+        with self._lock:
+            n = self.db.execute("UPDATE outbox SET state='expired', last_error='too old to be useful' "
+                                "WHERE state='pending' AND kind=? AND created<?", (kind, older_than)).rowcount
+            self.db.commit()
+        return n
+
+    def outbox_delivery(self, event_id: int, kind: str = "alert") -> dict:
+        with self._lock:
+            rows = self.db.execute("SELECT chat_id, state FROM outbox WHERE event_id=? AND kind=?",
+                                   (event_id, kind)).fetchall()
+        return {r["chat_id"]: r["state"] for r in rows}
+
+    def outbox_stats(self) -> dict:
+        with self._lock:
+            rows = self.db.execute("SELECT kind, state, COUNT(*) n FROM outbox GROUP BY kind, state").fetchall()
+            old = self.db.execute("SELECT MIN(created) FROM outbox WHERE state IN ('pending','sending')").fetchone()[0]
+            dup = self.db.execute("SELECT COUNT(*) FROM outbox WHERE maybe_duplicate=1 AND state='sent'").fetchone()[0]
+        out: dict = {}
+        for r in rows:
+            out.setdefault(r["kind"], {})[r["state"]] = r["n"]
+        return {"by_kind": out, "oldest_pending_age_s": round(time.time() - old, 1) if old else None,
+                "possible_duplicates": dup}
+
+    def alerts_enqueued_since(self, since: float) -> int:
+        with self._lock:
+            return self.db.execute("SELECT COUNT(DISTINCT event_id) FROM outbox WHERE kind='alert' AND created>=? "
+                                   "AND state!='suppressed'", (since,)).fetchone()[0]
