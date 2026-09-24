@@ -1,0 +1,35 @@
+# Numenor local chat interpreter: llama.cpp (CPU only) serving Qwen3-1.7B Q8_0 on 127.0.0.1.
+# Start ONLY after approval:  systemctl --user start numenor-llm
+# Every tunable is listed here and in deploy/llm/README.md.
+[Unit]
+Description=Numenor local chat model (llama.cpp CPU, Qwen3-1.7B Q8_0)
+After=network.target
+
+[Service]
+Type=simple
+# no GPU: hide every CUDA device and never offload layers (-ngl 0 / --device none)
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=GGML_CUDA_DISABLE=1
+ExecStart=/bin/bash -c 'exec /media/egox/42/NUMENOR_LLM/llama-server \
+  --model /media/egox/42/NUMENOR_LLM/models/Qwen3-1.7B-Q8_0.gguf \
+  --host 127.0.0.1 --port 8766 \
+  --api-key-file /media/egox/42/NUMENOR_LLM/run/api_key \
+  --n-gpu-layers 0 --device none \
+  --threads 3 --threads-batch 3 \
+  --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 256 \
+  --jinja --chat-template-kwargs "{\"enable_thinking\": false}" --reasoning-budget 0 \
+  --cache-ram 256 --no-webui --metrics --no-slots \
+  --timeout 60'
+# resource ceilings with headroom for DeepStream + Moondream2 (8.2 GiB available at measurement time)
+MemoryHigh=2600M
+MemoryMax=3000M
+MemorySwapMax=0
+CPUQuota=300%
+CPUWeight=20
+Nice=10
+IOWeight=20
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
