@@ -26,7 +26,8 @@ const el = (tag, attrs = {}, ...kids) => {
 };
 const ico = (id, cls = 'sm') => { const s = document.createElement('span'); s.innerHTML = icon(id, cls); return s.firstChild; };
 
-const PROGRESS = {report: 'Checking the recorded incidents…', usage_today: 'Checking today’s incidents…'};
+const PROGRESS = {report: 'Checking the recorded incidents…', usage_today: 'Checking today’s incidents…',
+                  understanding: 'Understanding your question…', retrieving: 'Retrieving reports…', preparing: 'Preparing the answer…'};
 
 export async function mount(el0) {
   view++;
@@ -71,8 +72,8 @@ export async function mount(el0) {
   const it = meta.interpreter;
   const interp = $('#interp', view_);
   interp.append(it.ai
-    ? el('span', {class: 'pill accent', title: t('Questions are interpreted by a language model; all numbers come from Numenor reports.')},
-         ico('shield-check'), t('AI interpretation'))
+    ? el('span', {class: 'pill accent', title: t('Questions are understood by a local AI model running on this server; all numbers come from Numenor reports.')},
+         ico('shield-check'), t('Local AI'))
     : el('span', {class: 'pill', title: t(it.provider_unconfigured
         ? 'An AI interpreter is configured but not approved or not reachable, so questions are matched with simple rules; all numbers come from Numenor reports.'
         : 'No language model is configured. Questions are matched with simple rules; all numbers come from Numenor reports.')},
@@ -185,6 +186,13 @@ async function send({question, suggestion, text}) {
   lastAsk = {question, suggestion, text};
   let my = view;
   busy = {rid, ctrl: new AbortController()};
+  const progLabel = prog.lastChild;
+  const poll = setInterval(async () => {
+    try {
+      const r = await api(`/api/assistant/progress/${rid}`);
+      if (r.stage && PROGRESS[r.stage] && busy && busy.rid === rid) progLabel.textContent = t(PROGRESS[r.stage]);
+    } catch { /* progress is cosmetic */ }
+  }, 700);
   setBusy(true);
   let ans;
   try {
@@ -199,6 +207,7 @@ async function send({question, suggestion, text}) {
     }
     ans = await r.json();
   } catch (e) {
+    clearInterval(poll);
     prog.remove();
     if (root && my === view) {
       if (e.name === 'AbortError') th.append(errorCard(t('Cancelled.'), false));
@@ -206,6 +215,7 @@ async function send({question, suggestion, text}) {
     }
     finish(); return;
   }
+  clearInterval(poll);
   prog.remove();
   if (!root || my !== view) { finish(); if (root) loadList(); return; }   // answer belongs to a thread no longer shown
   const card = answerCard(ans);
@@ -246,23 +256,43 @@ function errorCard(msg, retry) {
 function answerCard(a) {
   if (!a) return el('div');
   const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
-                   withheld: 'withheld', incomplete: 'asst-err'}[a.kind] || '';
+                   withheld: 'withheld', incomplete: 'asst-err', busy: 'asst-err', denied: 'withheld',
+                   greeting: 'help', capabilities: 'help'}[a.kind] || '';
   const card = el('article', {class: `asst-a ${kindCls}`, translate: 'no'});
   const head = el('div', {class: 'asst-a-h'});
   if (a.kind === 'clarify') head.append(ico('info'));
   if (a.kind === 'out_of_scope') head.append(ico('eye-off'));
   if (a.kind === 'error' || a.kind === 'incomplete') head.append(ico('alert'));
-  if (a.kind === 'withheld') head.append(ico('lock'));
-  head.append(el('h3', {text: a.headline || ''}));
+  if (a.kind === 'withheld' || a.kind === 'denied') head.append(ico('lock'));
+  if (a.kind === 'busy') head.append(ico('clock'));
+  if (a.reply) {
+    // the model's sentence, already VERIFIED server-side against the report facts (rendered as text)
+    card.append(el('p', {class: 'asst-reply'}, a.reply));
+  }
+  head.append(el(a.reply ? 'h4' : 'h3', {text: a.headline || ''}));
   card.append(head);
+  if (a.reply_state === 'fallback') {
+    card.append(el('p', {class: 'asst-note', translate: 'yes'}, ico('info'), ' ',
+      t('The conversational reply could not be verified against the report, so the standard report is shown.')));
+  }
+  if (a.options && a.options.length) {
+    card.append(el('div', {class: 'asst-sugg'}, a.options.map(o => el('button', {class: 'asst-chip', type: 'button',
+      onclick: () => send({question: o})}, o))));
+  }
   for (const n of a.notes || []) card.append(el('p', {class: 'asst-note', text: n}));
   for (const b of a.blocks || []) card.append(block(b));
-  if (a.chips && a.chips.length) card.append(el('div', {class: 'asst-chips'}, a.chips.map(c => el('span', {class: 'pill', text: c}))));
+  const extra = [];
+  for (const i of a.interpreted || []) {
+    for (const x of i.excluded || []) extra.push(`${t('Excluded')}: ${x}`);
+    for (const x of i.employees || []) extra.push(`${t('Person')}: ${x}`);
+  }
+  const chips = [...(a.chips || []), ...extra.filter((x, k) => extra.indexOf(x) === k)];
+  if (chips.length) card.append(el('div', {class: 'asst-chips'}, chips.map(c => el('span', {class: 'pill', text: c}))));
   const foot = el('div', {class: 'asst-foot'});
   if (a.partial) foot.append(el('span', {class: 'pill warn', title: a.as_of}, ico('clock'), el('span', {translate: 'yes', text: t('Period still running')})));
   if (a.as_of) foot.append(el('span', {class: 'faint', text: a.as_of}));
   if (a.interpreter) foot.append(el('span', {class: 'faint', translate: 'yes',
-    text: a.interpreter.suggested ? t('Suggested report') : a.interpreter.ai ? t('AI interpretation') : t('Basic matching')}));
+    text: a.interpreter.suggested ? t('Suggested report') : a.interpreter.ai ? t('Local AI') : t('Basic matching')}));
   const ev = a.evidence || {};
   if (ev.incident_ids && ev.incident_ids.length) {
     foot.append(el('div', {style: 'flex:1'}));
@@ -310,6 +340,9 @@ function block(b) {
       items.map(i => el('div', {class: 'asst-bar'}, el('span', {class: 'asst-bar-l', text: i.label}),
         el('span', {class: 'asst-bar-t'}, el('span', {class: 'asst-bar-f', style: `width:${Math.max(i.value > 0 ? 2 : 0, 100 * (i.value || 0) / max)}%`})),
         el('span', {class: 'asst-bar-v', text: i.display}))));
+  }
+  if (b.type === 'heading') {
+    return el('h4', {class: 'asst-sub', text: b.text || ''});
   }
   if (b.type === 'incidents') {
     return el('p', {class: 'asst-ids'}, el('span', {class: 'faint', text: b.label + ': '}),

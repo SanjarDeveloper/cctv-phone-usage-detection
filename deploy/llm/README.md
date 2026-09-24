@@ -1,0 +1,58 @@
+# Numenor local chat model (CPU-only llama.cpp + Qwen3-1.7B)
+
+Separate from Moondream2 and from the detection pipeline: its own process, no GPU, localhost only.
+Nothing here is installed or started on egox without approval.
+
+## Pinned artifacts (verified 2026-09-24)
+| Item | Pin | Licence | Integrity |
+|---|---|---|---|
+| llama.cpp | release `b11160`, commit `70c4e1582e37e4fd94104eb09301711a0f2675bc`, asset `llama-b11160-bin-ubuntu-x64.tar.gz` (CPU build, 17 MB) | MIT | sha256 `48ece242…d49e435` (GitHub release digest), `ldd` shows no CUDA/Vulkan/HIP/SYCL |
+| Model | `Qwen/Qwen3-1.7B-GGUF` @ revision `90862c4b9d2787eaed51d12237eafdfe7c5f6077`, file `Qwen3-1.7B-Q8_0.gguf` (1 834 426 016 B) | Apache-2.0 (base `Qwen/Qwen3-1.7B`) | sha256 `061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a` (HF LFS) |
+
+`install_llm.sh` downloads exactly these, checks size + sha256, refuses a binary that links a GPU runtime,
+creates a random API key file (0600), writes `PROVENANCE.txt`, installs the user unit - and does NOT start it.
+
+## Service (`numenor-llm.service`) - every tunable
+| Parameter | Value | Why |
+|---|---|---|
+| `--host` / `--port` | `127.0.0.1` / `8766` | never reachable from the LAN or the tunnel |
+| `--api-key-file` | `/media/egox/42/NUMENOR_LLM/run/api_key` | even local processes need the key; the key never reaches the browser or logs |
+| `--n-gpu-layers 0 --device none`, `CUDA_VISIBLE_DEVICES=` | no GPU | the GPU belongs to DeepStream + Moondream2 (6.3 of 8 GiB used) |
+| `--threads 3 --threads-batch 3`, `CPUQuota=300%`, `CPUWeight=20`, `Nice=10` | 3 of 12 threads, lowest priority | leaves cores for DeepStream's CPU side and the Python probe |
+| `--ctx-size 4096`, `--parallel 1` | one active generation, ~4K context | memory bound; the app queues at most `max_waiting` more |
+| `--cache-ram 256` | 256 MiB prompt cache | llama.cpp's default is 8 GiB - unsafe next to detection |
+| `--batch-size 512 --ubatch-size 256` | defaults-ish | prompt processing chunking |
+| `--jinja --chat-template-kwargs {"enable_thinking": false} --reasoning-budget 0` | non-thinking mode | verified present in the pinned binary's `--help`; the app also sends `chat_template_kwargs` per request |
+| `--no-webui --no-slots --metrics` | no UI, no slot dump, Prometheus metrics on localhost | |
+| `--timeout 60` | server read/write timeout | app-side timeouts are shorter |
+| `MemoryHigh=2600M MemoryMax=3000M MemorySwapMax=0` | hard RAM ceiling, no swap | model ~1.9 GB mmap + KV cache for 4K ctx + buffers |
+| `Restart=on-failure` | | |
+
+App side (`config.yaml` → `assistant.provider`, all optional): `timeout_s` 20, `max_tokens` 320 (interpretation),
+`narrate_max_tokens` 160, `max_concurrency` 1, `max_waiting` 4 (beyond: "busy"), `assistant.narrate` true,
+`assistant.turn_deadline_s` 60, `assistant.report_capacity` 4, `assistant.report_timeout_s` 30.
+
+## Enabling (after approval of the hardware trial result)
+```yaml
+assistant:
+  provider:
+    name: local_llama
+    enabled: true
+    base_url: "http://127.0.0.1:8766/v1"          # non-localhost URLs are refused by the code
+    model: "qwen3-1.7b-q8_0"
+    api_key_file: "/media/egox/42/NUMENOR_LLM/run/api_key"
+```
+The container uses `--network host`, so it reaches 127.0.0.1:8766; the key file must be readable inside the
+container (mount path identical under /media/egox/42).
+
+## Controlled hardware trial (`hw_trial.sh`, needs approval + a read-only machine key)
+baseline (no chat) -> bounded synthetic chat (`scripts/llm_load.py`, questions from the held-out set only)
+-> recovery. Records CPU, MemAvailable, swap-in/out, GPU memory per process (asserts none for llama-server),
+detection fps / frame age / verifier p50-p90, and chat time-to-interpretation, total time, tokens/s.
+Aborts automatically on MemAvailable < 2.5 GiB, persistent swap-in, >10 % fps drop, or any GPU allocation
+by the chat process. Do not infer chat speed from Moondream latency.
+
+## Rollback
+`systemctl --user stop numenor-llm && systemctl --user disable numenor-llm`, set `assistant.provider.name: rules`
+(or `enabled: false`) and restart the console. Nothing else depends on the model; files live only under
+`/media/egox/42/NUMENOR_LLM`.

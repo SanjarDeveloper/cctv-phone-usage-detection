@@ -326,6 +326,13 @@ const D = {
   'Pilot': ['Пилот', 'Pilot'],
   // ---- Assistant
   'An AI interpreter is configured but not approved or not reachable, so questions are matched with simple rules; all numbers come from Numenor reports.': ['ИИ-интерпретатор настроен, но не одобрен или недоступен, поэтому вопросы сопоставляются по простым правилам; все числа берутся из отчётов Numenor.', "Sun'iy intellekt talqinchisi sozlangan, lekin tasdiqlanmagan yoki mavjud emas, shuning uchun savollar oddiy qoidalar bo'yicha aniqlanadi; barcha raqamlar Numenor hisobotlaridan olinadi."],
+  'Local AI': ['Локальный ИИ', "Mahalliy sun'iy intellekt"],
+  'Questions are understood by a local AI model running on this server; all numbers come from Numenor reports.': ['Вопросы разбирает локальная модель ИИ на этом сервере; все числа берутся из отчётов Numenor.', "Savollarni shu serverdagi mahalliy sun'iy intellekt modeli tushunadi; barcha raqamlar Numenor hisobotlaridan olinadi."],
+  'Understanding your question…': ['Разбираю вопрос…', 'Savolingiz tahlil qilinmoqda…'],
+  'Retrieving reports…': ['Получаю отчёты…', 'Hisobotlar olinmoqda…'],
+  'Preparing the answer…': ['Готовлю ответ…', 'Javob tayyorlanmoqda…'],
+  'The conversational reply could not be verified against the report, so the standard report is shown.': ['Разговорный ответ не удалось сверить с отчётом, поэтому показан стандартный отчёт.', "Suhbat javobini hisobot bilan tekshirib bo'lmadi, shuning uchun standart hisobot ko'rsatildi."],
+  'Excluded': ['Исключено', 'Chiqarilgan'], 'Person': ['Сотрудник', 'Xodim'],
   'Interrupted': ['Прерван', 'Uzilgan'], 'The service restarted before this incident ended': ['Служба перезапустилась до окончания этого инцидента', 'Bu hodisa tugashidan oldin xizmat qayta ishga tushdi'],
   'Suggested questions': ['Предложенные вопросы', 'Taklif etilgan savollar'],
   'Assistant': ['Ассистент', 'Yordamchi'], 'Conversations': ['Диалоги', 'Suhbatlar'], 'New': ['Новый', 'Yangi'],

@@ -131,6 +131,16 @@ assistant:
   people_manage_roles: [admin, superadmin]  # who may maintain the people directory / assign reviewed incidents
   provider:
     name: rules                 # rules = local matcher, no AI, no data leaves the server
+    # name: local_llama         # CPU-only llama.cpp on 127.0.0.1 (deploy/llm/README.md) - enable only after the
+    # enabled: false            #   approved hardware trial; non-localhost base_url is refused by the code
+    # base_url: "http://127.0.0.1:8766/v1"
+    # model: "qwen3-1.7b-q8_0"
+    # api_key_file: "/media/egox/42/NUMENOR_LLM/run/api_key"
+    # timeout_s: 20
+    # max_tokens: 320           # interpretation JSON
+    # narrate_max_tokens: 160   # conversational reply
+    # max_concurrency: 1
+    # max_waiting: 4
     # name: openai_compatible   # enable ONLY after an external-data policy is approved:
     # base_url: "https://..."   #   any /chat/completions endpoint
     # model: "..."
@@ -145,6 +155,9 @@ assistant:
   rate_per_minute: 20           # per user
   isolate_reports: true         # report arithmetic runs in a separate worker process (no GIL contention with detection)
   report_timeout_s: 30          # longer -> explicit 'incomplete' answer, never a partial total
+  report_capacity: 4            # report jobs admitted at once (a timed-out job keeps its slot until it ends)
+  turn_deadline_s: 60           # whole turn: understanding + reports + narration
+  narrate: true                 # with the local model: grounded conversational reply (verified, else fallback)
   report_workers: 2
 
 analytics:

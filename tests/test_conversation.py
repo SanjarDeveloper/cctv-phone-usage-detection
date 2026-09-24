@@ -223,10 +223,13 @@ def test_greeting_and_capabilities(env):
 
 def test_day_parts_attach_to_their_own_period(env):
     c = login()
-    a = ask(c, conv(c), "Compare today afternoon with yesterday morning.")
+    a = ask(c, conv(c), "Compare this morning with yesterday afternoon.")
     it = a["interpreted"][0]
-    assert it["period_spec"] == {"kind": "today", "part": "afternoon"}
-    assert it["compare_spec"] == {"kind": "yesterday", "part": "morning"}
+    assert it["period_spec"] == {"kind": "today", "part": "morning"}
+    assert it["compare_spec"] == {"kind": "yesterday", "part": "afternoon"}
+    # "today afternoon" at 11:40 has not started: asked about, never reported as zero
+    b = ask(c, conv(c), "Compare today afternoon with yesterday morning.")
+    assert b["kind"] == "clarify"
 
 
 def test_before_noon_is_a_time_window(env):
@@ -296,3 +299,9 @@ def test_narration_validator_units():
     assert N.validate("It was {F1} on {F2}.", F, {"office3"}) is None
     assert N.validate("It was {F1} on office3.", F, {"office3"}) == "name_outside_fact"
     assert N.validate("Bu kamerada {F1}.", F, set()) is None                      # "kamera" is not a comparison
+
+
+def test_period_entirely_in_the_future_is_not_a_zero(env):
+    c = login()
+    a = ask(c, conv(c), "How much phone usage this afternoon?")            # as_of is 11:40
+    assert a["kind"] == "clarify" and a["code"] == "which_period" and "0 s" not in a["headline"]

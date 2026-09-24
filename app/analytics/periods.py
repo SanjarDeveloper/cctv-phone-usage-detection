@@ -172,6 +172,9 @@ def resolve(spec: dict, as_of: float, tz_name: str = "Asia/Tashkent", day_parts:
             partial = True
             b = as_of
         wins.append((a, b))
+    if full and not wins:
+        # the whole requested window is still ahead ("this afternoon" asked at 11:40): not a zero
+        raise PeriodError("future", "that period has not started yet")
     if part:
         label += f":{part}"
     if ft or tt:

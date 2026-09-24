@@ -388,6 +388,9 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
 .asst-a-h h3 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .asst-a-h .icon { margin-top: 3px; flex: none; color: var(--text-2); }
 .asst-note { margin: 0; color: var(--text-2); font-size: 14px; }
+.asst-reply { margin: 0; font-size: 16px; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.asst-a-h h4, .asst-sub { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-2); }
+.asst-sub { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--border); color: var(--text); }
 .asst-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; margin: 0; background: var(--border);
   border: 1px solid var(--border); border-radius: var(--r); overflow: hidden; }
 .asst-metrics > div { background: var(--surface); padding: 10px 12px; }

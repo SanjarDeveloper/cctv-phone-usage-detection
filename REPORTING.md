@@ -222,3 +222,37 @@ still-running period and in-progress incidents.
 **What the numbers are not**: supported usage is what the cameras and the verifier *observed and
 confirmed*, with gaps capped. It is not an exact measurement of anyone's real phone use, not a
 productivity measure, and it can include unreviewed model detections (always labelled).
+
+## 11. Conversational layer (branch `local-ai`)
+```
+question + authorised conversation state
+  -> interpreter: local model (CPU, localhost) or Basic matching -> TurnPlan (<= 3 report requests)
+  -> constraints recognised with confidence (dates/ranges, cameras + aliases, exclusions, clock windows,
+     directory names) are enforced; restrictions the MODEL adds that the question lacks are dropped (disclosed)
+  -> policy: authorisation, periods, cameras, employees resolved server-side from REVIEWED assignments
+  -> approved report functions (worker process, admission-controlled)
+  -> deterministic evidence cards  +  optional grounded reply (model text with {Fn} fact placeholders,
+     validated, else "standard report shown")
+```
+* **Not an agent**: at most 3 report calls and 2 model calls (interpret, narrate) per turn, bounded
+  tokens/context/queue and a total turn deadline; no SQL, shell, browser, files or other tools.
+* **State** (`conversations.context`, v2): the last executed specs + a pending clarification. Only
+  structured specs - never answer text. Before the model sees it, it is re-authorised (employee specs are
+  removed when the permission is gone). A short reply that answers a pending clarification ("office3",
+  "Alisher Umarov", "the last 7 days then") completes the original request; a full new question does not.
+* **People**: names are resolved against the directory - exact name, or a token that matches exactly one
+  active person; several matches -> the user chooses; none -> said so; without the employee-report
+  permission -> refused, never replaced by everyone's total. Tracker ids are never used.
+* **Grounded replies**: the model receives fact ids and meanings but NOT their values; it must write every
+  number, name, date, camera, incident id and comparison direction as a placeholder. The validator rejects
+  digits, directory/camera names, comparative words, causes and judgements outside placeholders, unknown
+  placeholders and markup. Rejected -> the deterministic report with a visible notice. Definitions come only
+  from the curated metric texts.
+* **Privacy**: the local model runs on the same host, on 127.0.0.1, with an API key; no question leaves
+  the machine. Questions are still personal data (users can type names) and are kept only as the
+  conversation's user messages under the normal retention.
+
+### Held-out conversation evaluation (`python scripts/eval_conversations.py [--provider local]`)
+`tests/conv_holdout.py` was committed (25f8bec) BEFORE the model prompt existed. Scored end to end through
+the real service on a temporary synthetic DB: interpretation + tool choice, silent scope changes,
+clarifications, narration verified/fallback, per language.
