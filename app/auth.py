@@ -8,13 +8,16 @@ Security model
 * CSRF: every session has its own random token, given to the page by /api/auth/me and required as
   the X-CSRF-Token header on every state-changing request (plus an Origin/Referer same-host check).
 * Login throttling: failures per (IP) and per (username) in a sliding window -> HTTP 429.
-* Roles: "viewer" (watch, review incidents) and "admin" (settings, restart, bench/labelling, export).
+* Roles: "viewer" (watch, review incidents), "admin" (everything except Settings: live, incidents,
+  system status, reviews) and "superadmin" (also Settings, restart, bench/labelling, dataset export).
 * Machine keys ("nmk_..."): hashed like sessions, read-only scope, sent as `Authorization: Bearer`.
   Created only from the CLI and shown once on the terminal - never logged.
 
 CLI (run inside the container, interactive, nothing is echoed or logged):
-    docker exec -it phonewatch-ds python3 -m app.auth create-admin <username>
-    docker exec -it phonewatch-ds python3 -m app.auth create-user <username> [--admin]
+    docker exec -it phonewatch-ds python3 -m app.auth create-superadmin <username>   # Settings + everything
+    docker exec -it phonewatch-ds python3 -m app.auth create-admin <username>        # everything except Settings
+    docker exec -it phonewatch-ds python3 -m app.auth create-user <username> [--role viewer|admin|superadmin]
+    (--allow-weak-password skips the 10-character minimum; use only when the operator decides so)
     docker exec -it phonewatch-ds python3 -m app.auth reset-password <username>
     docker exec -it phonewatch-ds python3 -m app.auth disable <username> | enable <username>
     docker exec -it phonewatch-ds python3 -m app.auth list
@@ -37,7 +40,7 @@ import time
 from dataclasses import dataclass
 
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1, "maxmem": 64 * 1024 * 1024, "dklen": 32}
-ROLES = ("viewer", "admin")
+ROLES = ("viewer", "admin", "superadmin")
 MIN_PASSWORD = 10
 
 
@@ -132,13 +135,14 @@ class Auth:
         with self._lock:
             return self.db.execute("SELECT COUNT(*) FROM users WHERE disabled=0").fetchone()[0]
 
-    def create_user(self, username: str, password: str, role: str = "viewer") -> int:
+    def create_user(self, username: str, password: str, role: str = "viewer", allow_weak: bool = False) -> int:
         username = username.strip()
         if not username or len(username) > 64 or not all(c.isalnum() or c in "._-@" for c in username):
             raise ValueError("username: 1-64 characters, letters, digits and . _ - @")
         if role not in ROLES:
             raise ValueError(f"role must be one of {ROLES}")
-        self._check_password(password)
+        if not allow_weak:
+            self._check_password(password)
         now = time.time()
         with self._lock:
             cur = self.db.execute("INSERT INTO users(username, pw, role, created, pw_changed) VALUES (?,?,?,?,?)",
@@ -151,8 +155,9 @@ class Auth:
         if len(pw) < MIN_PASSWORD:
             raise ValueError(f"password must be at least {MIN_PASSWORD} characters")
 
-    def set_password(self, username: str, password: str):
-        self._check_password(password)
+    def set_password(self, username: str, password: str, allow_weak: bool = False):
+        if not allow_weak:
+            self._check_password(password)
         with self._lock:
             r = self.db.execute("UPDATE users SET pw=?, pw_changed=? WHERE username=?",
                                 (hash_password(password), time.time(), username))
@@ -263,10 +268,13 @@ class Auth:
 
 
 # ---------------------------------------------------------------------- CLI
-def _ask_password(from_stdin: bool = False) -> str:
+def _ask_password(from_stdin: bool = False, allow_weak: bool = False) -> str:
     if from_stdin:                               # automation: `printf '%s' "$PW" | ... --password-stdin`
         pw = sys.stdin.readline().rstrip("\r\n")
-        Auth._check_password(pw)
+        if not pw:
+            raise ValueError("empty password")
+        if not allow_weak:
+            Auth._check_password(pw)
         return pw
     for _ in range(3):
         a = getpass.getpass("New password (min %d chars, not echoed): " % MIN_PASSWORD)
@@ -288,28 +296,29 @@ def main(argv=None):
     ap.add_argument("--db", default=os.environ.get("PW_AUTH_DB", "data/auth.db"))
     ap.add_argument("--password-stdin", action="store_true", help="read the new password from stdin (no prompt, no echo)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("create-admin", "reset-password", "disable", "enable"):
+    for c in ("create-admin", "create-superadmin", "reset-password", "disable", "enable"):
         sub.add_parser(c).add_argument("username")
     cu = sub.add_parser("create-user")
     cu.add_argument("username")
-    cu.add_argument("--admin", action="store_true")
+    cu.add_argument("--role", choices=ROLES, default="viewer")
     sub.add_parser("list")
     rs = sub.add_parser("revoke-sessions")
     rs.add_argument("username", nargs="?")
     for c in ("create-key", "revoke-key"):
         sub.add_parser(c).add_argument("name")
     argv = list(sys.argv[1:] if argv is None else argv)
-    pw_stdin = "--password-stdin" in argv                  # accepted before or after the subcommand
-    a = ap.parse_args([x for x in argv if x != "--password-stdin"])
-    a.password_stdin = pw_stdin
+    flags = {"--password-stdin", "--allow-weak-password"}      # accepted before or after the subcommand
+    a = ap.parse_args([x for x in argv if x not in flags])
+    a.password_stdin = "--password-stdin" in argv
+    a.allow_weak = "--allow-weak-password" in argv          # explicit operator decision; logged below
     auth = Auth(a.db)
     try:
-        if a.cmd in ("create-admin", "create-user"):
-            role = "admin" if a.cmd == "create-admin" or a.admin else "viewer"
-            auth.create_user(a.username, _ask_password(a.password_stdin), role)
-            print(f"Created {role} '{a.username}'.")
+        if a.cmd in ("create-admin", "create-superadmin", "create-user"):
+            role = {"create-admin": "admin", "create-superadmin": "superadmin"}.get(a.cmd, getattr(a, "role", "viewer"))
+            auth.create_user(a.username, _ask_password(a.password_stdin, a.allow_weak), role, allow_weak=a.allow_weak)
+            print(f"Created {role} '{a.username}'." + (" WARNING: password policy bypassed." if a.allow_weak else ""))
         elif a.cmd == "reset-password":
-            auth.set_password(a.username, _ask_password(a.password_stdin))
+            auth.set_password(a.username, _ask_password(a.password_stdin, a.allow_weak), allow_weak=a.allow_weak)
             print(f"Password changed; all sessions of '{a.username}' were signed out.")
         elif a.cmd in ("disable", "enable"):
             auth.set_disabled(a.username, a.cmd == "disable")

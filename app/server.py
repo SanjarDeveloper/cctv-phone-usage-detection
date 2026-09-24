@@ -2,8 +2,8 @@
 
 Access control (see app/auth.py for the mechanisms)
   public       /login, /static/*, /healthz (status word only), POST /api/auth/login
-  viewer       every page and GET API, /ws, snapshots, POST incident feedback, WebRTC signaling
-  admin        settings changes, restart, bench, labelling, dataset export, /tools
+  viewer/admin every page except Settings, GET API, /ws, snapshots, POST incident feedback, WebRTC signaling
+  superadmin   Settings (read and change), restart, bench, labelling, dataset export, /tools
   machine key  read-only GET /health, /api/incidents, /api/stats, /api/events  (Authorization: Bearer nmk_...)
 Every state-changing request needs the session's CSRF token (X-CSRF-Token) and a same-host Origin.
 """
@@ -135,8 +135,9 @@ def writer(req: Request) -> Principal:
 
 
 def admin(req: Request) -> Principal:
+    """Settings / restart / tools / training data: super administrators only."""
     p = viewer(req)
-    if p.session.role != "admin":
+    if p.session.role != "superadmin":
         raise HTTPException(403, "administrator role required")
     if req.method not in ("GET", "HEAD"):
         _csrf(req, p.session)
@@ -181,7 +182,7 @@ def tools_page(req: Request):
     s = _session(req)
     if not s:
         return RedirectResponse("/login", 303)
-    if s.role != "admin":
+    if s.role != "superadmin":
         raise HTTPException(403, "administrator role required")
     return _page("tools.html")
 
@@ -235,8 +236,8 @@ def me(p: Principal = Depends(viewer)):
 
 # ---------------------------------------------------------------- settings (admin)
 @app.get("/api/settings")
-def get_settings(p: Principal = Depends(viewer)):
-    return {"fields": _core.settings.describe(_core.cfg), "can_edit": p.session.role == "admin"}
+def get_settings(p: Principal = Depends(admin)):
+    return {"fields": _core.settings.describe(_core.cfg), "can_edit": True}
 
 
 @app.put("/api/settings")

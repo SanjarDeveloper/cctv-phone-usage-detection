@@ -1,5 +1,9 @@
 // Login: posts credentials once, shows server messages, never stores anything client-side.
+import {startTranslation, languagePicker, setLang, t} from './i18n.js';
 const $ = s => document.querySelector(s);
+$('#lang-slot').innerHTML = languagePicker('lang-login');
+$('#lang-login').addEventListener('change', e => setLang(e.target.value));
+startTranslation();
 const f = $('#f'), go = $('#go'), err = $('#err'), errT = $('#err-t'), u = $('#login-user'), p = $('#login-pass');
 
 function showError(msg) {
@@ -29,7 +33,7 @@ f.addEventListener('submit', async e => {
     return;
   }
   go.disabled = true;
-  go.innerHTML = '<span class="spin" aria-hidden="true"></span>Signing in…';
+  go.innerHTML = `<span class="spin" aria-hidden="true"></span>${t('Signing in…')}`;
   try {
     const r = await fetch('/api/auth/login', {
       method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
@@ -47,6 +51,6 @@ f.addEventListener('submit', async e => {
     showError('Cannot reach the server. Check the connection and try again.');
   } finally {
     go.disabled = false;
-    go.textContent = 'Sign in';
+    go.textContent = t('Sign in');
   }
 });

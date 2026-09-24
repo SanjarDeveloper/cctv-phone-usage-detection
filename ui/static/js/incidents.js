@@ -202,7 +202,7 @@ function render(d, r) {
   }[n.state] || ['', 'dot', n.state]);
   const verified = i.judge === 'vlm';
   $('#dr-t', d).textContent = `Person ${i.track_id} · ${i.camera}`;
-  const canReview = session.role === 'admin' || session.role === 'viewer';
+  const canReview = ['viewer', 'admin', 'superadmin'].includes(session.role);
   $('.drawer-b', d).innerHTML = `
     ${i.has_image ? `<img class="snapshot" src="/api/events/${i.id}/image" alt="Snapshot taken when phone use was confirmed">`
       : `<div class="snapshot empty" style="display:flex">${icon('image-off')}<span>No snapshot was stored for this incident.</span></div>`}

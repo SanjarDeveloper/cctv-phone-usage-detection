@@ -1,6 +1,7 @@
 // Live monitoring: camera grid, WebRTC players, metadata overlays, "now" and recent incidents.
 import {$, $$, api, esc, icon, live, ago, fmtDur, toast} from './core.js';
 import {health} from './app.js';
+import {t} from './i18n.js';
 
 let CFG = null, root = null, unsub = [], players = new Map(), cams = new Map(), timers = [], io = null;
 const pref = (k, d) => { try { return localStorage.getItem('nm.live.' + k) ?? d; } catch { return d; } };
@@ -351,11 +352,11 @@ function renderOverlays() {
       if (t.state === 'idle' && box.width < 520) continue;          // small tiles: label only people that matter
       const label = t.state === 'active' ? `Person ${t.id} · phone use ${Math.round(t.use)} s`
         : t.state === 'candidate' ? `Person ${t.id} · checking ${t.credit.toFixed(1)} s` : `Person ${t.id}`;
-      const tw = g.measureText(label).width + 12, ly = Math.max(0, Y - 20);
+      const txt = t(label), tw = g.measureText(txt).width + 12, ly = Math.max(0, Y - 20);
       g.fillStyle = t.state === 'idle' ? 'rgba(20,20,20,.8)' : col;
       g.fillRect(X, ly, tw, 20);
       g.fillStyle = t.state === 'idle' ? '#ffffff' : t.state === 'candidate' ? '#1a1200' : '#ffffff';
-      g.fillText(label, X + 6, ly + 10.5);
+      g.fillText(txt, X + 6, ly + 10.5);
     }
   });
   renderNow(rows);

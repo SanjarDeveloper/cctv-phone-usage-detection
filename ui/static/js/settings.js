@@ -64,7 +64,7 @@ function render() {
     <div class="set-layout">
       <nav class="set-nav" aria-label="Settings sections">
         ${gs.map((g, i) => `<a href="#/settings" data-sec="${g.id}" ${i === 0 ? 'aria-current="true"' : ''}>${esc(g.title)}</a>`).join('')}
-        ${session.role === 'admin' ? `<a href="#/settings" data-sec="advanced">Advanced</a>` : ''}
+        ${session.role === 'superadmin' ? `<a href="#/settings" data-sec="advanced">Advanced</a>` : ''}
       </nav>
       <div>
         ${gs.map(g => `<section class="set-group" id="sec-${g.id}" aria-labelledby="h-${g.id}">
@@ -79,7 +79,7 @@ function render() {
               <div class="ctl">${control(f)}<div class="err" data-err role="alert"></div></div>
             </div>`).join('')}</div>
         </section>`).join('')}
-        ${session.role === 'admin' ? `<section class="set-group" id="sec-advanced" aria-labelledby="h-adv">
+        ${session.role === 'superadmin' ? `<section class="set-group" id="sec-advanced" aria-labelledby="h-adv">
           <div style="margin-bottom:10px"><h2 id="h-adv">Advanced</h2>
             <p class="muted" style="margin:4px 0 0;font-size:13px">Tools for tuning and data collection. Changes here affect production directly.</p></div>
           <div class="panel">
@@ -194,7 +194,7 @@ async function resetKey(key) {
 
 function paintRestart() {
   const b = $('#restart-banner', root);
-  b.innerHTML = restartNeeded && session.role === 'admin' ? `<div class="banner warn">${icon('power')}<div style="flex:1"><b>Restart required.</b>
+  b.innerHTML = restartNeeded && session.role === 'superadmin' ? `<div class="banner warn">${icon('power')}<div style="flex:1"><b>Restart required.</b>
     Saved pipeline settings take effect after a restart.</div><button class="btn sm" id="restart2">Restart…</button></div>` : '';
   const r2 = $('#restart2', root); if (r2) r2.addEventListener('click', restart);
 }

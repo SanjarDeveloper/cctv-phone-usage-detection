@@ -1,5 +1,6 @@
 // Application shell: session, navigation, router, header status, clock, account menu.
 import {$, $$, api, esc, icon, live, loadSession, logout, session, toast} from './core.js';
+import {startTranslation, languagePicker, setLang} from './i18n.js';
 
 // ------------------------------------------------------------------ health (polled; shared with views)
 export const health = {
@@ -43,8 +44,9 @@ let current = null;
 
 async function route() {
   const [name, ...rest] = (location.hash.replace(/^#\/?/, '').split('?')[0] || 'live').split('/');
-  const r = ROUTES[name] || ROUTES.live;
-  const key = ROUTES[name] ? name : 'live';
+  let key = ROUTES[name] ? name : 'live';
+  if (key === 'settings' && session.role !== 'superadmin') { history.replaceState(null, '', '#/live'); key = 'live'; }
+  const r = ROUTES[key];
   $$('#nav a').forEach(a => a.dataset.route === key ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   $('#title').textContent = r.title;
   document.title = `${r.title} · Numenor`;
@@ -124,8 +126,12 @@ async function main() {
   $('#avatar').textContent = session.user.slice(0, 2);
   $('#uname').textContent = session.user;
   $('#who-name').textContent = session.user;
-  $('#who-role').textContent = session.role === 'admin' ? 'Administrator' : 'Viewer';
-  $('#tools-link').hidden = session.role !== 'admin';
+  $('#who-role').textContent = {superadmin: 'Super administrator', admin: 'Administrator'}[session.role] || 'Viewer';
+  $('#tools-link').hidden = session.role !== 'superadmin';
+  $('#nav a[data-route=settings]').hidden = session.role !== 'superadmin';
+  $('#lang-slot').innerHTML = languagePicker('lang-menu');
+  $('#lang-menu').addEventListener('change', e => setLang(e.target.value));
+  startTranslation();
   initShell();
   live.connect();
   health.poll(); setInterval(() => health.poll(), 5000);

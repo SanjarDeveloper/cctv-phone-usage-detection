@@ -53,7 +53,8 @@ class FakeCore:
 def env(tmp_path):
     server._core = FakeCore(tmp_path)
     server._auth = Auth(str(tmp_path / "auth.db"))
-    server._auth.create_user("admin", "correct horse battery", "admin")
+    server._auth.create_user("admin", "correct horse battery", "superadmin")      # "admin" login = superadmin here
+    server._auth.create_user("opsadmin", "ops admin password", "admin")
     server._auth.create_user("viewer", "viewer password 1", "viewer")
     return server._core
 
@@ -267,3 +268,25 @@ def test_webrtc_signaling_requires_session_and_known_camera(env):
     # go2rtc unreachable in the test -> 502, never a hang or a leak of the upstream URL
     r = c.post("/api/stream/office2/webrtc", content="v=0\r\n", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 502 and "127.0.0.1" not in r.text
+
+
+def test_admin_role_sees_everything_except_settings(env):
+    c = client(); csrf = login(c, "opsadmin", "ops admin password")
+    assert c.get("/api/auth/me").json()["role"] == "admin"
+    for path in ("/api/config", "/api/incidents", "/health", "/api/stats"):
+        assert c.get(path).status_code == 200, path
+    assert c.get("/api/settings").status_code == 403                 # settings hidden AND refused
+    assert c.put("/api/settings", json={"episode.usage_s": 4}, headers={"X-CSRF-Token": csrf}).status_code == 403
+    assert c.post("/api/restart", json={"confirm": "RESTART"}, headers={"X-CSRF-Token": csrf}).status_code == 403
+    assert c.get("/tools").status_code == 403
+    _seed(env.store, 3)
+    assert c.post("/api/incidents/1/feedback", json={"kind": "correct"}, headers={"X-CSRF-Token": csrf}).status_code == 200
+
+
+def test_weak_password_only_with_explicit_opt_out(tmp_path):
+    a = Auth(str(tmp_path / "a.db"))
+    with pytest.raises(ValueError):
+        a.create_user("admin", "admin", "admin")
+    a.create_user("admin", "admin", "admin", allow_weak=True)
+    tok, why = a.login("admin", "admin")
+    assert why == "ok" and a.session(tok).role == "admin"
