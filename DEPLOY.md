@@ -48,9 +48,8 @@ docker exec phonewatch-ds cat /app/data/admin_token                # token for t
 ```bash
 D=/media/egox/42/PHONEWATCH_DS; cd $D
 docker stop phonewatch-ds
-rm -rf app ui
-tar xzf backup_v10_<TS>.tgz            # restores app/ ui/ scripts/ models/*.txt config.yaml data/settings.json
-docker start phonewatch-ds
+tar xzf backup_v10_<TS>.tgz            # overwrites app/ ui/ scripts/ models/*.txt config.yaml data/settings.json
+docker start phonewatch-ds             # (new-only modules left in app/ are not imported by v9)
 ```
 
 The database does not need restoring: tested on a consistent copy of the production DB, migrated by the new code,
