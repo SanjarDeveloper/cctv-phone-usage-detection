@@ -136,6 +136,7 @@ try { Player.mse = sessionStorage.getItem('nm_mse') === '1' || new URLSearchPara
 export async function mount(el) {
   root = el;
   CFG = await api('/api/config');
+  if (CFG.remote && (window.ManagedMediaSource || window.MediaSource)) Player.mse = true;   // skip the doomed WebRTC try
   el.innerHTML = `
     <div id="live-banner"></div>
     <div class="live ${panel ? '' : 'no-panel'}" id="live">

@@ -513,8 +513,9 @@ def health(p: Principal = Depends(reader)):
 
 
 @app.get("/api/config")
-def config(p: Principal = Depends(viewer)):
-    return {"cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams],
+def config(req: Request, p: Principal = Depends(viewer)):
+    return {"remote": _via_public(req),      # came in over the public Funnel address: WebRTC media can't follow
+            "cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams],
             "usage_seconds": _core.cfg["episode"]["usage_s"],
             "judge": _core.judge_mode,
             "coverage": "screen_use_only",
