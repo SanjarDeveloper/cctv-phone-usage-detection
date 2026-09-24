@@ -383,6 +383,7 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
 .asst-a.scope, .asst-a.help { border-left-color: var(--text-3); }
 .asst-a.clarify { border-left-color: var(--info); }
 .asst-a.asst-err { border-left-color: var(--warn); }
+.asst-a.withheld { border-left-color: var(--text-3); opacity: .85; }
 .asst-a-h { display: flex; gap: 8px; align-items: flex-start; }
 .asst-a-h h3 { margin: 0; font-size: 17px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .asst-a-h .icon { margin-top: 3px; flex: none; color: var(--text-2); }

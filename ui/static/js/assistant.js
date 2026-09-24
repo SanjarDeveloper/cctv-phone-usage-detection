@@ -7,6 +7,10 @@ import {$, api, esc, icon, session, toast, confirmDialog, ago} from './core.js';
 import {current as lang, t} from './i18n.js';
 
 let root = null, meta = null, convId = null, busy = null, lastAsk = null;
+// `view` changes whenever the visible thread changes (open / new / delete / unmount). An in-flight
+// answer is rendered only if the thread it was asked in is still the one on screen; otherwise it is
+// simply saved server-side in ITS OWN conversation and appears when that conversation is opened.
+let view = 0;
 
 const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
@@ -24,17 +28,19 @@ const ico = (id, cls = 'sm') => { const s = document.createElement('span'); s.in
 
 const PROGRESS = {report: 'Checking the recorded incidents…', usage_today: 'Checking today’s incidents…'};
 
-export async function mount(view) {
-  root = view;
-  view.innerHTML = `<div class="skeleton" style="height:320px"></div>`;
+export async function mount(el0) {
+  view++;
+  root = el0;
+  const view_ = el0;
+  view_.innerHTML = `<div class="skeleton" style="height:320px"></div>`;
   try { meta = await api('/api/assistant/meta'); }
-  catch (e) { view.innerHTML = `<div class="panel empty">${icon('alert')}<b>Could not load the Assistant</b><span>${esc(e.message)}</span></div>`; return; }
+  catch (e) { view_.innerHTML = `<div class="panel empty">${icon('alert')}<b>Could not load the Assistant</b><span>${esc(e.message)}</span></div>`; return; }
   if (!meta.enabled) {
-    view.innerHTML = `<div class="panel empty">${icon('lock')}<b>The Assistant is not available for your role</b>
+    view_.innerHTML = `<div class="panel empty">${icon('lock')}<b>The Assistant is not available for your role</b>
       <span>Ask a super administrator for access.</span></div>`;
     return;
   }
-  view.innerHTML = `
+  view_.innerHTML = `
     <div class="asst" id="asst">
       <aside class="asst-hist panel" id="hist" aria-label="Conversations">
         <div class="panel-h"><h2>Conversations</h2><div class="spacer"></div>
@@ -63,36 +69,38 @@ export async function mount(view) {
       </section>
     </div>`;
   const it = meta.interpreter;
-  const interp = $('#interp', view);
+  const interp = $('#interp', view_);
   interp.append(it.ai
     ? el('span', {class: 'pill accent', title: t('Questions are interpreted by a language model; all numbers come from Numenor reports.')},
          ico('shield-check'), t('AI interpretation'))
-    : el('span', {class: 'pill', title: t('No language model is configured. Questions are matched with simple rules; all numbers come from Numenor reports.')},
+    : el('span', {class: 'pill', title: t(it.provider_unconfigured
+        ? 'An AI interpreter is configured but not approved or not reachable, so questions are matched with simple rules; all numbers come from Numenor reports.'
+        : 'No language model is configured. Questions are matched with simple rules; all numbers come from Numenor reports.')},
          ico('info'), t('Basic question matching (no AI model)')));
-  $('#new-conv', view).addEventListener('click', () => newConversation());
-  $('#hist-toggle', view).addEventListener('click', e => {
-    const open = $('#asst', view).classList.toggle('hist-open');
+  $('#new-conv', view_).addEventListener('click', () => newConversation());
+  $('#hist-toggle', view_).addEventListener('click', e => {
+    const open = $('#asst', view_).classList.toggle('hist-open');
     e.currentTarget.setAttribute('aria-expanded', String(open));
   });
-  if ($('#people-btn', view)) $('#people-btn', view).addEventListener('click', peopleDialog);
-  const q = $('#q', view);
-  const count = () => { $('#q-count', view).textContent = q.value.length > 400 ? `${q.value.length}/${meta.max_question || 500}` : ''; };
+  if ($('#people-btn', view_)) $('#people-btn', view_).addEventListener('click', peopleDialog);
+  const q = $('#q', view_);
+  const count = () => { $('#q-count', view_).textContent = q.value.length > 400 ? `${q.value.length}/${meta.max_question || 500}` : ''; };
   q.addEventListener('input', () => { count(); q.style.height = 'auto'; q.style.height = Math.min(160, q.scrollHeight) + 'px'; });
-  q.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#compose', view).requestSubmit(); } });
-  $('#compose', view).addEventListener('submit', e => {
+  q.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#compose', view_).requestSubmit(); } });
+  $('#compose', view_).addEventListener('submit', e => {
     e.preventDefault();
     const text = q.value.trim();
     if (!text || busy) return;
     q.value = ''; count(); q.style.height = 'auto';
     send({question: text});
   });
-  $('#cancel', view).addEventListener('click', cancel);
+  $('#cancel', view_).addEventListener('click', cancel);
   await loadList();
-  const first = $('#conv-list li button', view);
+  const first = $('#conv-list li button', view_);
   if (first) await open(first.dataset.id); else showEmpty();
 }
 
-export function unmount() { if (busy) cancel(); root = null; }
+export function unmount() { view++; if (busy) cancel(); root = null; }
 
 // ------------------------------------------------------------------ conversations
 async function loadList() {
@@ -110,6 +118,7 @@ async function loadList() {
 }
 
 async function newConversation() {
+  view++;
   convId = null;
   showEmpty();
   $('#q', root).focus();
@@ -124,13 +133,15 @@ async function ensureConversation() {
 }
 
 async function open(id) {
+  const my = ++view;
   convId = id;
   $('#asst', root).classList.remove('hist-open');
   const th = $('#thread', root);
   th.replaceChildren(el('div', {class: 'skeleton', style: 'height:120px'}));
   let c;
-  try { c = await api(`/api/assistant/conversations/${encodeURIComponent(id)}`); }
-  catch (e) { toast(e.message, 'err'); convId = null; showEmpty(); return; }
+  try { c = await api(`/api/assistant/conversations/${encodeURIComponent(id)}?lang=${lang()}`); }
+  catch (e) { if (my === view && root) { toast(e.message, 'err'); convId = null; showEmpty(); } return; }
+  if (my !== view || !root) return;                 // the user moved on while history was loading
   th.replaceChildren();
   for (const m of c.messages) th.append(m.role === 'user' ? userBubble(m.text) : answerCard(m.answer));
   if (!c.messages.length) showEmpty();
@@ -143,7 +154,7 @@ async function remove(id) {
                             confirm: t('Delete'), danger: true})) return;
   try { await api(`/api/assistant/conversations/${encodeURIComponent(id)}`, {method: 'DELETE'}); }
   catch (e) { toast(e.message, 'err'); return; }
-  if (id === convId) { convId = null; showEmpty(); }
+  if (id === convId) { view++; convId = null; if (root) showEmpty(); }
   loadList();
 }
 
@@ -172,6 +183,7 @@ async function send({question, suggestion, text}) {
   th.append(prog);
   th.scrollTop = th.scrollHeight;
   lastAsk = {question, suggestion, text};
+  let my = view;
   busy = {rid, ctrl: new AbortController()};
   setBusy(true);
   let ans;
@@ -188,11 +200,14 @@ async function send({question, suggestion, text}) {
     ans = await r.json();
   } catch (e) {
     prog.remove();
-    if (e.name === 'AbortError') { th.append(errorCard(t('Cancelled.'), false)); }
-    else th.append(errorCard(e.message, true));
+    if (root && my === view) {
+      if (e.name === 'AbortError') th.append(errorCard(t('Cancelled.'), false));
+      else th.append(errorCard(e.message, true));
+    }
     finish(); return;
   }
   prog.remove();
+  if (!root || my !== view) { finish(); if (root) loadList(); return; }   // answer belongs to a thread no longer shown
   const card = answerCard(ans);
   th.append(card);
   card.scrollIntoView({block: 'start', behavior: 'smooth'});
@@ -200,7 +215,7 @@ async function send({question, suggestion, text}) {
   loadList();
 }
 
-function finish() { busy = null; setBusy(false); if (root) $('#q', root).focus(); }
+function finish() { busy = null; setBusy(false); if (root && $('#q', root)) $('#q', root).focus(); }
 
 function setBusy(on) {
   if (!root) return;
@@ -230,12 +245,14 @@ function errorCard(msg, retry) {
 
 function answerCard(a) {
   if (!a) return el('div');
-  const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help'}[a.kind] || '';
+  const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
+                   withheld: 'withheld', incomplete: 'asst-err'}[a.kind] || '';
   const card = el('article', {class: `asst-a ${kindCls}`, translate: 'no'});
   const head = el('div', {class: 'asst-a-h'});
   if (a.kind === 'clarify') head.append(ico('info'));
   if (a.kind === 'out_of_scope') head.append(ico('eye-off'));
-  if (a.kind === 'error') head.append(ico('alert'));
+  if (a.kind === 'error' || a.kind === 'incomplete') head.append(ico('alert'));
+  if (a.kind === 'withheld') head.append(ico('lock'));
   head.append(el('h3', {text: a.headline || ''}));
   card.append(head);
   for (const n of a.notes || []) card.append(el('p', {class: 'asst-note', text: n}));
