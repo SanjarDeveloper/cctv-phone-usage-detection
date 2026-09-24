@@ -11,6 +11,7 @@ OUTBOX_ALERT, OUTBOX_END, OUTBOX_NOTICE = 0, 1, 2      # priority: lower is sent
 
 class Store:
     def __init__(self, path: str):
+        self.path = path
         self._lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -134,7 +135,7 @@ class Store:
         ELSE 'failed' END"""
 
     def search(self, *, since=None, until=None, camera=None, review=None, delivery=None, status=None,
-               judges=("vlm", "yolo"), offset=0, limit=50) -> dict:
+               judges=("vlm", "yolo"), offset=0, limit=50, ids=None) -> dict:
         """Filtered, paginated incidents. review: correct | false_alarm | unreviewed;
         delivery: delivered | pending | failed | partial | suppressed | not_sent; status: active | resolved."""
         where, args = [f"e.judge IN ({','.join('?' * len(judges))})"], list(judges)
@@ -144,6 +145,8 @@ class Store:
             where.append("e.started_at < ?"); args.append(until)
         if camera:
             where.append("e.camera = ?"); args.append(camera)
+        if ids:
+            where.append(f"e.id IN ({','.join('?' * len(ids))})"); args.extend(int(i) for i in ids)
         if review == "unreviewed":
             where.append("e.feedback IS NULL")
         elif review in ("correct", "false_alarm"):

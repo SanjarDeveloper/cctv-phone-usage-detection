@@ -1,0 +1,731 @@
+"""Deterministic, localized answers built only from report results (no model text, no model math).
+
+Output is structured (headline, blocks, chips, how-calculated, limitations, evidence) and rendered by
+the UI as TEXT. Names that come from data (cameras, employees) are inserted as values, never as
+markup or format strings.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from app.analytics.periods import get_tz
+
+LANGS = ("en", "ru", "uz")
+MONTHS = {"en": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]}
+
+
+def _ru_plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def n_inc(n: int, lang: str, case: str = "nom") -> str:
+    """'8 incidents' / '8 инцидентов' / '8 ta hodisa'; case 'prep' -> 'в 8 инцидентах' form (ru only)."""
+    if lang == "ru":
+        if case == "prep":
+            return f"{n} " + ("инциденте" if n % 10 == 1 and n % 100 != 11 else "инцидентах")
+        return f"{n} " + _ru_plural(n, "инцидент", "инцидента", "инцидентов")
+    if lang == "uz":
+        return f"{n} ta hodisa"
+    return f"{n} incident" + ("" if n == 1 else "s")
+
+
+def fmt_dur(s, lang: str) -> str:
+    if s is None:
+        return {"en": "unavailable", "ru": "нет данных", "uz": "ma'lumot yo'q"}[lang]
+    s = float(s)
+    u = {"en": ("s", "min", "h"), "ru": ("с", "мин", "ч"), "uz": ("soniya", "daqiqa", "soat")}[lang]
+    if s < 60:
+        v = round(s, 1)
+        v = int(v) if v == int(v) else v
+        txt = str(v).replace(".", ",") if lang in ("ru", "uz") else str(v)
+        return f"{txt} {u[0]}"
+    t = int(round(s))
+    h, m, sec = t // 3600, (t % 3600) // 60, t % 60
+    if h:
+        return f"{h} {u[2]} {m} {u[1]}"
+    return f"{m} {u[1]} {sec} {u[0]}" if sec else f"{m} {u[1]}"
+
+
+def fmt_signed_dur(s, lang):
+    return ("+" if s > 0 else "−" if s < 0 else "±") + fmt_dur(abs(s), lang)
+
+
+def pct(x: float, lang: str) -> str:
+    v = round(100 * x, 1)
+    v = int(v) if v == int(v) else v
+    t = str(v).replace(".", ",") if lang in ("ru", "uz") else str(v)
+    return f"{t} %" if lang in ("ru", "uz") else f"{t}%"
+
+
+def _dt(t: float, tz: str) -> datetime:
+    return datetime.fromtimestamp(t, get_tz(tz))
+
+
+def fmt_hm(t, tz):
+    return _dt(t, tz).strftime("%H:%M")
+
+
+def fmt_date(t_or_iso, tz, lang):
+    d = _dt(t_or_iso, tz).date() if isinstance(t_or_iso, (int, float)) else datetime.fromisoformat(t_or_iso).date()
+    if lang == "en":
+        return f"{d.day} {MONTHS['en'][d.month - 1]} {d.year}"
+    return d.strftime("%d.%m.%Y")
+
+
+def fmt_dt(t, tz, lang):
+    return f"{fmt_date(t, tz, lang)}, {_dt(t, tz).strftime('%H:%M:%S')}"
+
+
+# ---------------------------------------------------------------- vocabulary
+W = {
+    "en": {"today": "Today", "yesterday": "Yesterday", "this_week": "This week", "last_week": "Last week",
+           "this_month": "This month", "last_n_days": "Last {n} days",
+           "morning": "morning", "afternoon": "afternoon", "evening": "evening", "work": "working hours",
+           "until": "until {t}",
+           "supported": "Supported phone use", "incidents": "Incidents", "anyone": "Time anyone was using a phone",
+           "monitored": "Detection running", "camera": "Camera", "incident": "Incident", "started": "Started",
+           "ended": "Ended", "status": "Status", "review": "Review", "span": "Elapsed span", "person": "Person",
+           "unassigned": "Unassigned", "notification": "Notification", "assigned": "Assigned to",
+           "video_down": "Video down", "no_data": "No data", "hour": "Hour", "day": "Day",
+           "delivered": "Delivered", "partial": "Partly delivered", "failed": "Failed", "pending": "Sending",
+           "suppressed": "Suppressed (limit)", "correct": "Confirmed", "false_alarm": "False alarm",
+           "none": "Not reviewed", "st_live": "In progress", "st_interrupted": "Interrupted",
+           "st_total_only": "Total only", "st_missing": "No duration", "st_exact": "Complete",
+           "tz": "Time zone: {tz}", "cams": "Cameras: {c}", "excluded": "Not included: {c} (view only)",
+           "rv_default": "False alarms excluded", "rv_confirmed": "Confirmed only", "rv_unreviewed": "Not reviewed only",
+           "rv_false_alarm": "False alarms only", "detector": "Detector-only records included",
+           "as_of": "As of {t} ({tz})", "yes": "yes", "no": "no",
+           "same_elapsed": "{b} is counted only up to the same time of day ({t}) for a fair comparison.",
+           "shown": "Showing {k} of {n}."},
+    "ru": {"today": "Сегодня", "yesterday": "Вчера", "this_week": "Эта неделя", "last_week": "Прошлая неделя",
+           "this_month": "Этот месяц", "last_n_days": "Последние {n} {days}",
+           "morning": "утро", "afternoon": "день", "evening": "вечер", "work": "рабочее время",
+           "until": "до {t}",
+           "supported": "Подтверждённое использование телефона", "incidents": "Инциденты",
+           "anyone": "Время, когда кто-либо пользовался телефоном", "monitored": "Обнаружение работало",
+           "camera": "Камера", "incident": "Инцидент", "started": "Начало", "ended": "Конец", "status": "Статус",
+           "review": "Проверка", "span": "Общая продолжительность", "person": "Сотрудник",
+           "unassigned": "Не назначено", "notification": "Уведомление", "assigned": "Назначен",
+           "video_down": "Нет видео", "no_data": "Нет данных", "hour": "Час", "day": "День",
+           "delivered": "Доставлено", "partial": "Доставлено частично", "failed": "Не доставлено",
+           "pending": "Отправляется", "suppressed": "Подавлено (лимит)", "correct": "Подтверждён",
+           "false_alarm": "Ложная тревога", "none": "Не проверен", "st_live": "Идёт", "st_interrupted": "Прерван",
+           "st_total_only": "Только итог", "st_missing": "Нет длительности", "st_exact": "Полные данные",
+           "tz": "Часовой пояс: {tz}", "cams": "Камеры: {c}", "excluded": "Не учтены: {c} (только просмотр)",
+           "rv_default": "Без ложных тревог", "rv_confirmed": "Только подтверждённые",
+           "rv_unreviewed": "Только непроверенные", "rv_false_alarm": "Только ложные тревоги",
+           "detector": "Учтены записи только детектора", "as_of": "По состоянию на {t} ({tz})",
+           "yes": "да", "no": "нет",
+           "same_elapsed": "Для честного сравнения период «{b}» учтён только до того же времени суток ({t}).",
+           "shown": "Показано {k} из {n}."},
+    "uz": {"today": "Bugun", "yesterday": "Kecha", "this_week": "Shu hafta", "last_week": "O'tgan hafta",
+           "this_month": "Shu oy", "last_n_days": "Oxirgi {n} kun",
+           "morning": "ertalab", "afternoon": "tushdan keyin", "evening": "kechqurun", "work": "ish vaqti",
+           "until": "soat {t} gacha",
+           "supported": "Tasdiqlangan telefon foydalanishi", "incidents": "Hodisalar",
+           "anyone": "Kimdir telefondan foydalangan vaqt", "monitored": "Aniqlash ishlagan",
+           "camera": "Kamera", "incident": "Hodisa", "started": "Boshlangan", "ended": "Tugagan", "status": "Holat",
+           "review": "Tekshiruv", "span": "Umumiy davomiylik", "person": "Xodim", "unassigned": "Biriktirilmagan",
+           "notification": "Bildirishnoma", "assigned": "Biriktirilgan", "video_down": "Video yo'q",
+           "no_data": "Ma'lumot yo'q", "hour": "Soat", "day": "Kun",
+           "delivered": "Yetkazildi", "partial": "Qisman yetkazildi", "failed": "Yetkazilmadi",
+           "pending": "Yuborilmoqda", "suppressed": "Bostirildi (limit)", "correct": "Tasdiqlangan",
+           "false_alarm": "Yolg'on signal", "none": "Ko'rib chiqilmagan", "st_live": "Davom etmoqda",
+           "st_interrupted": "Uzilgan", "st_total_only": "Faqat jami", "st_missing": "Davomiylik yo'q",
+           "st_exact": "To'liq ma'lumot",
+           "tz": "Vaqt mintaqasi: {tz}", "cams": "Kameralar: {c}", "excluded": "Hisobga olinmagan: {c} (faqat ko'rish)",
+           "rv_default": "Yolg'on signallarsiz", "rv_confirmed": "Faqat tasdiqlanganlar",
+           "rv_unreviewed": "Faqat ko'rib chiqilmaganlar", "rv_false_alarm": "Faqat yolg'on signallar",
+           "detector": "Faqat detektor yozuvlari ham hisobga olingan", "as_of": "{t} holatiga ko'ra ({tz})",
+           "yes": "ha", "no": "yo'q",
+           "same_elapsed": "Adolatli taqqoslash uchun «{b}» davri faqat kunning shu vaqtigacha ({t}) hisoblangan.",
+           "shown": "{n} tadan {k} tasi ko'rsatildi."},
+}
+
+MSG = {
+    "out_of_scope": {
+        "en": "I can help with Numenor phone-usage incidents, reports, and monitoring status. I can’t answer unrelated questions.",
+        "ru": "Я могу помочь с инцидентами использования телефона, отчётами и состоянием мониторинга Numenor. На посторонние вопросы я не отвечаю.",
+        "uz": "Men Numenor'dagi telefon foydalanish hodisalari, hisobotlar va kuzatuv holati bo'yicha yordam bera olaman. Boshqa mavzudagi savollarga javob bermayman."},
+    "judgement": {
+        "en": "I can report recorded phone-use incidents, but I can’t judge anyone’s motivation, productivity, conduct or discipline.",
+        "ru": "Я могу сообщать о зафиксированных инцидентах использования телефона, но не оцениваю мотивацию, продуктивность, поведение или дисциплину сотрудников.",
+        "uz": "Men qayd etilgan telefon foydalanish hodisalari haqida xabar bera olaman, lekin xodimlarning motivatsiyasi, samaradorligi, xulqi yoki intizomiga baho bermayman."},
+    "declined_part": {
+        "en": "I answered only the Numenor part of your question; I can’t help with the unrelated part.",
+        "ru": "Ответ дан только на часть вопроса о Numenor; на остальное я ответить не могу.",
+        "uz": "Savolingizning faqat Numenor'ga oid qismiga javob berildi; qolgan qismiga yordam bera olmayman."},
+    "c_which_period": {
+        "en": "Which period do you mean? For example: today, yesterday, this week or a date (2026-09-20).",
+        "ru": "За какой период? Например: сегодня, вчера, эта неделя или дата (2026-09-20).",
+        "uz": "Qaysi davr nazarda tutilgan? Masalan: bugun, kecha, shu hafta yoki sana (2026-09-20)."},
+    "c_which_camera": {
+        "en": "I don’t know that camera. Available cameras: {cams}.",
+        "ru": "Такой камеры нет. Доступные камеры: {cams}.",
+        "uz": "Bunday kamera yo'q. Mavjud kameralar: {cams}."},
+    "c_which_incident": {
+        "en": "Which incident? Give its number, for example “incident 123”.",
+        "ru": "Какой инцидент? Укажите номер, например «инцидент 123».",
+        "uz": "Qaysi hodisa? Raqamini yozing, masalan: «hodisa 123»."},
+    "c_work_schedule": {
+        "en": "Working hours are not configured, so I can’t calculate “during work”. Ask about a whole day or a part of the day (morning, afternoon, evening) instead.",
+        "ru": "Рабочее время не настроено, поэтому посчитать «в рабочее время» нельзя. Спросите про весь день или его часть (утро, день, вечер).",
+        "uz": "Ish vaqti sozlanmagan, shuning uchun «ish vaqtida» hisoblab bo'lmaydi. Butun kun yoki kunning bir qismi (ertalab, tushdan keyin, kechqurun) haqida so'rang."},
+    "c_ambiguous": {
+        "en": "I’m not sure what you’d like to see. Pick a suggested question or ask about usage, incidents, notifications or monitoring.",
+        "ru": "Не совсем понятно, что показать. Выберите предложенный вопрос или спросите об использовании, инцидентах, уведомлениях или мониторинге.",
+        "uz": "Nimani ko'rsatish kerakligi aniq emas. Taklif etilgan savollardan birini tanlang yoki foydalanish, hodisalar, bildirishnomalar yoki kuzatuv haqida so'rang."},
+    "denied_employee": {
+        "en": "Named employee reports are not available for your role. Here are the longest recorded incidents instead.",
+        "ru": "Отчёты по сотрудникам недоступны для вашей роли. Вместо этого — самые длинные зафиксированные инциденты.",
+        "uz": "Xodimlar bo'yicha hisobotlar sizning rolingiz uchun mavjud emas. Buning o'rniga eng uzun qayd etilgan hodisalar."},
+    "no_identity": {
+        "en": "Employee identities have not been assigned. I can show the longest recorded incidents instead.",
+        "ru": "Сотрудники для инцидентов не назначены. Вместо этого могу показать самые длинные зафиксированные инциденты.",
+        "uz": "Hodisalarga xodimlar biriktirilmagan. Buning o'rniga eng uzun qayd etilgan hodisalarni ko'rsatishim mumkin."},
+    "e_provider_unavailable": {
+        "en": "The AI interpreter is unavailable right now. The suggested questions still work.",
+        "ru": "ИИ-интерпретатор сейчас недоступен. Предложенные вопросы по-прежнему работают.",
+        "uz": "Sun'iy intellekt talqinchisi hozir mavjud emas. Taklif etilgan savollar ishlashda davom etadi."},
+    "e_provider_timeout": {
+        "en": "Interpreting the question took too long. Please try again or use a suggested question.",
+        "ru": "Разбор вопроса занял слишком много времени. Попробуйте ещё раз или выберите предложенный вопрос.",
+        "uz": "Savolni tahlil qilish juda uzoq davom etdi. Qaytadan urinib ko'ring yoki taklif etilgan savolni tanlang."},
+    "e_provider_bad_output": {
+        "en": "I couldn’t interpret that reliably. Please rephrase it or use a suggested question.",
+        "ru": "Не удалось надёжно разобрать вопрос. Переформулируйте его или выберите предложенный вопрос.",
+        "uz": "Savolni ishonchli tushunib bo'lmadi. Boshqacha yozing yoki taklif etilgan savolni tanlang."},
+    "e_cancelled": {"en": "Cancelled.", "ru": "Отменено.", "uz": "Bekor qilindi."},
+    "e_rate_limited": {
+        "en": "Too many questions in a short time. Please wait a minute.",
+        "ru": "Слишком много вопросов за короткое время. Подождите минуту.",
+        "uz": "Qisqa vaqt ichida juda ko'p savol berildi. Bir daqiqa kuting."},
+    "e_error": {
+        "en": "Something went wrong while preparing this report. Detection and notifications are not affected.",
+        "ru": "При подготовке отчёта произошла ошибка. На обнаружение и уведомления это не влияет.",
+        "uz": "Hisobotni tayyorlashda xatolik yuz berdi. Bu aniqlash va bildirishnomalarga ta'sir qilmaydi."},
+    "not_found": {"en": "I couldn’t find incident #{id}.", "ru": "Инцидент №{id} не найден.",
+                  "uz": "{id}-hodisa topilmadi."},
+}
+
+LIMIT = {
+    "unreviewed_included": {
+        "en": "Includes model detections that no person has reviewed yet.",
+        "ru": "Включены обнаружения модели, которые ещё никто не проверил.",
+        "uz": "Hali hech kim ko'rib chiqmagan model aniqlashlari ham kiritilgan."},
+    "missing_durations": {
+        "en": "{n} older incident(s) have no recorded supported duration; they are counted as incidents without time.",
+        "ru": "У старых инцидентов ({n}) нет записанной длительности подтверждённого использования: они учтены как инциденты без времени.",
+        "uz": "{n} ta eski hodisada tasdiqlangan foydalanish davomiyligi yozilmagan: ular vaqtsiz hodisa sifatida hisoblangan."},
+    "boundary_ambiguous": {
+        "en": "{n} older incident(s) cross the period boundary and only have a total, so their time is left out rather than guessed.",
+        "ru": "Старые инциденты ({n}) выходят за границу периода и имеют только итог, поэтому их время не учтено, а не угадано.",
+        "uz": "{n} ta eski hodisa davr chegarasidan chiqadi va faqat jami qiymatga ega, shuning uchun ularning vaqti taxmin qilinmay, hisobga olinmagan."},
+    "interrupted": {
+        "en": "{n} incident(s) were interrupted by a restart; their time is known only up to the last saved checkpoint.",
+        "ru": "Инциденты ({n}) прерваны перезапуском: их время известно только до последней сохранённой отметки.",
+        "uz": "{n} ta hodisa qayta ishga tushirish sababli uzilgan: ularning vaqti faqat oxirgi saqlangan nuqtagacha ma'lum."},
+    "live_in_progress": {
+        "en": "{n} incident(s) are still in progress; their time is counted up to now.",
+        "ru": "Инциденты ({n}) ещё продолжаются: их время учтено до текущего момента.",
+        "uz": "{n} ta hodisa hali davom etmoqda: ularning vaqti hozirgacha hisoblangan."},
+    "legacy_rules": {
+        "en": "Some incidents were recorded under older detection rules.",
+        "ru": "Часть инцидентов записана по старым правилам обнаружения.",
+        "uz": "Ba'zi hodisalar eski aniqlash qoidalari bo'yicha yozilgan."},
+    "partial_period": {
+        "en": "The period is still running; figures are as of {t}.",
+        "ru": "Период ещё не закончился: данные на {t}.",
+        "uz": "Davr hali tugamagan: ma'lumotlar {t} holatiga ko'ra."},
+    "camera_observed_person_time": {
+        "en": "Totals are camera-observed person-time: two people for one minute count as two minutes, and one person seen by two cameras may be counted twice.",
+        "ru": "Итоги — это человеко-время по камерам: два человека по минуте дают две минуты, а один человек в поле зрения двух камер может быть учтён дважды.",
+        "uz": "Jami — kameralar bo'yicha kishi-vaqt: ikki kishi bir daqiqadan ikki daqiqa hisoblanadi, ikki kamerada ko'ringan bir kishi ikki marta hisoblanishi mumkin."},
+    "no_identity_by_default": {
+        "en": "People are temporary track numbers, not identities.",
+        "ru": "Люди обозначены временными номерами треков, а не личностями.",
+        "uz": "Odamlar shaxs emas, balki vaqtinchalik trek raqamlari bilan belgilangan."},
+    "assignments_reviewed_only": {
+        "en": "Employee totals use only incidents that a person reviewed and assigned; unassigned time is shown separately.",
+        "ru": "Итоги по сотрудникам учитывают только проверенные и назначенные вручную инциденты; неназначенное время показано отдельно.",
+        "uz": "Xodimlar bo'yicha jami faqat inson tekshirib biriktirgan hodisalardan olinadi; biriktirilmagan vaqt alohida ko'rsatilgan."},
+    "trend_unallocated": {
+        "en": "{n} older incident(s) could not be placed in a time bucket and are not in the chart.",
+        "ru": "Старые инциденты ({n}) нельзя отнести к интервалу, поэтому их нет на графике.",
+        "uz": "{n} ta eski hodisani vaqt oralig'iga joylab bo'lmadi, shuning uchun ular grafikda yo'q."},
+    "coverage_unknown_before": {
+        "en": "Detection uptime has been recorded only since {d}; earlier time shows as “no data”.",
+        "ru": "Работа обнаружения записывается только с {d}; более раннее время показано как «нет данных».",
+        "uz": "Aniqlash ishlashi faqat {d} dan beri yozilmoqda; oldingi vaqt «ma'lumot yo'q» deb ko'rsatiladi."},
+    "delivery_independent_of_incidents": {
+        "en": "Notification results do not change incident counts: suppressed or failed alerts are still incidents.",
+        "ru": "Результаты уведомлений не меняют число инцидентов: подавленные или недоставленные оповещения остаются инцидентами.",
+        "uz": "Bildirishnoma natijalari hodisalar sonini o'zgartirmaydi: bostirilgan yoki yetkazilmagan ogohlantirishlar ham hodisa hisoblanadi."},
+    "track_not_identity": {
+        "en": "Track numbers are temporary and are not identities.",
+        "ru": "Номера треков временные и не являются личностями.",
+        "uz": "Trek raqamlari vaqtinchalik va shaxsni bildirmaydi."},
+    "zero_not_monitored": {
+        "en": "Detection was running for only {p} of this period, so a low or zero result is not proof of no phone use.",
+        "ru": "Обнаружение работало лишь {p} этого периода, поэтому низкий или нулевой результат не доказывает отсутствие использования.",
+        "uz": "Bu davrning faqat {p} qismida aniqlash ishlagan, shuning uchun past yoki nol natija foydalanish bo'lmaganini isbotlamaydi."},
+}
+
+HELP = {
+    "supported_use": {
+        "en": "Supported phone use is the time between consecutive confirmed “phone in use” checks of the same person, with each gap counted for at most {ttl} s. Time after an uncertain or negative check is never counted, so pauses and interruptions are excluded. It is observed evidence, not an exact measurement of all phone use.",
+        "ru": "Подтверждённое использование — это время между последовательными проверками одного человека, подтвердившими «телефон используется»; каждый промежуток учитывается не более чем на {ttl} с. Время после неуверенной или отрицательной проверки не учитывается, поэтому паузы и перерывы исключены. Это наблюдаемые данные, а не точное измерение всего использования телефона.",
+        "uz": "Tasdiqlangan foydalanish — bir kishining «telefondan foydalanmoqda» deb tasdiqlangan ketma-ket tekshiruvlari orasidagi vaqt; har bir oraliq ko'pi bilan {ttl} soniya hisoblanadi. Noaniq yoki salbiy tekshiruvdan keyingi vaqt hisoblanmaydi, shuning uchun pauza va uzilishlar kirmaydi. Bu kuzatilgan dalil, barcha foydalanishning aniq o'lchovi emas."},
+    "incident": {
+        "en": "An incident starts when one person accumulates {usage} s of supported phone use; it then continues until no confirmation is seen for {end} s. Shorter candidates are never stored or counted.",
+        "ru": "Инцидент начинается, когда у одного человека накопится {usage} с подтверждённого использования, и продолжается, пока подтверждений нет {end} с. Более короткие случаи не сохраняются и не учитываются.",
+        "uz": "Hodisa bir kishida {usage} soniya tasdiqlangan foydalanish to'planganda boshlanadi va {end} soniya davomida tasdiq bo'lmaguncha davom etadi. Qisqaroq holatlar saqlanmaydi va hisoblanmaydi."},
+    "elapsed_span": {
+        "en": "Elapsed span is the time from the first to the last confirmation of an incident, including pauses. Reports use supported use instead, because the span also counts interruptions.",
+        "ru": "Общая продолжительность — время от первого до последнего подтверждения инцидента вместе с паузами. В отчётах используется подтверждённое использование, так как продолжительность учитывает и перерывы.",
+        "uz": "Umumiy davomiylik — hodisaning birinchi va oxirgi tasdig'i orasidagi vaqt, pauzalar bilan birga. Hisobotlarda tasdiqlangan foydalanish ishlatiladi, chunki davomiylik uzilishlarni ham o'z ichiga oladi."},
+    "person_time": {
+        "en": "Person-time adds up every person: two people using a phone for one minute each is two person-minutes. Without identities across cameras, one person seen by two cameras can be counted twice.",
+        "ru": "Человеко-время суммирует каждого человека: два человека, пользовавшиеся телефоном по минуте, дают две человеко-минуты. Без сопоставления личностей между камерами один человек в поле зрения двух камер может быть учтён дважды.",
+        "uz": "Kishi-vaqt har bir kishini qo'shib hisoblaydi: ikki kishi bir daqiqadan foydalansa, ikki kishi-daqiqa bo'ladi. Kameralar orasida shaxslar aniqlanmagani uchun ikki kamerada ko'ringan bir kishi ikki marta hisoblanishi mumkin."},
+    "anyone_using": {
+        "en": "“Time anyone was using a phone” counts each moment once, however many people were using a phone at that moment.",
+        "ru": "«Время, когда кто-либо пользовался телефоном» учитывает каждый момент один раз, сколько бы людей ни пользовались телефоном одновременно.",
+        "uz": "«Kimdir telefondan foydalangan vaqt» har bir lahzani bir marta hisoblaydi, o'sha paytda nechta odam foydalanganidan qat'i nazar."},
+    "coverage": {
+        "en": "Monitoring coverage is the share of time a camera delivered video AND the phone-use verifier was working. When it is low, zero incidents do not mean zero use.",
+        "ru": "Покрытие мониторинга — доля времени, когда камера передавала видео И проверка использования телефона работала. Если покрытие низкое, ноль инцидентов не означает отсутствие использования.",
+        "uz": "Kuzatuv qamrovi — kamera video uzatgan VA telefon foydalanishini tekshirish ishlagan vaqt ulushi. Qamrov past bo'lsa, nol hodisa foydalanish bo'lmaganini anglatmaydi."},
+    "false_alarm": {
+        "en": "A false alarm is an incident that a reviewer marked as wrong. False alarms are excluded from usage totals.",
+        "ru": "Ложная тревога — инцидент, который проверяющий отметил как ошибочный. Ложные тревоги не входят в итоги использования.",
+        "uz": "Yolg'on signal — tekshiruvchi xato deb belgilagan hodisa. Yolg'on signallar foydalanish jamiga kirmaydi."},
+    "unreviewed": {
+        "en": "Unreviewed incidents were confirmed by the model but not yet checked by a person. They are included by default and labelled.",
+        "ru": "Непроверенные инциденты подтверждены моделью, но ещё не проверены человеком. По умолчанию они учитываются и помечаются.",
+        "uz": "Ko'rib chiqilmagan hodisalar model tomonidan tasdiqlangan, lekin hali inson tekshirmagan. Ular sukut bo'yicha hisobga olinadi va belgilanadi."},
+    "suppressed": {
+        "en": "A suppressed alert was not sent because the hourly alert limit was reached. The incident itself is still recorded and counted.",
+        "ru": "Подавленное оповещение не отправлено, потому что достигнут часовой лимит. Сам инцидент записан и учитывается.",
+        "uz": "Bostirilgan ogohlantirish soatlik limitga yetilgani uchun yuborilmagan. Hodisaning o'zi yozilgan va hisobga olinadi."},
+    "shadow": {
+        "en": "Shadow detections come from a comparison detector that never sends alerts. They are never counted as incidents.",
+        "ru": "Теневые обнаружения даёт сравнительный детектор, который не отправляет оповещений. Они никогда не считаются инцидентами.",
+        "uz": "Soya aniqlashlari ogohlantirish yubormaydigan taqqoslash detektoridan olinadi. Ular hech qachon hodisa hisoblanmaydi."},
+    "track": {
+        "en": "Track numbers are temporary numbers the video tracker gives each person. They restart and are reused, so they are not identities.",
+        "ru": "Номера треков — временные номера, которые видеотрекер присваивает людям. Они сбрасываются и используются повторно, поэтому не являются личностями.",
+        "uz": "Trek raqamlari — video kuzatuvchi har bir odamga beradigan vaqtinchalik raqamlar. Ular qayta boshlanadi va qayta ishlatiladi, shuning uchun shaxsni bildirmaydi."},
+}
+
+HOW = {
+    "metric": {
+        "en": "Supported use counts only the seconds between consecutive confirmed checks of the same person (at most {ttl} s per gap).",
+        "ru": "Подтверждённое использование учитывает только секунды между последовательными подтверждёнными проверками одного человека (не более {ttl} с на промежуток).",
+        "uz": "Tasdiqlangan foydalanish faqat bir kishining ketma-ket tasdiqlangan tekshiruvlari orasidagi soniyalarni hisoblaydi (har bir oraliq uchun ko'pi bilan {ttl} soniya)."},
+    "inclusion": {
+        "en": "Included: incidents verified by the model ({rv}). Shadow detections and detector-only records are excluded.",
+        "ru": "Учтены: инциденты, подтверждённые моделью ({rv}). Теневые обнаружения и записи только детектора исключены.",
+        "uz": "Hisobga olingan: model tasdiqlagan hodisalar ({rv}). Soya aniqlashlari va faqat detektor yozuvlari chiqarilgan."},
+    "counting": {
+        "en": "Incidents are counted by their start time; supported time is counted when it happened, split at midnight and period boundaries.",
+        "ru": "Инциденты считаются по времени начала; подтверждённое время — по моменту, когда оно было, с разбиением на границе суток и периода.",
+        "uz": "Hodisalar boshlanish vaqti bo'yicha, tasdiqlangan vaqt esa sodir bo'lgan paytiga ko'ra, yarim tun va davr chegarasida bo'lingan holda hisoblanadi."},
+    "contract": {"en": "Reporting contract v{v}.", "ru": "Правила отчётности v{v}.", "uz": "Hisobot qoidalari v{v}."},
+}
+
+SUGGESTIONS = {
+    "usage_today": {"en": "How much phone usage was detected today?", "ru": "Сколько использования телефона обнаружено сегодня?",
+                    "uz": "Bugun qancha telefon foydalanishi aniqlandi?"},
+    "incidents_yesterday": {"en": "How many incidents happened yesterday?", "ru": "Сколько инцидентов было вчера?",
+                            "uz": "Kecha nechta hodisa bo'ldi?"},
+    "camera_most": {"en": "Which camera recorded the most usage today?", "ru": "Какая камера зафиксировала больше всего использования сегодня?",
+                    "uz": "Bugun qaysi kamera eng ko'p foydalanishni qayd etdi?"},
+    "longest_today": {"en": "Show the longest incidents today.", "ru": "Покажи самые длинные инциденты за сегодня.",
+                      "uz": "Bugungi eng uzun hodisalarni ko'rsat."},
+    "people_today": {"en": "Who used their phone most today?", "ru": "Кто больше всех пользовался телефоном сегодня?",
+                     "uz": "Bugun kim telefondan eng ko'p foydalandi?"},
+    "compare_morning": {"en": "Compare this morning with yesterday morning.", "ru": "Сравни сегодняшнее утро со вчерашним.",
+                        "uz": "Bugungi ertalabni kechagi ertalab bilan solishtir."},
+    "false_alarms": {"en": "Which incidents were marked false alarms?", "ru": "Какие инциденты отмечены как ложная тревога?",
+                     "uz": "Qaysi hodisalar yolg'on signal deb belgilangan?"},
+    "failed_alerts": {"en": "Which Telegram alerts failed?", "ru": "Какие оповещения в Telegram не доставлены?",
+                      "uz": "Qaysi Telegram ogohlantirishlari yetkazilmadi?"},
+    "coverage_today": {"en": "Was detection working throughout the day?", "ru": "Работало ли обнаружение весь день?",
+                       "uz": "Aniqlash kun bo'yi ishladimi?"},
+    "what_supported": {"en": "What does supported usage mean?", "ru": "Что означает «подтверждённое использование»?",
+                       "uz": "«Tasdiqlangan foydalanish» nimani anglatadi?"},
+}
+
+
+def t(table: dict, key: str, lang: str, **kw) -> str:
+    s = table[key].get(lang) or table[key]["en"]
+    return s.format(**kw) if kw else s
+
+
+# ---------------------------------------------------------------- labels
+def period_label(p: dict, lang: str, tz: str) -> str:
+    w = W[lang]
+    k = p["kind"]
+    if k in ("today", "yesterday"):
+        base = w[k]
+        if k == "yesterday" and p.get("days"):
+            base += f" ({fmt_date(p['days'][0], tz, lang)})"
+    elif k == "date" or (k == "range" and len(p.get("days", [])) == 1):
+        base = fmt_date(p["days"][0], tz, lang)
+    elif k == "range":
+        base = f"{fmt_date(p['days'][0], tz, lang)} – {fmt_date(p['days'][-1], tz, lang)}"
+    elif k == "last_n_days":
+        n = len(p.get("days", []))
+        base = w["last_n_days"].format(n=n, days=_ru_plural(n, "день", "дня", "дней") if lang == "ru" else "")
+    else:
+        base = w[k]
+    if p.get("part"):
+        base += f", {w[p['part']]}"
+    if p.get("windows") and len(p.get("days", [])) == 1:
+        a, b = p["windows"][0][0], p["windows"][-1][1]
+        end = "24:00" if fmt_hm(b, tz) == "00:00" and b > a else fmt_hm(b, tz)
+        base += f" ({fmt_hm(a, tz)}–{end})"
+    return base
+
+
+def _chips(r: dict, lang: str) -> list[str]:
+    w = W[lang]
+    tz = r.get("timezone", "")
+    out = []
+    if r.get("period"):
+        out.append(period_label(r["period"], lang, tz))
+    if r.get("compare_period"):
+        out.append(period_label(r["compare_period"], lang, tz))
+    out.append(w["tz"].format(tz=tz))
+    cams = r.get("cameras") or {}
+    if cams.get("included"):
+        out.append(w["cams"].format(c=", ".join(cams["included"])))
+    if cams.get("excluded_view_only"):
+        out.append(w["excluded"].format(c=", ".join(cams["excluded_view_only"])))
+    f = r.get("filters") or {}
+    if f.get("review") and r["report"] not in ("notification_summary", "monitoring_coverage"):
+        out.append(w["rv_" + f["review"]])
+    if f.get("include_detector_only") and r["report"] not in ("notification_summary", "monitoring_coverage"):
+        out.append(w["detector"])
+    return out
+
+
+def _limitations(r: dict, lang: str) -> list[str]:
+    comp = (r.get("result") or {}).get("completeness") or {}
+    tz = r.get("timezone", "")
+    out = []
+    for code in r.get("limitations", []):
+        if code not in LIMIT:
+            continue
+        kw = {}
+        if code in ("missing_durations", "boundary_ambiguous", "interrupted", "live_in_progress"):
+            kw["n"] = comp.get({"missing_durations": "missing", "boundary_ambiguous": "ambiguous",
+                                "live_in_progress": "live"}.get(code, code), 0)
+            if not kw["n"]:
+                continue
+        if code == "trend_unallocated":
+            kw["n"] = r["result"].get("unallocated_incidents", 0)
+        if code == "partial_period":
+            kw["t"] = fmt_hm(r["as_of"], tz)
+        if code == "coverage_unknown_before":
+            since = (r.get("result") or {}).get("coverage_data_since") or \
+                    ((r.get("result") or {}).get("coverage") or {}).get("coverage_data_since")
+            if not since:
+                kw["d"] = "—"
+            else:
+                kw["d"] = fmt_dt(since, tz, lang)
+        out.append(t(LIMIT, code, lang, **kw) if kw else t(LIMIT, code, lang))
+    cov = (r.get("result") or {}).get("coverage")
+    if cov and cov.get("monitored_share", 1) < 0.95:
+        out.insert(0, t(LIMIT, "zero_not_monitored", lang, p=pct(cov["monitored_share"], lang)))
+    return out
+
+
+def _how(r: dict, lang: str, rule: dict) -> list[str]:
+    rv = W[lang]["rv_" + (r.get("filters") or {}).get("review", "default")]
+    out = [t(HOW, "metric", lang, ttl=rule.get("pos_ttl_s", 1.2)), t(HOW, "inclusion", lang, rv=rv.lower()),
+           t(HOW, "counting", lang)]
+    if r["report"] in ("usage_summary", "compare_usage", "usage_ranking", "usage_trend"):
+        out.append(t(LIMIT, "camera_observed_person_time", lang))
+    out.append(t(HOW, "contract", lang, v=r.get("contract", "1.0")))
+    return out
+
+
+def _status(e: dict, lang: str) -> str:
+    return W[lang].get("st_" + str(e.get("status")), "")
+
+
+def _review(v, lang):
+    return W[lang]["none" if v is None else v]
+
+
+# ---------------------------------------------------------------- report renderers
+def render(r: dict, lang: str, rule: dict) -> dict:
+    lang = lang if lang in LANGS else "en"
+    fn = {"usage_summary": _summary, "compare_usage": _compare, "usage_ranking": _ranking,
+          "find_incidents": _incidents, "usage_trend": _trend, "notification_summary": _notifications,
+          "monitoring_coverage": _coverage, "incident_details": _details}[r["report"]]
+    out = {"kind": "report", "report": r["report"], "blocks": [], "notes": []}
+    fn(r, lang, out)
+    tz = r.get("timezone", "")
+    out.setdefault("chips", _chips(r, lang) if r.get("period") else [])
+    out["limitations"] = _limitations(r, lang)
+    out["how"] = _how(r, lang, rule) if r["report"] not in ("notification_summary", "monitoring_coverage",
+                                                            "incident_details") else [t(HOW, "contract", lang, v=r.get("contract", "1.0"))]
+    out["as_of"] = W[lang]["as_of"].format(t=_dt(r["as_of"], tz).strftime("%H:%M:%S"), tz=tz) if tz else ""
+    out["partial"] = bool((r.get("period") or {}).get("partial"))
+    ev = r.get("evidence") or {}
+    out["evidence"] = {"incident_ids": ev.get("incident_ids", []), "more": ev.get("more", 0), "link": ev.get("link")}
+    out["contract"] = r.get("contract")
+    return out
+
+
+def _metrics(items):
+    return {"type": "metrics", "items": [{"label": a, "value": b} for a, b in items]}
+
+
+def _summary(r, lang, out):
+    w, res = W[lang], r["result"]
+    n, d = res["incidents"], fmt_dur(res["supported_s"], lang)
+    cov = res.get("coverage") or {}
+    if n == 0 and cov.get("monitored_share", 0) == 0:
+        out["headline"] = {"en": "No incidents were recorded, but there is no record of detection running in this period, so this is not proof of zero use.",
+                           "ru": "Инцидентов не зафиксировано, но нет данных о том, что обнаружение работало в этот период, поэтому это не доказывает отсутствие использования.",
+                           "uz": "Hodisalar qayd etilmagan, biroq bu davrda aniqlash ishlagani haqida ma'lumot yo'q, shuning uchun bu foydalanish bo'lmaganini isbotlamaydi."}[lang]
+    elif n == 0 and res["supported_s"] == 0:
+        out["headline"] = {"en": "No qualifying phone-use incidents were recorded.",
+                           "ru": "Подходящих инцидентов использования телефона не зафиксировано.",
+                           "uz": "Talablarga mos telefon foydalanish hodisalari qayd etilmagan."}[lang]
+    elif r.get("_focus") == "incidents":
+        out["headline"] = {"en": f"{n_inc(n, 'en')[0].upper()}{n_inc(n, 'en')[1:]} recorded ({d} of supported phone use).",
+                           "ru": f"Число инцидентов: {n} (подтверждённое использование — {d}).",
+                           "uz": f"{n} ta hodisa qayd etildi (tasdiqlangan foydalanish — {d})."}[lang]
+    else:
+        out["headline"] = {"en": f"{d} of supported phone use recorded in {n_inc(n, 'en')}.",
+                           "ru": f"Зафиксировано {d} подтверждённого использования телефона в {n_inc(n, 'ru', 'prep')}.",
+                           "uz": f"{n} ta hodisada {d} tasdiqlangan telefon foydalanishi qayd etildi."}[lang]
+    items = [(w["supported"], d), (w["incidents"], str(n)), (w["anyone"], fmt_dur(res.get("anyone_using_s"), lang))]
+    if cov:
+        items.append((w["monitored"], pct(cov.get("monitored_share", 0), lang)))
+    out["blocks"].append(_metrics(items))
+    per = res.get("per_camera") or {}
+    if len(per) > 1:
+        out["blocks"].append({"type": "table", "columns": [w["camera"], w["supported"], w["incidents"]],
+                              "rows": [[c, fmt_dur(v["supported_s"], lang), str(v["incidents"])] for c, v in per.items()],
+                              "row_links": [None] * len(per)})
+
+
+def _compare(r, lang, out):
+    w, res = W[lang], r["result"]
+    tz = r["timezone"]
+    la, lb = period_label(r["period"], lang, tz), period_label(r["compare_period"], lang, tz)
+    a, b = res["a"], res["b"]
+    out["headline"] = {"en": f"{la}: {fmt_dur(a['supported_s'], lang)} in {n_inc(a['incidents'], 'en')}. "
+                             f"{lb}: {fmt_dur(b['supported_s'], lang)} in {n_inc(b['incidents'], 'en')}.",
+                       "ru": f"{la}: {fmt_dur(a['supported_s'], lang)} в {n_inc(a['incidents'], 'ru', 'prep')}. "
+                             f"{lb}: {fmt_dur(b['supported_s'], lang)} в {n_inc(b['incidents'], 'ru', 'prep')}.",
+                       "uz": f"{la}: {a['incidents']} ta hodisada {fmt_dur(a['supported_s'], lang)}. "
+                             f"{lb}: {b['incidents']} ta hodisada {fmt_dur(b['supported_s'], lang)}."}[lang]
+    di = res["delta_incidents"]
+    delta = {"en": "Difference", "ru": "Разница", "uz": "Farq"}[lang]
+    out["blocks"].append(_metrics([(delta + " · " + w["supported"].lower(), fmt_signed_dur(res["delta_supported_s"], lang)),
+                                   (delta + " · " + w["incidents"].lower(), f"{'+' if di > 0 else ''}{di}")]))
+    out["blocks"].append({"type": "bars", "items": [
+        {"label": la, "value": a["supported_s"], "display": fmt_dur(a["supported_s"], lang)},
+        {"label": lb, "value": b["supported_s"], "display": fmt_dur(b["supported_s"], lang)}]})
+    if r.get("same_elapsed"):
+        out["notes"].append(w["same_elapsed"].format(b=lb.split(" (")[0], t=fmt_hm(r["as_of"], tz)))
+
+
+def _incident_table(r, lang, rows):
+    w, tz = W[lang], r.get("timezone", "")
+    return {"type": "table", "columns": [w["incident"], w["camera"], w["started"], w["supported"], w["status"], w["review"]],
+            "rows": [[f"#{x['key']}", x["camera"], fmt_dt(x["started_at"], tz, lang), fmt_dur(x["supported_s"], lang),
+                      _status(x, lang), _review(x.get("review"), lang)] for x in rows],
+            "row_links": [x["key"] for x in rows]}
+
+
+def _ranking(r, lang, out):
+    w, rows = W[lang], r.get("rows", [])
+    g = r["ranking"]["group_by"]
+    by_count = r["ranking"]["metric"] == "incident_count"
+    if g == "camera":
+        if not rows or (rows[0]["incidents"] if by_count else rows[0]["supported_s"]) == 0:
+            out["headline"] = {"en": "No camera recorded qualifying phone use in this period.",
+                               "ru": "Ни одна камера не зафиксировала подходящего использования телефона за этот период.",
+                               "uz": "Bu davrda hech bir kamera talablarga mos telefon foydalanishini qayd etmadi."}[lang]
+        else:
+            top = rows[0]
+            tied = [x["label"] for x in rows if (x["incidents"], x["supported_s"]) == (top["incidents"], top["supported_s"])
+                    or (x["supported_s"] == top["supported_s"] and not by_count)
+                    or (x["incidents"] == top["incidents"] and by_count)]
+            val = str(top["incidents"]) if by_count else fmt_dur(top["supported_s"], lang)
+            if len(tied) > 1:
+                names = ", ".join(tied)
+                out["headline"] = {"en": f"Cameras {names} are tied: {val} each.",
+                                   "ru": f"У камер {names} одинаковый результат: {val}.",
+                                   "uz": f"{names} kameralarida natija bir xil: {val}."}[lang]
+            elif by_count:
+                out["headline"] = {"en": f"{top['label']} recorded the most incidents: {val}.",
+                                   "ru": f"Больше всего инцидентов зафиксировала камера {top['label']}: {val}.",
+                                   "uz": f"Eng ko'p hodisani {top['label']} kamerasi qayd etdi: {val}."}[lang]
+            else:
+                out["headline"] = {"en": f"{top['label']} recorded the most supported phone use: {val}.",
+                                   "ru": f"Больше всего подтверждённого использования телефона зафиксировала камера {top['label']}: {val}.",
+                                   "uz": f"Eng ko'p tasdiqlangan telefon foydalanishini {top['label']} kamerasi qayd etdi: {val}."}[lang]
+        out["blocks"].append({"type": "bars", "items": [
+            {"label": x["label"], "value": x["incidents"] if by_count else x["supported_s"],
+             "display": str(x["incidents"]) if by_count else fmt_dur(x["supported_s"], lang)} for x in rows]})
+        out["blocks"].append({"type": "table", "columns": [w["camera"], w["supported"], w["incidents"]],
+                              "rows": [[x["label"], fmt_dur(x["supported_s"], lang), str(x["incidents"])] for x in rows],
+                              "row_links": [None] * len(rows)})
+        return
+    # employee
+    if r.get("insufficient_identity"):
+        out["headline"] = t(MSG, "no_identity", lang)
+        return
+    top = rows[0]
+    val = str(top["incidents"]) if by_count else fmt_dur(top["supported_s"], lang)
+    tied = [x["label"] for x in rows if (x["incidents"] if by_count else x["supported_s"]) ==
+            (top["incidents"] if by_count else top["supported_s"])]
+    if len(tied) > 1:
+        out["headline"] = {"en": f"Tied for the most assigned supported phone use ({val}): " + ", ".join(tied) + ".",
+                           "ru": f"Одинаково больше всего назначенного подтверждённого использования ({val}): " + ", ".join(tied) + ".",
+                           "uz": f"Eng ko'p biriktirilgan tasdiqlangan foydalanish bir xil ({val}): " + ", ".join(tied) + "."}[lang]
+    else:
+        out["headline"] = {"en": f"Most assigned supported phone use: {top['label']}, {val}.",
+                           "ru": f"Больше всего назначенного подтверждённого использования: {top['label']}, {val}.",
+                           "uz": f"Eng ko'p biriktirilgan tasdiqlangan foydalanish: {top['label']}, {val}."}[lang]
+    un = r.get("unassigned", {})
+    out["blocks"].append({"type": "table", "columns": [w["person"], w["supported"], w["incidents"]],
+                          "rows": [[x["label"], fmt_dur(x["supported_s"], lang), str(x["incidents"])] for x in rows]
+                          + [[w["unassigned"], fmt_dur(un.get("supported_s", 0), lang), str(un.get("incidents", 0))]],
+                          "row_links": [None] * (len(rows) + 1)})
+    dd = [x for x in rows if x.get("deduplicated_s")]
+    if dd:
+        out["notes"].append({"en": "Overlapping evidence of the same person on different cameras is counted once.",
+                             "ru": "Одновременные данные одного и того же человека с разных камер учтены один раз.",
+                             "uz": "Bir kishining turli kameralardagi bir vaqtdagi dalillari bir marta hisoblangan."}[lang])
+
+
+def _incidents(r, lang, out):
+    rows, n = r.get("rows", []), r.get("total_rows", 0)
+    rv = (r.get("filters") or {}).get("review")
+    if not rows:
+        out["headline"] = {"en": "No incidents match.", "ru": "Подходящих инцидентов нет.", "uz": "Mos hodisalar yo'q."}[lang]
+        return
+    if rv == "false_alarm":
+        out["headline"] = {"en": f"{n_inc(n, 'en')[0].upper()}{n_inc(n, 'en')[1:]} marked as false alarm{'s' if n != 1 else ''}.",
+                           "ru": f"Отмечено как ложная тревога: {n_inc(n, 'ru')}.",
+                           "uz": f"Yolg'on signal deb belgilangan: {n} ta hodisa."}[lang]
+    elif r.get("order") == "latest":
+        out["headline"] = {"en": "Most recent incidents.", "ru": "Последние инциденты.", "uz": "Eng so'nggi hodisalar."}[lang]
+    else:
+        top = rows[0]
+        out["headline"] = {"en": f"Longest incident: #{top['key']} on {top['camera']}, {fmt_dur(top['supported_s'], lang)} of supported use.",
+                           "ru": f"Самый длинный инцидент: №{top['key']} ({top['camera']}), подтверждённое использование — {fmt_dur(top['supported_s'], lang)}.",
+                           "uz": f"Eng uzun hodisa: {top['key']}-hodisa ({top['camera']}), tasdiqlangan foydalanish — {fmt_dur(top['supported_s'], lang)}."}[lang]
+    out["blocks"].append(_incident_table(r, lang, rows))
+    if n > len(rows):
+        out["notes"].append(W[lang]["shown"].format(k=len(rows), n=n))
+
+
+def _trend(r, lang, out):
+    w, res = W[lang], r["result"]
+    ser = res["series"]
+    lab = (lambda b: f"{int(b):02d}:00") if res["bucket"] == "hour" else (lambda b: fmt_date(b, r["timezone"], lang))
+    peak = max(ser, key=lambda x: (x["supported_s"], -ser.index(x))) if ser else None
+    if not peak or peak["supported_s"] == 0:
+        out["headline"] = {"en": "No supported phone use recorded in this period.",
+                           "ru": "За этот период подтверждённого использования телефона не зафиксировано.",
+                           "uz": "Bu davrda tasdiqlangan telefon foydalanishi qayd etilmagan."}[lang]
+    else:
+        out["headline"] = {"en": f"Peak: {lab(peak['bucket'])} with {fmt_dur(peak['supported_s'], lang)} of supported use.",
+                           "ru": f"Пик: {lab(peak['bucket'])}, подтверждённое использование — {fmt_dur(peak['supported_s'], lang)}.",
+                           "uz": f"Eng yuqori nuqta: {lab(peak['bucket'])}, tasdiqlangan foydalanish — {fmt_dur(peak['supported_s'], lang)}."}[lang]
+    out["blocks"].append({"type": "bars", "items": [{"label": lab(x["bucket"]), "value": x["supported_s"],
+                                                     "display": fmt_dur(x["supported_s"], lang)} for x in ser]})
+
+
+def _notifications(r, lang, out):
+    w, res = W[lang], r["result"]
+    by, n = res["by_state"], res["alerts"]
+    bad = by.get("failed", 0) + by.get("partial", 0)
+    if n == 0:
+        out["headline"] = {"en": "No alerts were sent in this period.", "ru": "За этот период оповещения не отправлялись.",
+                           "uz": "Bu davrda ogohlantirishlar yuborilmagan."}[lang]
+    elif bad:
+        out["headline"] = {"en": f"{bad} alert{'s were' if bad != 1 else ' was'} not delivered to every recipient.",
+                           "ru": f"Не всем получателям доставлены оповещения: {bad}.",
+                           "uz": f"Barcha qabul qiluvchilarga yetkazilmagan ogohlantirishlar: {bad} ta."}[lang]
+    else:
+        out["headline"] = {"en": f"Every alert that was sent was delivered ({n}).",
+                           "ru": f"Все отправленные оповещения доставлены ({n}).",
+                           "uz": f"Yuborilgan barcha ogohlantirishlar yetkazildi ({n} ta)."}[lang]
+    out["blocks"].append(_metrics([(w[k], str(by.get(k, 0))) for k in ("delivered", "partial", "failed", "pending", "suppressed")]))
+    if res.get("failed_ids"):
+        out["blocks"].append({"type": "incidents", "label": {"en": "Not fully delivered", "ru": "Доставлены не полностью",
+                                                             "uz": "To'liq yetkazilmagan"}[lang], "ids": res["failed_ids"]})
+    if res.get("suppressed_ids"):
+        out["blocks"].append({"type": "incidents", "label": w["suppressed"], "ids": res["suppressed_ids"]})
+
+
+def _coverage(r, lang, out):
+    w, res = W[lang], r["result"]
+    per = res["per_camera"]
+    mon = {c: v for c, v in per.items() if v["phone_monitoring"]}
+    if not mon:
+        out["headline"] = {"en": "No camera in this selection monitors phone use.",
+                           "ru": "Ни одна из выбранных камер не отслеживает использование телефона.",
+                           "uz": "Tanlangan kameralarning hech biri telefon foydalanishini kuzatmaydi."}[lang]
+    else:
+        worst = min(mon.values(), key=lambda v: v["monitored_share"])["monitored_share"]
+        if worst >= 0.99:
+            out["headline"] = {"en": f"Yes. Detection was running for at least {pct(worst, lang)} of the period on every monitored camera.",
+                               "ru": f"Да. Обнаружение работало не менее {pct(worst, lang)} периода на каждой камере с мониторингом.",
+                               "uz": f"Ha. Aniqlash har bir kuzatiladigan kamerada davrning kamida {pct(worst, lang)} qismida ishladi."}[lang]
+        else:
+            parts = ", ".join(f"{c} {pct(v['monitored_share'], lang)}" for c, v in mon.items())
+            out["headline"] = {"en": f"No, not throughout. Share of the period with detection running: {parts}.",
+                               "ru": f"Нет, не всё время. Доля периода, когда обнаружение работало: {parts}.",
+                               "uz": f"Yo'q, butun davr davomida emas. Aniqlash ishlagan vaqt ulushi: {parts}."}[lang]
+    out["blocks"].append({"type": "table", "columns": [w["camera"], w["monitored"], w["video_down"], w["no_data"]],
+                          "rows": [[c, fmt_dur(v["monitored_s"], lang) if v["phone_monitoring"] else "—",
+                                    fmt_dur(v["video_down_s"], lang), fmt_dur(v["unknown_s"], lang)] for c, v in per.items()],
+                          "row_links": [None] * len(per)})
+    if res.get("restarts"):
+        out["notes"].append({"en": f"The detection service started {res['restarts']} time(s) in this period.",
+                             "ru": f"Служба обнаружения запускалась в этот период: {res['restarts']} раз(а).",
+                             "uz": f"Bu davrda aniqlash xizmati {res['restarts']} marta ishga tushgan."}[lang])
+
+
+def _details(r, lang, out):
+    w = W[lang]
+    if r.get("not_found"):
+        out["headline"] = t(MSG, "not_found", lang, id=r["incident_id"])
+        return
+    e, tz = r["incident"], r["timezone"]
+    d = fmt_dur(e["supported_s"], lang)
+    out["headline"] = {"en": f"Incident #{e['id']} on {e['camera']}: {d} of supported phone use.",
+                       "ru": f"Инцидент №{e['id']} ({e['camera']}): подтверждённое использование — {d}.",
+                       "uz": f"{e['id']}-hodisa ({e['camera']}): tasdiqlangan foydalanish — {d}."}[lang]
+    deliv = ", ".join(f"{w.get(k if k != 'sent' else 'delivered', k)}: {n}" for k, n in e["delivery"].items()) or "—"
+    items = [(w["started"], fmt_dt(e["started_at"], tz, lang)),
+             (w["ended"], fmt_dt(e["ended_at"], tz, lang) if e["ended_at"] else w["st_live" if e["status"] == "live" else "st_interrupted"]),
+             (w["span"], fmt_dur(e["span_s"], lang)), (w["status"], _status(e, lang)),
+             (w["review"], _review(e["review"], lang)), (w["notification"], deliv)]
+    if "employee" in e:
+        items.append((w["assigned"], e["employee"] or w["unassigned"]))
+    out["blocks"].append(_metrics(items))
+    out["chips"] = [W[lang]["tz"].format(tz=tz), w["cams"].format(c=e["camera"])]
+
+
+def simple(kind: str, text: str, **extra) -> dict:
+    return {"kind": kind, "headline": text, "blocks": [], "notes": [], "chips": [], "how": [], "limitations": [],
+            "evidence": {"incident_ids": [], "more": 0, "link": None}, **extra}

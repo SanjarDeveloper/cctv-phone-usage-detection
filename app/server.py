@@ -424,23 +424,34 @@ def _mask(chat: str) -> str:
 
 
 def _day(s: str | None, end=False):
+    """Local calendar day in the reporting timezone (not the container's UTC)."""
     if not s:
         return None
+    from app.analytics.periods import get_tz
+    tz = get_tz(((_core.cfg.get("reporting") or {}) if _core else {}).get("timezone", "Asia/Tashkent"))
     try:
-        t = datetime.strptime(s, "%Y-%m-%d").timestamp()
+        d = datetime.strptime(s, "%Y-%m-%d")
     except ValueError:
         raise HTTPException(400, "dates must be YYYY-MM-DD")
-    return t + 86400 if end else t
+    from datetime import timedelta
+    return (d.replace(tzinfo=tz) + (timedelta(days=1) if end else timedelta())).timestamp()
 
 
 @app.get("/api/incidents")
 def incidents(date_from: str | None = None, date_to: str | None = None, camera: str | None = None,
               review: str | None = None, delivery: str | None = None, status: str | None = None,
-              include_shadow: bool = False, offset: int = 0, limit: int = 50, p: Principal = Depends(reader)):
+              include_shadow: bool = False, ids: str | None = None, offset: int = 0, limit: int = 50,
+              p: Principal = Depends(reader)):
     judges = ("vlm", "yolo", "fpi_shadow") if include_shadow else ("vlm", "yolo")
+    id_list = None
+    if ids:
+        try:
+            id_list = [int(x) for x in ids.split(",") if x.strip()][:50]
+        except ValueError:
+            raise HTTPException(400, "ids must be comma-separated numbers")
     r = _core.store.search(since=_day(date_from), until=_day(date_to, True), camera=camera or None,
                            review=review or None, delivery=delivery or None, status=status or None,
-                           judges=judges, offset=max(0, offset), limit=max(1, min(limit, 100)))
+                           judges=judges, offset=max(0, offset), limit=max(1, min(limit, 100)), ids=id_list)
     for it in r["items"]:
         it["has_image"] = bool(it.pop("image_path", None))
         it.pop("feedback_by", None) if p.key else None
@@ -631,6 +642,42 @@ async def ws(sock: WebSocket):
         pass
     finally:
         hub.clients.discard(q)
+
+
+# ---------------------------------------------------------------- Assistant + people directory
+_assistant = None
+_identity = None
+
+
+def _assistant_obj():
+    """Built lazily from the running core (also works for the dev server and tests)."""
+    global _assistant
+    if _core is None:
+        return None
+    if _assistant is None or _assistant.core is not _core:
+        from pathlib import Path as _P
+        from app.chat.service import Assistant
+        main_db = _core.store.path
+        adb = (_core.cfg.get("assistant") or {}).get("db") or str(_P(main_db).with_name("assistant.db"))
+        a = Assistant(lambda: _core.cfg, main_db, adb,
+                      session_id=lambda: getattr(getattr(_core, "mgr", None), "session", None),
+                      get_cams=lambda: [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams])
+        a.core = _core
+        _assistant = a
+    return _assistant
+
+
+def _identity_obj():
+    global _identity
+    from app.analytics.identity import Identity
+    if _identity is None or _identity.path != _core.store.path:
+        _identity = Identity(_core.store.path)
+    return _identity
+
+
+from app.chat.routes import build_router  # noqa: E402
+app.include_router(build_router(viewer=viewer, writer=writer, get_assistant=_assistant_obj,
+                                get_identity=_identity_obj))
 
 
 def start(core, port: int):
