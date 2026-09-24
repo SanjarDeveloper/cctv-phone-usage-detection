@@ -21,6 +21,7 @@ video:
   det_interval: 0              # person detector on every processed frame
   pose_interval: 1             # pose every 2nd processed frame (5 fps); frames without pose = wrist "unknown"
   jitter_ms: 50                # RTSP jitter buffer; go2rtc is local over TCP
+  remote_stream_suffix: "_720"  # HTTPS/MSE fallback (phones on mobile data) plays go2rtc "<stream>_720"
   publish_annotated: false     # UI plays the raw go2rtc stream and draws boxes itself (no OSD/NVENC)
   width: 2304
   height: 1296
