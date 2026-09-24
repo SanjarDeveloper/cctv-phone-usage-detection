@@ -66,9 +66,12 @@ class Camera:
     def __init__(self, idx, cfg):
         self.idx, self.name, self.stream = idx, cfg["name"], cfg["stream"]
         self.out_stream, self.alerts = cfg["out_stream"], bool(cfg.get("alerts", True))
+        # vlm: false = video + boxes + YOLO only; this camera's people never use the shared VLM budget
+        self.vlm = bool(cfg.get("vlm", True))
         self.tracker: UsageTracker | None = None    # YOLO phone-near-wrist judge (hint + shadow/fallback)
         self.vtracker: UsageTracker | None = None   # VLM judge (drives alerts)
         self.open_events: dict[tuple, dict] = {}    # (judge, track_id) -> {id, started_at}; worker thread only
+        self.gate_seen: dict[int, float] = {}       # track_id -> last time FPI saw a phone on this person (VLM gate)
         self.boxes: dict[int, tuple] = {}           # track_id -> box in the current frame
         self.vlm_last: dict[int, tuple] = {}        # track_id -> (yes, t, answer)
         self.frames, self.fps, self._fps_t, self._fps_n = 0, 0.0, time.time(), 0
@@ -111,6 +114,7 @@ class App:
         # training data: crops the VLM judged + its verdict; labelled in the Configurator / via feedback
         self.samples = SampleStore(st["db"], self.cfg.get("samples", {}).get("dir", "data/samples"))
         self._last_kept: dict = {}          # (camera_idx, track_id) -> (t, verdict) of the last kept sample
+        self._sent_hint: dict = {}          # (camera_idx, track_id) -> YOLO/FPI rule reason when the crop was sent
         self.tg.on_feedback = self.on_feedback
         self._bench_pause = False          # live VLM checks pause while a bench run owns the VLM
         self._snap_req: dict | None = None  # /api/bench/snapshot: next frame of that camera -> bench items
@@ -376,6 +380,7 @@ class App:
         for a in self._answers[cam.idx]:
             tid = a.key[1]
             self.sched.result(a.key, a.verdict, now)
+            a.yolo_reason = self._sent_hint.pop(a.key, None)
             if a.verdict is None:
                 continue
             cam.vlm_last[tid] = (a.verdict, a.t, a.answer)
@@ -419,8 +424,17 @@ class App:
                 self._jobs.put_nowait((cam, None, rgba, boxes, None, now, "snapshot", False))
             except queue.Full:
                 snap["error"] = "busy"
-        if self.judge_mode == "vlm" and not self._bench_pause:
-            cands = [((cam.idx, int(om.object_id)), hc_by_id[int(om.object_id)].in_hand) for om, _ in judged]
+        if self.judge_mode == "vlm" and not self._bench_pause and cam.vlm:
+            # gate: the VLM only checks people where FPI sees a phone (held 2 s against flicker).
+            # 415 labelled crops: false "yes" 318 -> 65 with this gate + the hands+screen prompt
+            gate = self.cfg["judge"].get("gate", "fpi_phone")
+            for om, _ in judged:
+                hc = hc_by_id[int(om.object_id)]
+                if (hc.in_hand if gate == "fpi_hand" else hc.reason != "no_phone"):
+                    cam.gate_seen[int(om.object_id)] = now
+            hold = self.cfg["judge"].get("gate_hold_s", 2.0)
+            cands = [((cam.idx, int(om.object_id)), hc_by_id[int(om.object_id)].in_hand) for om, _ in judged
+                     if gate == "off" or now - cam.gate_seen.get(int(om.object_id), -1e9) <= hold]
             picked = self.sched.pick(cands, now, self.vlm.free_slots())
             if tr_:
                 # trace: send EVERY judged person in this frame, so the whole path is visible
@@ -437,11 +451,13 @@ class App:
                 ok = jpg and (self.vlm.submit(key, jpg, now) if not tr_ else self._submit_force(key, jpg, now))
                 if ok:
                     self.sched.sent(key, now)
+                    self._sent_hint[key] = hc_by_id[key[1]].reason if key[1] in hc_by_id else None
             if tr_:
                 tr_["state"] = "waiting"
             if cam.frames % 200 == 0:
                 self.sched.prune(now)
                 cam.vlm_last = {t: v for t, v in cam.vlm_last.items() if now - v[1] < 30}
+                cam.gate_seen = {t: v for t, v in cam.gate_seen.items() if now - v < 30}
 
         # ---- drawing + UI
         active = cam.vtracker if vlm_judge else cam.tracker
@@ -540,7 +556,8 @@ class App:
         if judge == "sample":                          # tr is the VLM Answer
             j = self.cfg["judge"]
             self.samples.add(tr.t, cam.name, tr.key[1], tr.verdict, tr.answer, tr.ms,
-                             j["prompt"], j["crop_margin"], j["crop_max"], tr.jpeg)
+                             j["prompt"], j["crop_margin"], j["crop_max"], tr.jpeg,
+                             yolo_reason=getattr(tr, "yolo_reason", None))
             return
         if judge == "snapshot":                        # bench snapshot: person_box holds the list of boxes
             n = self.bench.add_snapshot(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR), person_box, cam.name)

@@ -10,13 +10,15 @@ import copy
 import json
 from pathlib import Path
 
-DEFAULT_PROMPT = "Is this person using a mobile phone right now? Answer with one word: yes, no, or unknown."
+DEFAULT_PROMPT = "Is the person holding a mobile phone in their hand AND looking at its screen? Answer yes or no."
 
 # group, key path, label, type, extra, live, help
 SCHEMA = [
     # ---- VLM judge
     ("VLM judge", "judge.mode", "Who decides", "select", {"options": ["vlm", "yolo"]}, True,
      "vlm = moondream2 answers drive alerts; yolo = phone-near-wrist rule"),
+    ("VLM judge", "judge.gate", "Ask the VLM only when", "select", {"options": ["fpi_phone", "fpi_hand", "off"]}, True,
+     "fpi_phone = FPI sees a phone on the person (recommended); fpi_hand = phone near a wrist; off = ask about everyone"),
     ("VLM judge", "judge.prompt", "Question sent to the VLM", "text", {}, True,
      "Answers starting with yes / no / unknown are understood; activity answers containing 'phone' count as yes"),
     ("VLM judge", "judge.max_tokens", "Max answer tokens", "int", {"min": 1, "max": 32}, True,

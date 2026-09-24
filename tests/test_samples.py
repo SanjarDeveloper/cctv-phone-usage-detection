@@ -53,3 +53,18 @@ def test_queue_order_purge_and_export(tmp_path):
     assert "manifest.csv" in names and any(n.startswith("yes/") for n in names) and any(n.startswith("no/") for n in names)
     s = st.stats()
     assert s["total"] == 2 and s["vlm_agreement"] == 1.0
+
+
+def test_judge_comparison_on_same_crops(tmp_path):
+    from app.samples import compare_judges
+    rows = [{"verdict": "yes", "yolo_reason": "phone_in_hand", "label": "yes"},
+            {"verdict": "yes", "yolo_reason": "no_phone", "label": "no"},
+            {"verdict": "yes", "yolo_reason": "phone_far", "label": "no"},
+            {"verdict": "no", "yolo_reason": "phone_in_hand", "label": "yes"}]
+    c = compare_judges(rows)
+    assert c["n"] == 4
+    assert c["vlm"]["fp"] == 2 and c["vlm"]["fn"] == 1
+    assert c["fpi_rule"]["fp"] == 0 and c["fpi_rule"]["fn"] == 0 and c["fpi_rule"]["accuracy"] == 1.0
+    st = SampleStore(str(tmp_path / "d.sqlite"), str(tmp_path / "s"))
+    sid = st.add(1, "office2", 1, "yes", "yes", 1.0, "q", 0.5, 378, b"x", yolo_reason="phone_in_hand")
+    assert st.get(sid)["yolo_reason"] == "phone_in_hand"

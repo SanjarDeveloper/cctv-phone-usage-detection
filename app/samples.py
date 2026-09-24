@@ -47,6 +47,22 @@ def feedback_labels(kind: str):
     return None, ()
 
 
+def compare_judges(rows: list) -> dict:
+    """VLM vs the YOLO/FPI phone-near-wrist rule on the SAME labelled crops."""
+    def m(pred):
+        tp = sum(1 for r in rows if pred(r) and r["label"] == "yes")
+        fp = sum(1 for r in rows if pred(r) and r["label"] == "no")
+        fn = sum(1 for r in rows if not pred(r) and r["label"] == "yes")
+        tn = len(rows) - tp - fp - fn
+        return {"accuracy": round((tp + tn) / len(rows), 3) if rows else None,
+                "precision": round(tp / (tp + fp), 3) if tp + fp else None,
+                "recall": round(tp / (tp + fn), 3) if tp + fn else None, "fp": fp, "fn": fn}
+    return {"n": len(rows),
+            "vlm": m(lambda r: r["verdict"] == "yes"),
+            "fpi_rule": m(lambda r: r["yolo_reason"] == "phone_in_hand"),
+            "both": m(lambda r: r["verdict"] == "yes" and r["yolo_reason"] == "phone_in_hand")}
+
+
 class SampleStore:
     def __init__(self, db_path: str, root: str):
         self.root = Path(root)
@@ -66,10 +82,14 @@ class SampleStore:
         CREATE INDEX IF NOT EXISTS ix_samples_track ON samples(camera, track_id, t);
         CREATE INDEX IF NOT EXISTS ix_samples_label ON samples(label, verdict);
         """)
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(samples)")]
+        if "yolo_reason" not in cols:       # the YOLO/FPI rule's opinion on the same moment (shadow comparison)
+            self.db.execute("ALTER TABLE samples ADD COLUMN yolo_reason TEXT")
         self.db.commit()
 
     # ------------------------------------------------------------------ write
-    def add(self, t, camera, track_id, verdict, answer, ms, prompt, margin, size, jpeg: bytes) -> int:
+    def add(self, t, camera, track_id, verdict, answer, ms, prompt, margin, size, jpeg: bytes,
+            yolo_reason: str | None = None) -> int:
         day = datetime.fromtimestamp(t).strftime("%Y-%m-%d")
         d = self.root / day
         d.mkdir(exist_ok=True)
@@ -77,9 +97,9 @@ class SampleStore:
         path.write_bytes(jpeg)
         with self._lock:
             cur = self.db.execute(
-                "INSERT INTO samples(t, day, camera, track_id, verdict, answer, ms, prompt, margin, size, path, bytes)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (t, day, camera, track_id, verdict, answer, ms, prompt, margin, size, str(path), len(jpeg)))
+                "INSERT INTO samples(t, day, camera, track_id, verdict, answer, ms, prompt, margin, size, path, bytes,"
+                " yolo_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (t, day, camera, track_id, verdict, answer, ms, prompt, margin, size, str(path), len(jpeg), yolo_reason))
             self.db.commit()
             return cur.lastrowid
 
@@ -141,12 +161,16 @@ class SampleStore:
                                    "GROUP BY day ORDER BY day DESC LIMIT 14").fetchall()
             agree = self.db.execute("SELECT SUM((verdict='yes')=(label='yes')) ok, COUNT(*) n FROM samples "
                                     "WHERE label IN ('yes','no')").fetchone()
+            # same labelled crops, both judges (only crops recorded after the FPI switch carry yolo_reason)
+            cmp_rows = self.db.execute("SELECT verdict, yolo_reason, label FROM samples "
+                                       "WHERE label IN ('yes','no') AND yolo_reason IS NOT NULL").fetchall()
         return {"total": tot["n"], "mb": round(tot["b"] / 1e6, 1),
                 "by_verdict": {r["verdict"]: r["n"] for r in by_v},
                 "by_label": [{"label": r["l"], "source": r["s"], "n": r["n"]} for r in by_l],
                 "days": [{"day": r["day"], "n": r["n"], "labelled": r["lab"]} for r in days],
                 "vlm_agreement": round(agree["ok"] / agree["n"], 3) if agree["n"] else None,
-                "vlm_agreement_n": agree["n"]}
+                "vlm_agreement_n": agree["n"],
+                "judges": compare_judges([dict(r) for r in cmp_rows])}
 
     # ------------------------------------------------------------------ housekeeping / export
     def purge(self, max_gb: float, keep_days: int) -> int:

@@ -324,7 +324,11 @@ async function loadStats() {
     VLM said: ${Object.entries(s.by_verdict).map(([k, v]) => `${k} ${v}`).join(' · ') || '–'}<br>
     VLM agrees with your labels: <b style="color:var(--text)">${s.vlm_agreement == null ? '–' : Math.round(s.vlm_agreement * 100) + '%'}</b>
     (${s.vlm_agreement_n} labelled)<br>
-    Per day (split train/test BY DAY): ${s.days.map(d => `${d.day.slice(5)}: ${d.labelled}/${d.n}`).join(' · ') || '–'}`;
+    Per day (split train/test BY DAY): ${s.days.map(d => `${d.day.slice(5)}: ${d.labelled}/${d.n}`).join(' · ') || '–'}
+    ${s.judges && s.judges.n ? `<table style="margin-top:10px"><tr><th>Judge (same ${s.judges.n} labelled crops)</th><th>Accuracy</th><th>Precision</th><th>Recall</th><th>False alarms</th><th>Missed</th></tr>
+      ${[['VLM moondream2', s.judges.vlm], ['FPI detector + wrist rule', s.judges.fpi_rule], ['Both agree', s.judges.both]].map(([n, m]) =>
+        `<tr><td>${n}</td><td class="pct">${pct(m.accuracy)}</td><td>${pct(m.precision)}</td><td>${pct(m.recall)}</td><td style="color:var(--bad)">${m.fp}</td><td style="color:var(--warn)">${m.fn}</td></tr>`).join('')}</table>`
+      : '<br><i>Judge comparison appears once crops collected after the FPI switch are labelled.</i>'}`;
 }
 async function loadQueue(reset) {
   if (reset) { Q = []; QOFF = 0; QI = 0; }

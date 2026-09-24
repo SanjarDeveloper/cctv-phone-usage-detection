@@ -240,7 +240,7 @@ def config():
     return {"go2rtc_port": g.get("public_port", 1984),
             # without the annotated re-encode the UI plays the camera's own stream and draws boxes itself
             "overlay": not _core.cfg["video"].get("publish_annotated", True),
-            "cameras": [{"name": c.name, "raw": c.stream, "alerts": c.alerts,
+            "cameras": [{"name": c.name, "raw": c.stream, "alerts": c.alerts, "vlm": c.vlm,
                          "stream": c.out_stream if _core.cfg["video"].get("publish_annotated", True) else c.stream}
                         for c in _core.cams],
             "usage_seconds": _core.cfg["rules"]["usage_seconds"],
