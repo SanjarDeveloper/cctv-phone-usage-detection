@@ -20,7 +20,10 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-LABELS = ("yes", "no", "skip")          # skip = unclear even to a human: excluded from training
+LABELS = ("yes", "no", "skip")
+# yolo_reason = the detector's opinion when the crop was taken ("phone_in_hand" before the association
+# rewrite, "phone_near_wrist" after it)
+NEAR_WRIST = ("phone_in_hand", "phone_near_wrist")          # skip = unclear even to a human: excluded from training
 
 
 def should_keep(verdict: str, now: float, last: tuple | None, min_interval_s: float,
@@ -59,8 +62,8 @@ def compare_judges(rows: list) -> dict:
                 "recall": round(tp / (tp + fn), 3) if tp + fn else None, "fp": fp, "fn": fn}
     return {"n": len(rows),
             "vlm": m(lambda r: r["verdict"] == "yes"),
-            "fpi_rule": m(lambda r: r["yolo_reason"] == "phone_in_hand"),
-            "both": m(lambda r: r["verdict"] == "yes" and r["yolo_reason"] == "phone_in_hand")}
+            "fpi_rule": m(lambda r: r["yolo_reason"] in NEAR_WRIST),
+            "both": m(lambda r: r["verdict"] == "yes" and r["yolo_reason"] in NEAR_WRIST)}
 
 
 class SampleStore:

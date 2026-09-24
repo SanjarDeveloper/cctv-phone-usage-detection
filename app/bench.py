@@ -14,7 +14,6 @@ import uuid
 from pathlib import Path
 
 import cv2
-import httpx
 
 
 def crop_person(img, box, margin: float, size: int):
@@ -62,13 +61,16 @@ def metrics(results: dict, items: list) -> dict:
 
 
 class Bench:
-    def __init__(self, root: str, vlm_url: str):
+    def __init__(self, root: str, check):
+        """check(jpeg, prompt, max_tokens) -> vlm-service JSON. Production passes Verifier.bench, which
+        runs bench requests at the LOWEST priority on the shared dispatcher: a bench run never pauses
+        live verification (it just takes longer while people are being checked)."""
         self.root = Path(root)
         (self.root / "frames").mkdir(parents=True, exist_ok=True)
         self.items_path, self.runs_path = self.root / "items.json", self.root / "runs.json"
         self.items: list = json.loads(self.items_path.read_text()) if self.items_path.exists() else []
         self.runs: list = json.loads(self.runs_path.read_text()) if self.runs_path.exists() else []
-        self.url = vlm_url.rstrip("/")
+        self.check = check
         self.lock = threading.Lock()
         self.status = {"running": False, "run": None, "done": 0, "total": 0, "error": ""}
         self._cache: dict = {}
@@ -116,29 +118,29 @@ class Bench:
         return cv2.imencode(".jpg", c, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes() if c is not None else None
 
     # ---------------------------------------------------------------- runs
-    def start_run(self, variant: dict, on_start=None, on_end=None) -> str:
+    def start_run(self, variant: dict) -> str:
         if self.status["running"]:
             raise RuntimeError("a run is already in progress")
         run = {"id": uuid.uuid4().hex[:8], "t": time.time(), "variant": variant, "results": {}}
         self.status = {"running": True, "run": run["id"], "done": 0, "total": len(self.items), "error": ""}
-        threading.Thread(target=self._run, args=(run, on_start, on_end), daemon=True, name="bench").start()
+        threading.Thread(target=self._run, args=(run,), daemon=True, name="bench").start()
         return run["id"]
 
-    def _run(self, run, on_start, on_end):
+    def _run(self, run):
+        from app.vlm import parse_answer
         v = run["variant"]
-        if on_start:
-            on_start()
+        fmt = v.get("answer_format", "categories")
         try:
-            with httpx.Client(timeout=30) as c:
-                for it in list(self.items):
-                    jpg = self.item_jpeg(it["id"], v["margin"], v["size"])
-                    if jpg is None:
-                        continue
-                    r = c.post(f"{self.url}/check", content=jpg,
-                               headers={"X-Question": v["prompt"], "X-Max-Tokens": str(v["max_tokens"])}).json()
-                    run["results"][it["id"]] = {"verdict": r.get("verdict", "unknown"), "answer": r.get("answer", ""),
-                                                "ms": r.get("ms", 0)}
-                    self.status["done"] += 1
+            for it in list(self.items):
+                jpg = self.item_jpeg(it["id"], v["margin"], v["size"])
+                if jpg is None:
+                    continue
+                r = self.check(jpg, v["prompt"], v["max_tokens"])
+                label, kind = parse_answer(r.get("answer", ""), fmt)
+                verdict = {"pos": "yes", "neg": "no", "unk": "unknown"}[kind]
+                run["results"][it["id"]] = {"verdict": verdict, "label": label, "answer": r.get("answer", ""),
+                                            "ms": r.get("ms", 0)}
+                self.status["done"] += 1
             with self.lock:
                 self.runs.append(run)
                 self._save()
@@ -146,8 +148,6 @@ class Bench:
             self.status["error"] = repr(e)[:200]
         finally:
             self.status["running"] = False
-            if on_end:
-                on_end()
 
     def delete_run(self, run_id: str):
         with self.lock:

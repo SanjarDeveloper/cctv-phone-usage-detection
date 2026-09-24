@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
+import secrets
 import threading
 import time
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, Response
 import uvicorn
 
@@ -40,6 +43,25 @@ app = FastAPI(title="PhoneWatch-DS")
 _core = None
 
 
+def _admin_token() -> str:
+    """PW_ADMIN_TOKEN, else a random token generated once into data/admin_token (mode 600).
+    Viewing (dashboard, video, events, health) never needs it; changing things does."""
+    t = os.environ.get("PW_ADMIN_TOKEN", "").strip()
+    if t:
+        return t
+    p = Path("data/admin_token")
+    if not p.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(secrets.token_urlsafe(18))
+        os.chmod(p, 0o600)
+    return p.read_text().strip()
+
+
+def admin(x_admin_token: str = Header("")):
+    if not hmac.compare_digest(x_admin_token.encode(), _admin_token().encode()):
+        raise HTTPException(401, "admin token required")
+
+
 @app.on_event("startup")
 async def _startup():
     hub.loop = asyncio.get_running_loop()
@@ -61,7 +83,7 @@ def get_settings():
     return {"fields": _core.settings.describe(_core.cfg)}
 
 
-@app.put("/api/settings")
+@app.put("/api/settings", dependencies=[Depends(admin)])
 def put_settings(changes: dict = Body(...)):
     try:
         return _core.update_settings(changes)
@@ -69,7 +91,7 @@ def put_settings(changes: dict = Body(...)):
         raise HTTPException(400, str(e))
 
 
-@app.post("/api/settings/reset")
+@app.post("/api/settings/reset", dependencies=[Depends(admin)])
 def reset_settings(keys: list | None = Body(None)):
     _core.settings.reset(keys)
     _core.cfg = _core.settings.merged()
@@ -77,7 +99,7 @@ def reset_settings(keys: list | None = Body(None)):
     return {"ok": True}
 
 
-@app.post("/api/restart")
+@app.post("/api/restart", dependencies=[Depends(admin)])
 def restart():
     """Pipeline-level settings need a restart: exit, docker's restart policy brings us back (~20 s)."""
     from gi.repository import GLib
@@ -99,19 +121,19 @@ def bench_image(item_id: str, margin: float = 0.5, size: int = 378):
     return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
 
 
-@app.put("/api/bench/items/{item_id}")
+@app.put("/api/bench/items/{item_id}", dependencies=[Depends(admin)])
 def bench_label(item_id: str, body: dict = Body(...)):
     _core.bench.label(item_id, body.get("label"))
     return {"ok": True}
 
 
-@app.delete("/api/bench/items/{item_id}")
+@app.delete("/api/bench/items/{item_id}", dependencies=[Depends(admin)])
 def bench_delete(item_id: str):
     _core.bench.delete_item(item_id)
     return {"ok": True}
 
 
-@app.post("/api/bench/snapshot")
+@app.post("/api/bench/snapshot", dependencies=[Depends(admin)])
 async def bench_snapshot(camera: str = ""):
     cam = camera or _core.cams[0].name
     _core._snap_req = req = {"camera": cam}
@@ -125,22 +147,18 @@ async def bench_snapshot(camera: str = ""):
     return {"added": req["added"]}
 
 
-@app.post("/api/bench/run")
+@app.post("/api/bench/run", dependencies=[Depends(admin)])
 def bench_run(variant: dict = Body(...)):
+    """Runs at the lowest priority on the shared verifier: production verification is never paused."""
     try:
         v = {"name": str(variant.get("name") or "variant"), "prompt": str(variant["prompt"]).strip(),
-             "max_tokens": int(variant.get("max_tokens", 4)), "margin": float(variant["margin"]),
-             "size": int(variant["size"])}
+             "max_tokens": int(variant.get("max_tokens", 6)), "margin": float(variant["margin"]),
+             "size": int(variant["size"]),
+             "answer_format": str(variant.get("answer_format") or _core.cfg["judge"].get("answer_format", "categories"))}
     except (KeyError, ValueError) as e:
         raise HTTPException(400, f"bad variant: {e}")
-
-    def pause():
-        _core._bench_pause = True
-
-    def resume():
-        _core._bench_pause = False
     try:
-        rid = _core.bench.start_run(v, pause, resume)
+        rid = _core.bench.start_run(v)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"run": rid}
@@ -156,20 +174,21 @@ def bench_runs():
     return _core.bench.runs_with_metrics()
 
 
-@app.delete("/api/bench/runs/{run_id}")
+@app.delete("/api/bench/runs/{run_id}", dependencies=[Depends(admin)])
 def bench_run_delete(run_id: str):
     _core.bench.delete_run(run_id)
     return {"ok": True}
 
 
-@app.post("/api/bench/runs/{run_id}/apply")
+@app.post("/api/bench/runs/{run_id}/apply", dependencies=[Depends(admin)])
 def bench_apply(run_id: str):
     r = next((r for r in _core.bench.runs if r["id"] == run_id), None)
     if not r:
         raise HTTPException(404)
     v = r["variant"]
     return _core.update_settings({"judge.prompt": v["prompt"], "judge.max_tokens": v["max_tokens"],
-                                  "judge.crop_margin": v["margin"], "judge.crop_max": v["size"]})
+                                  "judge.crop_margin": v["margin"], "judge.crop_max": v["size"],
+                                  "judge.answer_format": v.get("answer_format", "categories")})
 
 
 # ---------------------------------------------------------------- training data (label queue)
@@ -194,7 +213,7 @@ def sample_image(sid: int):
     return FileResponse(s["path"], media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
 
 
-@app.put("/api/samples/{sid}")
+@app.put("/api/samples/{sid}", dependencies=[Depends(admin)])
 def sample_label(sid: int, body: dict = Body(...)):
     try:
         _core.samples.label(sid, body.get("label"), "manual")
@@ -203,13 +222,13 @@ def sample_label(sid: int, body: dict = Body(...)):
     return {"ok": True}
 
 
-@app.post("/api/samples/export")
+@app.post("/api/samples/export", dependencies=[Depends(admin)])
 def samples_export():
     p = _core.samples.export("data/exports")
     return {"file": p.name, "mb": round(p.stat().st_size / 1e6, 1)}
 
 
-@app.get("/api/samples/export/{name}")
+@app.get("/api/samples/export/{name}", dependencies=[Depends(admin)])
 def samples_export_file(name: str):
     p = Path("data/exports") / Path(name).name          # no path traversal
     if not p.exists():
@@ -243,8 +262,11 @@ def config():
             "cameras": [{"name": c.name, "raw": c.stream, "alerts": c.alerts, "vlm": c.vlm,
                          "stream": c.out_stream if _core.cfg["video"].get("publish_annotated", True) else c.stream}
                         for c in _core.cams],
-            "usage_seconds": _core.cfg["rules"]["usage_seconds"],
-            "judge": _core.judge_mode}
+            "usage_seconds": _core.cfg["episode"]["usage_s"],
+            "judge": _core.judge_mode,
+            # boxes older than this are not drawn; delay lets the overlay wait for the (later) video
+            "overlay_max_age_s": _core.cfg.get("ui", {}).get("overlay_max_age_s", 1.0),
+            "overlay_delay_ms": _core.cfg.get("ui", {}).get("overlay_delay_ms", 0)}
 
 
 @app.get("/api/events")
@@ -256,28 +278,6 @@ def events(limit: int = 50, judge: str | None = None):
 def stats(hours: float = 24, judge: str | None = None):
     # default: count only the judge that sends alerts, so shadow episodes don't double the numbers
     return _core.store.stats(time.time() - hours * 3600, judge or _core.judge_mode)
-
-
-@app.get("/api/trace")
-async def trace(camera: str = "office2", timeout: float = 8.0):
-    """Arm a trace, wait for the next frame with people to go through every stage, return the timings."""
-    _core.trace = {"state": "armed", "camera": camera, "t_armed": time.time()}
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if _core.trace.get("state") == "done":
-            break
-        await asyncio.sleep(0.05)
-    out = dict(_core.trace)
-    _core.trace = None
-    return out
-
-
-@app.get("/api/trace/crop/{tid}")
-def trace_crop(tid: int):
-    p = Path(f"data/trace/crop_{tid}.jpg")
-    if not p.exists():
-        raise HTTPException(404)
-    return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/events/{eid}/image")

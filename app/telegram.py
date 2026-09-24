@@ -100,7 +100,9 @@ class Telegram:
         self.store = store
         self.max_per_hour, self.max_attempts = max_per_hour, max_attempts
         self.per_chat_gap_s, self.alert_expire_s = per_chat_gap_s, alert_expire_s
-        self.api = f"https://api.telegram.org/bot{self.token}"
+        # TELEGRAM_API_BASE: tests point this at a local mock server (never set in production)
+        base = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+        self.api = f"{base}/bot{self.token}"
         # separate clients: a shared one made alerts wait behind the 30 s long-poll (measured 16 s delay)
         self.client = httpx.Client(timeout=httpx.Timeout(15.0, connect=5.0))
         self.poll_client = httpx.Client(timeout=httpx.Timeout(15.0, read=40.0))

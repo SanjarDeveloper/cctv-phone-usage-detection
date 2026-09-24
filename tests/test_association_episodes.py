@@ -183,3 +183,13 @@ def test_episode_ids_are_stable_and_independent_of_tracker_ids():
     k = m.sighting(0, 42, (0, 0, 10, 10), 0.0)
     m.observe(k, POS, 0.0)
     assert m.episode_of(k).id.startswith("abc-") and "42" not in m.episode_of(k).id.split("-")[1:]
+
+
+def test_verifier_outage_never_produces_confirmed_alerts_from_the_detector():
+    from app.episodes import alert_policy
+    assert alert_policy("vlm", "vlm", True) == (True, True)
+    assert alert_policy("fpi", "vlm", True) == (False, False)              # shadow
+    assert alert_policy("fpi", "vlm", False, "hold") == (False, False)     # outage + hold: nobody alerts
+    assert alert_policy("fpi", "vlm", False, "unverified") == (True, False)  # labelled UNVERIFIED
+    assert alert_policy("fpi", "yolo", True) == (True, False)
+    assert alert_policy("vlm", "yolo", True)[0] is False                   # vlm answers never alert in yolo mode

@@ -290,3 +290,19 @@ class EpisodeManager:
             self.stats["handovers"] += 1
             out.append(Transition("handover", ep, old_key=old_key))
         return out
+
+
+def alert_policy(source: str, judge_mode: str, verifier_ok: bool, outage_policy: str = "hold") -> tuple[bool, bool]:
+    """Who may send an alert. -> (authoritative, verified).
+
+    source "vlm": verifier answers; "fpi": the detector rule.
+      judge_mode "vlm":  the verifier is authoritative. While it is DOWN, the detector rule alerts
+                         only with outage_policy "unverified", and those alerts are verified=False
+                         (labelled UNVERIFIED everywhere). "hold" = nobody alerts.
+      judge_mode "yolo": the detector rule is authoritative (verified=False: no verifier involved).
+    """
+    if source == "vlm":
+        return judge_mode == "vlm", True
+    if judge_mode == "yolo":
+        return True, False
+    return (not verifier_ok and outage_policy == "unverified"), False

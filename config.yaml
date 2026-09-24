@@ -17,7 +17,9 @@ cameras:
     enabled: true
 
 video:
-  drop_frame_interval: 10      # decoder keeps every 10th frame: 20 fps camera -> 2 fps detection
+  drop_frame_interval: 2       # decoder keeps every 2nd frame: 20 fps camera -> 10 fps tracking + overlay
+  det_interval: 0              # person detector on every processed frame
+  pose_interval: 1             # pose every 2nd processed frame (5 fps); frames without pose = wrist "unknown"
   jitter_ms: 50                # RTSP jitter buffer; go2rtc is local over TCP
   publish_annotated: false     # UI plays the raw go2rtc stream and draws boxes itself (no OSD/NVENC)
   width: 2304
@@ -35,17 +37,34 @@ pose:
   kp_conf: 0.30
 
 rules:
-  max_wrist_dist_sw: 1.2       # phone must be within 1.2 shoulder-widths of a wrist
-  usage_seconds: 3.0           # continuous phone-in-hand before it counts as USAGE (alert)
-  window_s: 1.0                # smoothing window
-  on_ratio: 0.5                # >=50% of frames in the window must be positive
-  gap_s: 1.5                   # short occlusions under this don't reset the 3 s clock
-  end_s: 6.0                   # no evidence for this long -> episode over (next one alerts again); shorter splits one use into several alerts
-  handover_s: 2.0              # new track id where an active one vanished <2 s ago = same person
+  max_wrist_dist_sw: 1.2       # phone "near a wrist" = within 1.2 shoulder widths (supporting evidence only)
   min_person_area: 0.004       # fraction of frame; ignore tiny far-away people
 
+# The ONE episode rule (app/episodes.py has the exact semantics). Times are monotonic seconds at crop capture.
+episode:
+  usage_s: 3.0                 # alert once >= 3 s of verified-positive time has been credited
+  pos_ttl_s: 1.2               # a positive answer credits the time until the next answer, at most 1.2 s
+  pause_max_s: 2.5             # no positive for 2.5 s (unknowns / no answers) -> candidate starts over
+  neg_reset_n: 2               # 2 negatives in a row -> candidate starts over
+  neg_penalty_s: 0.5           # each negative removes 0.5 s of build-up (yes/no/yes/no never alerts)
+  end_s: 6.0                   # an alerted episode ends 6 s after the last positive; shorter pauses = same episode
+  track_lost_s: 1.0            # a person unseen for 1 s is "lost"
+  handover_s: 2.0              # ...and may hand the episode to ONE new, never co-visible, overlapping track within 2 s
+  handover_iou: 0.3
+  forget_s: 10.0               # a tracker id unseen for 10 s is a new person (generation) when it reappears
+
+# the detector rule (shadow, or the judge in judge.mode "yolo") sees evidence every frame
+detector_rule:
+  neg_reset_n: 6
+  neg_penalty_s: 0.1
+
+watchdog:
+  first_frame_s: 60            # a camera without a first frame after 60 s gets its source restarted
+  stall_s: 20                  # ...or when it stops delivering frames for 20 s
+  max_source_restarts: 2       # then the process exits and docker restarts everything
+
 alerting:
-  max_alerts_per_hour: 60      # safety cap only; every episode alerts otherwise
+  max_alerts_per_hour: 60      # overload threshold: beyond it alerts are stored as "suppressed" + one notice/hour
   send_end_message: true
   telegram_enabled: true
 
@@ -66,20 +85,25 @@ api:
   port: 8020
 
 judge:                         # who decides "using a phone"
-  mode: "vlm"                  # "vlm" = moondream2 answers drive alerts (YOLO+pose logged as shadow, and
-                               #  takes over automatically if vlm-service is down); "yolo" = old behaviour
+  mode: "vlm"                  # "vlm" = verifier answers drive alerts (detector rule = shadow); "yolo" = detector rule
+  outage_policy: "hold"        # verifier down: "hold" = no alerts (health shows it) | "unverified" = labelled detector alerts
   url: "http://127.0.0.1:8765" # vlm-service (moondream2 on Photon/kestrel, systemd user unit on the host)
-  max_inflight: 1              # one request at a time: no queueing, answers never mix people
-  cold_s: 1.0                  # every person is checked once per second (1 fps per person)
-  hot_s: 1.0                   # same for people with a phone hint / recent "yes" (they only go first)
-  crop_margin: 0.50            # person box +50% each side: more context, fewer false "yes" (40-person test)
-  crop_max: 756                # crops scaled to this long side (small people enlarged); judged most accurate
-  gate: "fpi_phone"            # VLM only checks people where FPI sees a phone (415 labels: false yes 318 -> 65)
-  gate_hold_s: 2.0             # keep checking 2 s after FPI last saw the phone (detector flicker)
-  window_s: 2.0                # smoothing over answers (they arrive 0.6-2 s apart, not per frame)
-  on_ratio: 0.5
-  gap_s: 2.5                   # one "no" between "yes" answers does not reset the clock (answers ~1 s apart)
+  # moondream2 does NOT follow a 4-label format (374 labelled crops: it answered phone_call/screen_use for
+  # 184 of 187 no-phone crops); strict yes/no is what it reliably supports (precision 0.80, recall 0.95)
   prompt: "Is the person holding a mobile phone in their hand AND looking at its screen? Answer yes or no."
+  answer_format: "yesno"       # strict: the whole answer must be "yes" or "no", anything else = uncertain
   max_tokens: 4
+  crop_margin: 0.5             # person box +50% per side (evaluated; see README)
+  crop_max: 756
+  mark_target: false
+  max_inflight: 1              # measured: vlm-service runs one request at a time
+  confirm_s: 0.4               # candidates: re-check every 0.4 s (< pos_ttl_s, so credit can accrue)
+  new_s: 0.0                   # a newly attributed phone: check immediately
+  far_s: 1.5                   # phone attributed but wrists far from it (desk phone?)
+  discovery_s: 6.0             # nobody left out: people without a detected phone every 6 s
+  reserve_every: 3             # every 3rd request goes to the oldest non-candidate job
+  max_pending: 16
+  max_crop_age_s: 1.0          # never send a crop older than this
+  max_result_age_s: 3.0        # never apply an answer about a moment older than this
 # Everything above can also be changed live in the web UI (/settings); UI changes are stored in
 # data/settings.json and override this file.

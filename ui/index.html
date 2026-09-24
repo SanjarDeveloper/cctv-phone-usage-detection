@@ -23,6 +23,9 @@ header{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
 .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(34,197,94,.18)}
 .dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(239,68,68,.2)}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(245,181,11,.2)}
+.badge.warn{background:rgba(245,181,11,.15);color:var(--warn)}
+#outage{display:none;grid-column:1/-1;background:rgba(239,68,68,.12);border:1px solid var(--bad);color:#fecaca;border-radius:var(--radius);padding:10px 14px;font-weight:600}
 #clock{font-family:var(--mono);color:var(--text)}
 main{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;padding:18px 22px}
 .stats{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
@@ -89,14 +92,17 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
 <header>
   <div class="brand"><div class="logo">📵</div><div>PhoneWatch Live<small>DEEPSTREAM · REAL-TIME PHONE-USAGE DETECTION</small></div></div>
   <div class="spacer"></div>
-  <span class="chip"><span class="dot" id="d-pipe"></span><span id="t-pipe">Pipeline</span></span>
-  <span class="chip" title="who decides 'using a phone'"><span class="dot" id="d-vlm"></span><span id="t-vlm">Judge</span></span>
-  <span class="chip"><span class="dot" id="d-tg"></span><span id="t-tg">Telegram</span></span>
+  <span class="chip" title="camera frames arriving"><span class="dot" id="d-video"></span><span id="t-video">Video</span></span>
+  <span class="chip" title="person / phone / pose models"><span class="dot" id="d-det"></span><span id="t-det">Detection</span></span>
+  <span class="chip" title="VLM verifier - decides 'using a phone'"><span class="dot" id="d-vlm"></span><span id="t-vlm">Verification</span></span>
+  <span class="chip" title="episode manager"><span class="dot" id="d-ep"></span><span id="t-ep">Episodes</span></span>
+  <span class="chip" title="Telegram outbox"><span class="dot" id="d-tg"></span><span id="t-tg">Telegram</span></span>
   <span class="chip"><span class="dot" id="d-ws"></span>Live link</span>
   <span class="chip" id="clock">--:--:--</span>
   <a class="chip" href="/settings" style="color:var(--text);text-decoration:none">⚙️ Configurator</a>
 </header>
 <main>
+  <div id="outage"></div>
   <section class="stats">
     <div class="stat" id="s-active"><div class="k">Using phone now</div><div class="v" id="v-active">0</div><div class="s">people &gt; <span id="v-rule">3</span>s continuous</div></div>
     <div class="stat"><div class="k">Incidents · 24h</div><div class="v" id="v-events">–</div><div class="s" id="v-percam">&nbsp;</div></div>
@@ -107,7 +113,7 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
   <aside class="side">
     <div class="card"><h3>Right now <span id="now-count"></span></h3><div id="now"><div class="now-empty">Nobody is holding a phone.</div></div></div>
     <div class="card"><h3>Incidents <span id="feed-count"></span></h3><div id="feed"></div>
-      <div class="legend"><span><i style="background:#8c9eb3"></i>person</span><span><i style="background:#ffb81a"></i>phone in hand</span><span><i style="background:#f2263a"></i>phone use &gt; 3s</span><span><i style="background:#33bfff"></i>phone</span></div>
+      <div class="legend"><span><i style="background:#8c9eb3"></i>person</span><span><i style="background:#ffb81a"></i>candidate (verifying)</span><span><i style="background:#f2263a"></i>confirmed phone use</span></div>
     </div>
   </aside>
 </main>
@@ -120,6 +126,7 @@ button{background:var(--panel2);color:var(--text);border:1px solid var(--line);b
 const $ = s => document.querySelector(s);
 const host = location.hostname;
 let CFG, camState = {}, events = [];
+const tbuf = {};          // camera -> recent track messages (for the optional overlay delay)
 
 const fmtTime = t => new Date(t * 1000).toLocaleTimeString([], {hour12: false});
 const fmtDate = t => new Date(t * 1000).toLocaleDateString([], {day: '2-digit', month: 'short'});
@@ -127,6 +134,7 @@ setInterval(() => $('#clock').textContent = new Date().toLocaleTimeString([], {h
 
 async function init() {
   CFG = await (await fetch('/api/config')).json();
+  requestAnimationFrame(drawLoop);
   $('#v-rule').textContent = CFG.usage_seconds;
   await import(`http://${host}:${CFG.go2rtc_port}/video-stream.js`).catch(() => {});
   for (const c of CFG.cameras) {
@@ -168,25 +176,44 @@ function connect() {
   };
 }
 
-// Boxes arrive over the WebSocket (2 per second); they are drawn over the raw go2rtc video.
-// Map normalised frame coords into the letterboxed video rectangle (object-fit: contain).
-const OV_COL = {usage: '#ef4444', in_hand: '#f5b50b', idle: 'rgba(160,175,195,.85)'};
-function drawOverlay(d) {
-  const cv = document.getElementById('ov-' + d.camera);
+// Boxes arrive over the WebSocket for every processed frame (~10/s), stamped with the server time.
+// They are drawn over the raw go2rtc video, which has its own (unknown, usually 0.2-1 s) latency:
+// overlay_delay_ms holds boxes back to line up with the video; boxes older than overlay_max_age_s are
+// not drawn at all, so a stalled pipeline never leaves stale boxes or "phone use" on screen.
+const OV_COL = {active: '#ef4444', candidate: '#f5b50b', idle: 'rgba(160,175,195,.85)'};
+function pickFrame(cam) {
+  const b = tbuf[cam] || [], now = Date.now() / 1000 + (window.CLOCK_SKEW || 0), delay = (CFG.overlay_delay_ms || 0) / 1000;
+  let best = null;
+  for (const d of b) if (d.t <= now - delay) best = d;      // newest message not newer than the delay
+  if (!best || now - best.t > (CFG.overlay_max_age_s || 1) + delay) return null;
+  return best;
+}
+function drawLoop() {
+  for (const c of (CFG ? CFG.cameras : [])) {
+    const d = pickFrame(c.name);
+    if (CFG.overlay) drawOverlay(c.name, d);
+    if (!d) { const cam = $('#cam-' + c.name); if (cam) cam.classList.remove('alarm'); }
+  }
+  requestAnimationFrame(drawLoop);
+}
+function drawOverlay(camera, d) {
+  const cv = document.getElementById('ov-' + camera);
   if (!cv) return;
   const box = cv.parentElement.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
   cv.width = box.width * dpr; cv.height = box.height * dpr;
   const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, box.width, box.height);
+  if (!d) return;
   const vid = cv.parentElement.querySelector('video');
   const vw = (vid && vid.videoWidth) || 2304, vh = (vid && vid.videoHeight) || 1296;
   const s = Math.min(box.width / vw, box.height / vh), ox = (box.width - vw * s) / 2, oy = (box.height - vh * s) / 2;
   for (const t of d.tracks) {
     const [x1, y1, x2, y2] = t.box, col = OV_COL[t.state] || OV_COL.idle;
     const X = ox + x1 * vw * s, Y = oy + y1 * vh * s, W = (x2 - x1) * vw * s, H = (y2 - y1) * vh * s;
-    g.lineWidth = t.state === 'usage' ? 4 : t.state === 'in_hand' ? 3 : 1.5; g.strokeStyle = col;
+    g.lineWidth = t.state === 'active' ? 4 : t.state === 'candidate' ? 3 : 1.5; g.strokeStyle = col;
     g.strokeRect(X, Y, W, H);
-    const label = t.state === 'usage' ? `PHONE ${t.dur.toFixed(1)}s` : t.state === 'in_hand' ? `phone ${t.dur.toFixed(1)}s`
-                : `#${t.id}` + (t.vlm && t.vlm !== 'no' ? ` vlm:${t.vlm}` : '');
+    const label = t.state === 'active' ? `PHONE USE #${t.id} ${t.use.toFixed(1)}s`
+                : t.state === 'candidate' ? `#${t.id} verifying ${t.credit.toFixed(1)}s`
+                : `#${t.id}` + (t.vlm ? ` ${t.vlm}` : '');
     g.font = '600 12px Inter, sans-serif';
     const tw = g.measureText(label).width + 10;
     g.fillStyle = col; g.fillRect(X, Math.max(0, Y - 18), tw, 18);
@@ -196,34 +223,37 @@ function drawOverlay(d) {
 
 function onTracks(d) {
   camState[d.camera] = d;
-  if (CFG.overlay) drawOverlay(d);
+  if (window.CLOCK_SKEW === undefined) window.CLOCK_SKEW = d.t - Date.now() / 1000;   // server vs browser clock
+  const b = (tbuf[d.camera] = tbuf[d.camera] || []);
+  b.push(d); while (b.length > 40) b.shift();
   $('#fps-' + d.camera).textContent = d.fps + ' fps';
   $('#ppl-' + d.camera).textContent = d.people;
   const ih = d.tracks.filter(t => t.state !== 'idle');
-  const use = ih.filter(t => t.state === 'usage');
+  const use = ih.filter(t => t.state === 'active');
   $('#ih-' + d.camera).textContent = ih.length;
   const cam = $('#cam-' + d.camera);
   cam.classList.toggle('alarm', use.length > 0);
   if (use.length) $('#ban-' + d.camera).textContent =
-    `Phone use · ${use.map(t => '#' + t.id + ' ' + t.dur.toFixed(0) + 's').join(', ')}`;
+    `Phone use · ${use.map(t => '#' + t.id + ' ' + t.use.toFixed(0) + 's').join(', ')}`;
   renderNow();
 }
 
 function renderNow() {
   const rows = [];
+  const now = Date.now() / 1000 + (window.CLOCK_SKEW || 0);
   for (const [cam, d] of Object.entries(camState))
-    if (Date.now() / 1000 - d.t < 3)
-      for (const t of d.tracks) if (t.state !== 'idle' || (t.vlm === 'yes' && t.vlm_age < 5)) rows.push({cam, ...t});
-  rows.sort((a, b) => b.dur - a.dur);
-  $('#v-active').textContent = rows.filter(r => r.state === 'usage').length;
-  $('#s-active').classList.toggle('hot', rows.some(r => r.state === 'usage'));
+    if (now - d.t < (CFG.overlay_max_age_s || 1) + 1)       // stale cameras show nothing "active"
+      for (const t of d.tracks) if (t.state !== 'idle') rows.push({cam, ...t});
+  rows.sort((a, b) => (b.state === 'active') - (a.state === 'active') || b.credit - a.credit);
+  $('#v-active').textContent = rows.filter(r => r.state === 'active').length;
+  $('#s-active').classList.toggle('hot', rows.some(r => r.state === 'active'));
   $('#now-count').textContent = rows.length ? rows.length : '';
   $('#now').innerHTML = rows.length ? rows.map(r => `
-    <div class="person ${r.state}"><b>#${r.id}</b><span class="meta" style="color:var(--muted);font-size:12px">${r.cam}</span>
-      <span class="ans ${r.vlm === 'yes' ? 'yes' : ''}" title="last moondream2 answer">vlm ${r.vlm ?? '–'}</span>
-      <div class="bar"><i style="width:${Math.min(100, r.dur / CFG.usage_seconds * 100)}%"></i></div>
-      <span class="t">${r.dur.toFixed(1)}s</span></div>`).join('')
-    : '<div class="now-empty">Nobody is holding a phone.</div>';
+    <div class="person ${r.state === 'active' ? 'usage' : ''}"><b>#${r.id}</b><span class="meta" style="color:var(--muted);font-size:12px">${r.cam}</span>
+      <span class="ans ${r.vlm === 'screen_use' || r.vlm === 'phone_call' ? 'yes' : ''}" title="last verifier answer">${r.vlm ?? '–'}</span>
+      <div class="bar"><i style="width:${Math.min(100, (r.state === 'active' ? 1 : r.credit / CFG.usage_seconds) * 100)}%"></i></div>
+      <span class="t">${(r.state === 'active' ? r.use : r.credit).toFixed(1)}s</span></div>`).join('')
+    : '<div class="now-empty">Nobody is being verified for phone use.</div>';
 }
 
 async function loadEvents(freshId) {
@@ -233,13 +263,18 @@ async function loadEvents(freshId) {
     const cam = CFG.cameras.find(c => c.name === e.camera);
     const fb = e.feedback === 'correct' ? '<span class="badge ok">✅ confirmed</span>'
              : e.feedback === 'false_alarm' ? '<span class="badge bad">❌ false alarm</span>' : '';
-    const tg = e.alerted ? '<span class="badge ok">sent</span>' : (cam && !cam.alerts ? '<span class="badge mute">view only</span>' : '');
-    const dur = e.duration ? e.duration.toFixed(1) + 's' : '<span style="color:var(--bad)">ongoing</span>';
-    const shadow = CFG.judge === 'vlm' && e.judge === 'yolo' && !e.alerted;
-    const jb = e.judge === 'vlm' ? '<span class="badge vlm">VLM</span>' : `<span class="badge mute">YOLO${shadow ? ' · shadow' : ''}</span>`;
+    const tg = e.delivered ? `<span class="badge ${e.delivered.startsWith('0/') ? 'bad' : 'ok'}">sent ${e.delivered}</span>`
+             : (cam && !cam.alerts ? '<span class="badge mute">view only</span>' : '');
+    let t = {}; try { t = e.timing ? JSON.parse(e.timing) : {}; } catch {}
+    const ob = t.outbox === 'suppressed' ? '<span class="badge warn">overload: not sent</span>' : '';
+    const dur = e.duration != null ? `${(e.active_use_s ?? e.duration).toFixed(1)}s use` : '<span style="color:var(--bad)">ongoing</span>';
+    const shadow = e.judge === 'fpi_shadow';
+    const jb = e.judge === 'vlm' ? '<span class="badge vlm">verified</span>'
+             : e.judge === 'yolo' && e.verified === 0 && CFG.judge === 'vlm' ? '<span class="badge warn">UNVERIFIED</span>'
+             : `<span class="badge mute">detector${shadow ? ' · shadow' : ''}</span>`;
     return `<div class="ev ${e.id === freshId ? 'fresh' : ''} ${shadow ? 'shadow' : ''}" data-id="${e.id}">
-      <img loading="lazy" src="/api/events/${e.id}/image" alt="">
-      <div><div class="ttl">#${e.track_id} · ${e.camera}${jb}${tg}${fb}</div>
+      ${e.image_path ? `<img loading="lazy" src="/api/events/${e.id}/image" alt="">` : '<div></div>'}
+      <div><div class="ttl">#${e.track_id} · ${e.camera}${jb}${tg}${ob}${fb}</div>
       <div class="meta">${fmtDate(e.started_at)} ${fmtTime(e.started_at)} · ${dur}</div></div></div>`;
   }).join('') || '<div class="now-empty" style="padding:16px">No incidents yet.</div>';
   document.querySelectorAll('.ev').forEach(el => el.onclick = () => {
@@ -266,20 +301,29 @@ async function loadStats() {
 }
 
 async function loadHealth() {
+  const set = (id, st, text) => { $('#d-' + id).className = 'dot ' + st; $('#t-' + id).textContent = text; };
   try {
     const h = await (await fetch('/health')).json();
-    $('#d-pipe').className = 'dot ' + (h.status === 'ok' ? 'ok' : 'bad');
-    $('#t-pipe').textContent = h.status === 'ok' ? `Pipeline · ${h.cameras.map(c => c.fps).join(' / ')} fps` : 'Pipeline degraded';
-    $('#d-tg').className = 'dot ' + (h.telegram.configured && h.telegram.polling_alive ? 'ok' : 'bad');
-    $('#t-tg').textContent = h.telegram.configured ? `Telegram · ${h.telegram.sent} sent` : 'Telegram off';
-    if (h.judge) {
-      const j = h.judge, fallback = j.mode === 'vlm' && j.active !== 'vlm';
-      $('#d-vlm').className = 'dot ' + (fallback ? 'bad' : 'ok');
-      $('#t-vlm').textContent = j.active === 'vlm'
-        ? `Judge · moondream2 · ${j.vlm.ms_median ? Math.round(j.vlm.ms_median) + ' ms' : 'warming up'}`
-        : (fallback ? 'Judge · VLM DOWN → YOLO fallback' : 'Judge · YOLO');
-    }
-  } catch { $('#d-pipe').className = 'dot bad'; }
+    const v = h.video, cams = v.cameras;
+    set('video', v.ok ? 'ok' : 'bad', v.ok ? `Video · ${cams.map(c => c.fps).join(' / ')} fps`
+        : 'Video · ' + cams.filter(c => !c.ok).map(c => c.name + (c.first_frame ? ' stalled' : ' no frames')).join(', '));
+    set('det', h.detection.ok ? 'ok' : 'bad', `Detection · ${h.detection.probe_ms.p50 ?? '–'} ms/frame`);
+    const ver = h.verification;
+    set('vlm', ver.state === 'ok' ? 'ok' : ver.state === 'off' ? 'warn' : 'bad',
+        ver.state === 'ok' ? `Verification · ${ver.rtt_ms.p50 ? Math.round(ver.rtt_ms.p50) + ' ms' : 'idle'}`
+        : ver.state === 'off' ? 'Verification off (detector judges)' : `Verification DOWN (${ver.breaker})`);
+    const ep = h.episodes;
+    set('ep', ep.worker_errors || ep.event_queue_full ? 'warn' : 'ok', `Episodes · ${ep.candidates} verifying · ${ep.active} active`);
+    const tg = h.telegram, ob = tg.outbox.by_kind.alert || {};
+    set('tg', !tg.configured ? 'warn' : tg.ok && !ob.failed ? 'ok' : 'bad',
+        !tg.configured ? 'Telegram off' : `Telegram · ${tg.sent} sent` + (ob.pending ? ` · ${ob.pending} pending` : '')
+        + (ob.failed ? ` · ${ob.failed} failed` : '') + (ob.suppressed ? ` · ${ob.suppressed} suppressed` : ''));
+    const out = $('#outage');
+    const msg = ver.state === 'down' ? (ver.outage_policy === 'hold'
+        ? '⚠ Verifier is down — phone-use alerts are ON HOLD until it recovers (detector-only results are not sent).'
+        : '⚠ Verifier is down — alerts are detector-only and marked UNVERIFIED (higher false-alarm rate).') : '';
+    out.textContent = msg; out.style.display = msg ? 'block' : 'none';
+  } catch { set('video', 'bad', 'Server unreachable'); }
 }
 init();
 </script>
