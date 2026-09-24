@@ -47,6 +47,7 @@ from app.episodes import (ACTIVE, CANDIDATE, NEG, POS, UNK, EpisodeConfig,  # no
                           EpisodeManager, Transition, alert_policy)
 from app.logic import decode_pose, match_pose  # noqa: E402
 from app.store import Store  # noqa: E402
+from app.analytics.recorder import Recorder  # noqa: E402
 from app.telegram import Alert, Telegram  # noqa: E402
 from app.vlm import CropJob, Lat, Verifier  # noqa: E402
 from app.settings import Settings  # noqa: E402
@@ -587,7 +588,8 @@ class App:
                       round(t_dec - cam.snap[1], 2) if (authoritative and cam.snap) else None}
             timing.update(supported_s=round(ep.credit, 2), span_s=round(ep.span_s, 2))
             eid = self.store.open_event(cam.name, ep.key.tid, ep.first_pos_wall, str(path) if path else None,
-                                        judge, episode=ep.id, verified=verified, timing=timing)
+                                        judge, episode=ep.id, verified=verified, timing=timing,
+                                        session=self.mgr.session)
             t_pers = time.time()
             self.lat["persist_ms"].add((t_pers - ep.alert_wall) * 1000)
             send = authoritative and cam.alerts and self.cfg["alerting"].get("telegram_enabled", True)
@@ -665,6 +667,33 @@ class App:
                     f.unlink()
             except OSError:
                 pass
+        return True
+
+    # ------------------------------------------------------------------ analytics (async; never blocks video)
+    def _start_analytics(self):
+        e = self.cfg["episode"]
+        snap = {"rule": {k: e.get(k) for k in ("usage_s", "pos_ttl_s", "pause_max_s", "end_s")},
+                "judge_mode": self.judge_mode,
+                "cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in self.cams]}
+        a = self.cfg.get("analytics", {}) or {}
+        self.analytics = Recorder(self.cfg["storage"]["db"], self.mgr.session, snap,
+                                  retention_days=int(a.get("retention_days", 400)))
+        self.analytics.start()
+        GLib.timeout_add_seconds(int(a.get("collect_s", 10)), self._collect_analytics)
+
+    def _collect_analytics(self):
+        try:
+            now = time.monotonic()
+            ver = "up" if (self.judge_mode == "vlm" and self.verification_ok()) else "down"
+            cov = []
+            for c in self.cams:
+                ok = bool(c.last_frame_mono) and now - c.last_frame_mono < 5
+                cov.append((c.name, "video", "up" if ok else "down"))
+                if c.vlm:
+                    cov.append((c.name, "verification", ver))
+            self.analytics.collect([self.mgr, self.fpi], cov, [c.name for c in self.cams])
+        except Exception:
+            log.exception("analytics collect failed")
         return True
 
     def _restart_source(self, c: Camera) -> bool:
@@ -766,6 +795,7 @@ class App:
         GLib.timeout_add_seconds(3600, self._purge)
         GLib.timeout_add_seconds(5, self._watchdog)
         GLib.timeout_add(250, self._tick)
+        self._start_analytics()
         self._purge()
         for s in (signal.SIGTERM, signal.SIGINT):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, s, lambda *a: (self.loop.quit(), False)[1])

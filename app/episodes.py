@@ -103,6 +103,14 @@ class Episode:
     threshold_mono: float | None = None   # capture time of the POS that crossed usage_s
     db_id: int | None = None
     box: tuple | None = None
+    # analytics: credited intervals not yet handed to the recorder (bounded; see drain_evidence)
+    segs: list = field(default_factory=list)
+    seg_seq: int = 0
+
+    def wall(self, t: float) -> float:
+        """Monotonic capture time -> wall clock, anchored at the first positive (same mapping as the
+        incident's started/ended timestamps, so segments and incident rows always agree)."""
+        return self.first_pos_wall + (t - self.first_pos)
 
     @property
     def span_s(self) -> float:
@@ -154,6 +162,7 @@ class EpisodeManager:
         self._gen: dict[tuple, int] = {}
         self._eps: dict[TrackKey, Episode] = {}     # holder key -> episode
         self._seq = itertools.count(1)
+        self._ended: list[Episode] = []              # alerted episodes whose evidence is not drained yet
         self.stats = {"stale_results": 0, "out_of_order": 0, "handovers": 0, "alerts": 0}
 
     # ------------------------------------------------------------------ tracks
@@ -219,9 +228,11 @@ class EpisodeManager:
             if ep.last_kind == POS and kind == POS:
                 c = min(t - ep.last_obs, self.cfg.pos_ttl_s)
                 if c > 0:
+                    phase = "buildup" if ep.state == CANDIDATE else "active"
                     ep.active_use_s += c
                     if ep.state == CANDIDATE:
                         ep.credit += c
+                    self._record(ep, t, c, t - ep.last_obs, phase)
             ep.last_obs, ep.last_kind = t, kind
             if kind == POS:
                 if ep.state == CANDIDATE and t - ep.last_pos > self.cfg.pause_max_s:
@@ -241,6 +252,33 @@ class EpisodeManager:
     def _restart(self, ep: Episode, t: float, wall):
         ep.first_pos, ep.first_pos_wall, ep.credit, ep.negs = t, wall or time.time(), 0.0, 0
         ep.active_use_s, ep.neg_times = 0.0, []
+        ep.segs = []                              # the discarded build-up is not evidence of anything
+
+    MAX_BUFFER = 256                              # pre-confirmation / between-drain buffer bound
+
+    def _record(self, ep: Episode, t: float, credit: float, gap: float, phase: str):
+        """Remember one credited interval (memory only; the recorder thread persists it). Allocation
+        policy: the credited seconds end at the positive answer that closed the interval."""
+        ep.seg_seq += 1
+        end = ep.wall(t)
+        ep.segs.append([ep.seg_seq, end - credit, end, credit, gap, phase])
+        if len(ep.segs) > self.MAX_BUFFER:        # merge the two oldest: totals stay exact, timing coarser
+            a, b = ep.segs[0], ep.segs[1]
+            ep.segs[:2] = [[b[0], a[1], b[2], a[3] + b[3], a[4] + b[4], b[5]]]
+
+    def drain_evidence(self) -> list[dict]:
+        """Hand over credited intervals of alerted episodes (active + ended since the last call).
+        Candidates keep theirs until they qualify (evidence from the episode start is retained) or are
+        discarded. Memory-only and O(new segments): safe to call from the main-loop timer."""
+        out = []
+        with self._lock:
+            done, self._ended = self._ended, []
+            for ep, final in [(e, False) for e in self._eps.values() if e.state == ACTIVE] + [(e, True) for e in done]:
+                segs, ep.segs = ep.segs, []
+                out.append({"episode": ep.id, "cam": ep.camera, "segs": segs, "final": final,
+                            "supported_s": ep.active_use_s, "span_s": ep.span_s,
+                            "last_pos_wall": ep.wall(ep.last_pos)})
+        return out
 
     def _check_alert(self, ep: Episode, t: float, wall) -> list[Transition]:
         if ep.state == CANDIDATE and ep.credit >= self.cfg.usage_s - 1e-6:
@@ -255,6 +293,9 @@ class EpisodeManager:
         self._eps.pop(ep.key, None)
         if ep.state == ACTIVE:
             ep.state = IDLE
+            self._ended.append(ep)
+            if len(self._ended) > 1000:              # recorder not running: never grow without bound
+                self._ended.pop(0)
             return [Transition("end", ep, reason=reason)]
         ep.state = IDLE
         return [Transition("reset", ep, reason=reason)]

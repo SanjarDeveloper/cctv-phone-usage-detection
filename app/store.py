@@ -55,17 +55,19 @@ class Store:
                           ("timing", "TEXT")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE events ADD COLUMN {col} {decl}")
+        from app.analytics.schema import migrate_main      # additive analytics tables + columns
+        migrate_main(self.db)
         self.db.commit()
 
     # ------------------------------------------------------------------ events
     def open_event(self, camera, track_id, started_at, image_path, judge="vlm", episode=None,
-                   verified=True, timing: dict | None = None) -> int:
+                   verified=True, timing: dict | None = None, session: str | None = None) -> int:
         with self._lock:
             cur = self.db.execute(
                 "INSERT INTO events(camera, track_id, started_at, alert_at, image_path, judge, episode, verified,"
-                " track_ids, timing) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " track_ids, timing, session, use_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,'live')",
                 (camera, track_id, started_at, time.time(), image_path, judge, episode, int(bool(verified)),
-                 str(track_id), json.dumps(timing or {})))
+                 str(track_id), json.dumps(timing or {}), session))
             self.db.commit()
             return cur.lastrowid
 
@@ -89,7 +91,7 @@ class Store:
         self.update_event(event_id, alerted=1)
 
     def close_event(self, event_id: int, ended_at: float, duration: float, active_use_s: float | None = None):
-        self.update_event(event_id, ended_at=ended_at, duration=duration, active_use_s=active_use_s)
+        self.update_event(event_id, ended_at=ended_at, duration=duration, active_use_s=active_use_s, use_status="final")
 
     def set_feedback(self, event_id: int, kind: str, by: str):
         self.update_event(event_id, feedback=kind, feedback_by=by)
