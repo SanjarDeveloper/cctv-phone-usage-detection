@@ -11,6 +11,7 @@ import statistics
 import sys
 import tempfile
 import time
+import tracemalloc
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -66,15 +67,23 @@ def main():
              ("camera ranking 7 days", lambda R: R.get_usage_ranking(resolve({"kind": "last_n_days", "n": 7}, now), "camera")),
              ("longest incidents today", lambda R: R.find_incidents(resolve({"kind": "today"}, now))),
              ("hourly trend today", lambda R: R.get_usage_trend(resolve({"kind": "today"}, now), "hour")),
-             ("compare today/yesterday", lambda R: R.compare_usage(resolve({"kind": "today"}, now), resolve({"kind": "yesterday"}, now)))]
+             ("compare today/yesterday", lambda R: R.compare_usage(resolve({"kind": "today"}, now), resolve({"kind": "yesterday"}, now))),
+             ("latest incidents 30 days", lambda R: R.find_incidents(resolve({"kind": "last_n_days", "n": 30}, now), order="latest")),
+             ("daily trend 30 days", lambda R: R.get_usage_trend(resolve({"kind": "last_n_days", "n": 30}, now), "day")),
+             ("notifications 30 days", lambda R: R.get_notification_summary(resolve({"kind": "last_n_days", "n": 30}, now)))]
     for name, fn in cases:
         ms = []
-        for _ in range(5):
+        for k in range(3):
+            if k == 0:
+                tracemalloc.start()
             t = time.perf_counter()
             with Snapshot(path, now) as s:
                 fn(Reports(s, acc, CAMS, "Asia/Tashkent"))
             ms.append((time.perf_counter() - t) * 1000)
-        print(f"{name:26s} median {statistics.median(ms):7.1f} ms   max {max(ms):7.1f} ms")
+            if k == 0:
+                peak = tracemalloc.get_traced_memory()[1] / 1e6
+                tracemalloc.stop()
+        print(f"{name:26s} median {statistics.median(ms[1:] or ms):8.1f} ms   peak Python memory {peak:7.1f} MB")
 
 
 if __name__ == "__main__":

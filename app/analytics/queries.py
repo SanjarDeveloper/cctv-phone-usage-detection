@@ -10,17 +10,21 @@ sees one consistent state and never takes the production Store lock.
 """
 from __future__ import annotations
 
+import bisect
+from array import array
+import math
 import sqlite3
 import time
+from datetime import datetime, time as dtime, timedelta
 from dataclasses import dataclass, field
 
 from app.analytics import CONTRACT_VERSION
-from app.analytics.periods import Period, clip, equivalent_elapsed, local_day, local_hour, union_seconds, within
+from app.analytics.periods import Period, clip, equivalent_elapsed, get_tz, union_seconds, within
 
 REVIEWS = ("default", "confirmed", "unreviewed", "false_alarm")
 GROUPS = ("camera", "employee", "episode")
 METRICS = ("supported_duration", "incident_count")
-BUCKETS = ("hour", "day")
+BUCKETS = ("hour", "day", "hour_of_day")   # hour = chronological; hour_of_day = 0-23 histogram
 MAX_LIMIT = 50
 MAX_IDS = 50
 LIVE_FRESH_S = 60.0
@@ -34,6 +38,34 @@ class Access:
     role: str
     cameras: tuple                     # camera names this user may query
     employee_reports: bool = False     # may see named employee rankings / assignments
+
+
+class SegList:
+    """Evidence intervals of one incident in three typed arrays (24 bytes per interval instead of a
+    ~270-byte tuple); iterates as (start, end, credit) tuples like the list it replaces."""
+    __slots__ = ("a", "b", "c")
+
+    def __init__(self, items=()):
+        self.a, self.b, self.c = array("d"), array("d"), array("d")
+        for x in items:
+            self.append(x)
+
+    def append(self, x):
+        self.a.append(x[0])
+        self.b.append(x[1])
+        self.c.append(x[2])
+
+    def __iter__(self):
+        return zip(self.a, self.b, self.c)
+
+    def __len__(self):
+        return len(self.c)
+
+    def __bool__(self):
+        return len(self.c) > 0
+
+    def total(self) -> float:
+        return sum(self.c)
 
 
 @dataclass
@@ -50,7 +82,7 @@ class Incident:
     use_status: str | None
     session: str | None
     track_ids: str
-    segs: list = field(default_factory=list)          # [(start, end, credit)]
+    segs: SegList = field(default_factory=SegList)    # (start, end, credit) intervals
     progress: dict | None = None
     klass: str = ""                                   # model_verified | legacy_model | detector_only | shadow
     status: str = ""                                  # exact | live | interrupted | total_only | missing
@@ -58,7 +90,7 @@ class Incident:
 
     @property
     def seg_total(self) -> float:
-        return sum(s[2] for s in self.segs)
+        return self.segs.total()
 
 
 class Snapshot:
@@ -109,28 +141,102 @@ def _classify(ev: Incident, now: float, current_session: str | None):
         ev.status = "missing"
 
 
-def load_incidents(s: Snapshot, windows: list, cameras, *, judges=AUTHORITATIVE_JUDGES) -> list[Incident]:
-    """Incidents that started in, or have evidence in, the windows (bounded look-back of one day)."""
+class TooLarge(Exception):
+    """A resource limit would be exceeded. Callers must report an explicit incomplete state, never a
+    partial total presented as authoritative."""
+
+    def __init__(self, what: str, n: int, limit: int):
+        super().__init__(f"{what}: {n} > {limit}")
+        self.what, self.n, self.limit = what, n, limit
+
+    def __reduce__(self):
+        return (TooLarge, (self.what, self.n, self.limit))
+
+
+MAX_INCIDENTS = 250_000          # per answer (see REPORTING.md, "Performance and limits")
+MAX_SEGMENTS = 4_000_000         # evidence intervals per answer (measured: 2.8 M -> ~310 MB peak in the worker)
+PAGE = 2_000
+
+
+def _rows_to_incident(r) -> Incident:
+    return Incident(r["id"], r["camera"], r["started_at"], r["ended_at"], r["judge"], r["episode"], r["feedback"],
+                    r["active_use_s"], r["duration"], r["use_status"], r["session"], r["track_ids"])
+
+
+def union_of(seglists: list, windows: list) -> float:
+    """Length of the union of all intervals of several SegLists inside the windows (each moment once).
+    Vectorised with numpy when available; memory ~16 bytes per interval."""
+    try:
+        import numpy as np
+    except ImportError:                                   # pragma: no cover - numpy ships with the image
+        return union_seconds([(a, b) for sl in seglists for a, b, _ in sl], windows)
+    if not seglists:
+        return 0.0
+    A = np.concatenate([np.frombuffer(sl.a, dtype=np.float64) for sl in seglists])
+    B = np.concatenate([np.frombuffer(sl.b, dtype=np.float64) for sl in seglists])
+    total = 0.0
+    for lo, hi in windows:
+        a, b = np.maximum(A, lo), np.minimum(B, hi)
+        keep = b > a
+        if not keep.any():
+            continue
+        a, b = a[keep], b[keep]
+        order = np.argsort(a, kind="stable")
+        a, b = a[order], b[order]
+        run_end = np.maximum.accumulate(b)
+        starts_new = np.empty(len(a), dtype=bool)
+        starts_new[0] = True
+        starts_new[1:] = a[1:] > run_end[:-1]
+        idx = np.flatnonzero(starts_new)
+        ends = np.append(idx[1:], len(a)) - 1
+        total += float(np.sum(run_end[ends] - a[idx]))
+    return total
+
+
+def load_incidents(s: Snapshot, windows: list, cameras, *, judges=AUTHORITATIVE_JUDGES,
+                   max_incidents: int | None = None) -> list[Incident]:
+    """EVERY incident whose evidence can overlap the windows - no look-back cut-off, no silent LIMIT.
+
+    Overlap uses each incident's effective end: `ended_at`; for an open incident the live process
+    (`as_of`), else its last checkpoint, else its start (an interrupted incident without checkpoints has
+    no known evidence after its start). Rows are read in keyset pages inside the caller's snapshot.
+    Raises TooLarge instead of returning a truncated set."""
     if not windows or not cameras:
         return []
     lo, hi = windows[0][0], windows[-1][1]
-    cams = list(cameras)
-    rows = s.q(f"""SELECT id, camera, started_at, ended_at, judge, episode, feedback, active_use_s, duration,
-                   use_status, session, COALESCE(track_ids, CAST(track_id AS TEXT)) track_ids
-                   FROM events WHERE started_at < ? AND started_at >= ? AND COALESCE(ended_at, ?) >= ?
-                   AND camera IN ({','.join('?' * len(cams))}) AND judge IN ({','.join('?' * len(judges))})
-                   ORDER BY id LIMIT 20000""",
-               (hi, lo - 86400, s.as_of, lo, *cams, *judges))
-    evs = [Incident(r["id"], r["camera"], r["started_at"], r["ended_at"], r["judge"], r["episode"], r["feedback"],
-                    r["active_use_s"], r["duration"], r["use_status"], r["session"], r["track_ids"]) for r in rows]
+    cams, jud = list(cameras), list(judges)
+    cols = """id, camera, started_at, ended_at, judge, episode, feedback, active_use_s, duration, use_status,
+              session, COALESCE(track_ids, CAST(track_id AS TEXT)) track_ids"""
+    filt = f"camera IN ({','.join('?' * len(cams))}) AND judge IN ({','.join('?' * len(jud))})"
+    n = s.q(f"SELECT COUNT(*) FROM events WHERE ended_at >= ? AND started_at < ? AND {filt}", (lo, hi, *cams, *jud))[0][0]
+    n += s.q(f"SELECT COUNT(*) FROM events WHERE ended_at IS NULL AND started_at < ? AND {filt}", (hi, *cams, *jud))[0][0]
+    max_incidents = MAX_INCIDENTS if max_incidents is None else max_incidents
+    if n > max_incidents:
+        raise TooLarge("incidents", n, max_incidents)
+    evs: list[Incident] = []
+    for where, args in ((f"ended_at >= ? AND started_at < ? AND {filt}", (lo, hi, *cams, *jud)),
+                        (f"ended_at IS NULL AND started_at < ? AND {filt}", (hi, *cams, *jud))):
+        last = 0
+        while True:
+            page = s.q(f"SELECT {cols} FROM events WHERE {where} AND id > ? ORDER BY id LIMIT {PAGE}", (*args, last))
+            if not page:
+                break
+            evs += [_rows_to_incident(r) for r in page]
+            last = page[-1]["id"]
+    evs.sort(key=lambda e: e.id)
     eps = [e.episode for e in evs if e.episode]
+    by = {e.episode: e for e in evs if e.episode}
     if eps and s.has_table("evidence_segments"):
-        by = {e.episode: e for e in evs if e.episode}
+        nseg = 0
         for i in range(0, len(eps), 500):
             chunk = eps[i:i + 500]
-            for r in s.q(f"SELECT episode, start_wall, end_wall, credit_s FROM evidence_segments "
-                         f"WHERE episode IN ({','.join('?' * len(chunk))}) AND end_wall <= ?", (*chunk, s.as_of)):
-                by[r["episode"]].segs.append((r["start_wall"], r["end_wall"], r["credit_s"]))
+            cur = s.db.execute(f"SELECT episode, start_wall, end_wall, credit_s FROM evidence_segments "
+                               f"WHERE episode IN ({','.join('?' * len(chunk))}) AND end_wall <= ?", (*chunk, s.as_of))
+            for ep, a, b, c in cur:                   # tuples, not Row objects: less per-row overhead
+                by[ep].segs.append((a, b, c))
+                nseg += 1
+            if nseg > MAX_SEGMENTS:
+                raise TooLarge("evidence intervals", nseg, MAX_SEGMENTS)
             for r in s.q(f"SELECT * FROM episode_progress WHERE episode IN ({','.join('?' * len(chunk))})", chunk):
                 by[r["episode"]].progress = dict(r)
     if s.has_table("assignments"):
@@ -143,9 +249,20 @@ def load_incidents(s: Snapshot, windows: list, cameras, *, judges=AUTHORITATIVE_
                 amap[r["event_id"]] = r["employee_id"]
         for e in evs:
             e.employee_id = amap.get(e.id)
+    out = []
     for e in evs:
         _classify(e, s.as_of, s.current_session)
-    return evs
+        if e.ended_at is None:                    # open: keep only if its effective end reaches the windows
+            if e.status == "live":
+                eff = s.as_of
+            elif e.progress and e.progress.get("last_pos_wall"):
+                eff = e.progress["last_pos_wall"]
+            else:
+                eff = max([e.started_at] + [x[1] for x in e.segs])
+            if eff < lo:
+                continue
+        out.append(e)
+    return out
 
 
 def qualifies(ev: Incident, review: str, include_detector_only: bool) -> bool:
@@ -168,6 +285,13 @@ def supported_in(ev: Incident, windows: list) -> tuple[float | None, str]:
     """Supported seconds of this incident inside the windows -> (seconds or None, basis).
     basis: segments | total | ambiguous | missing | none (no evidence in the windows)."""
     if ev.segs and ev.status in ("exact", "live", "interrupted"):
+        lo_a, hi_b = min(ev.segs.a), max(ev.segs.b)          # C-speed on typed arrays
+        for lo, hi in windows:
+            if lo <= lo_a and hi_b <= hi:                     # wholly inside one window (the usual case)
+                v = ev.segs.total()
+                return v, "segments" if v > 0 else "none"
+        if all(hi_b <= lo or lo_a >= hi for lo, hi in windows):
+            return 0.0, "none"
         v = sum(c * clip(a, b, windows) / (b - a) if b > a else (c if within(b, windows) else 0.0)
                 for a, b, c in ev.segs)
         return v, "segments" if v > 0 else "none"
@@ -258,7 +382,7 @@ class Reports:
             L.append("camera_observed_person_time")
         L.append("no_identity_by_default")
 
-    def _sum(self, evs: list[Incident], windows: list) -> dict:
+    def _sum(self, evs: list[Incident], windows: list, union: bool = False) -> dict:
         """Totals over the windows. Incidents are COUNTED by start time; supported time is ALLOCATED
         by when its evidence happened. Completeness counters describe incidents started in the windows,
         except `ambiguous` (any incident whose time could not be placed in or out of the windows)."""
@@ -276,8 +400,8 @@ class Reports:
                     st[e.status] += 1
             if v is not None:
                 st["supported_s"] += v
-                if basis == "segments":
-                    st["intervals"] += [(a, b) for a, b, c in e.segs if c > 0]
+                if basis == "segments" and union:
+                    st["intervals"].append(e.segs)
             elif basis == "ambiguous":
                 st["ambiguous"] += 1
         st["supported_s"] = round(st["supported_s"], 1)
@@ -287,12 +411,12 @@ class Reports:
     def get_usage_summary(self, period: Period, cameras=None, review="default", include_detector_only=False) -> dict:
         out = self._base(period, cameras, review, include_detector_only, "usage_summary")
         evs = self._collect(period, cameras, review, include_detector_only)
-        st = self._sum(evs, period.windows)
+        st = self._sum(evs, period.windows, union=True)
         per = {}
         for cam in self._query_cams(cameras):
             cs = self._sum([e for e in evs if e.camera == cam], period.windows)
             per[cam] = {"supported_s": cs["supported_s"], "incidents": cs["incidents"]}
-        anyone = round(union_seconds(st["intervals"], period.windows), 1)
+        anyone = round(union_of(st["intervals"], period.windows), 1)
         out["result"] = {
             "supported_s": st["supported_s"], "incidents": st["incidents"], "per_camera": per,
             "anyone_using_s": anyone,     # elapsed time with >= 1 person using (segment-based incidents only)
@@ -321,13 +445,16 @@ class Reports:
         return out
 
     def get_usage_ranking(self, period: Period, group_by="camera", metric="supported_duration", limit=10,
-                          cameras=None, review="default", include_detector_only=False) -> dict:
+                          cameras=None, review="default", include_detector_only=False, order="longest") -> dict:
         if group_by not in GROUPS or metric not in METRICS:
             raise ValueError("unsupported ranking")
         limit = max(1, min(int(limit), MAX_LIMIT))
         out = self._base(period, cameras, review, include_detector_only, "usage_ranking")
-        out["ranking"] = {"group_by": group_by, "metric": metric, "limit": limit,
-                          "tie_break": "earlier start, then lower incident id" if group_by == "episode" else "name"}
+        if order not in ("longest", "latest"):
+            raise ValueError("unsupported order")
+        out["ranking"] = {"group_by": group_by, "metric": metric, "limit": limit, "order": order,
+                          "tie_break": ("newer id first" if order == "latest" else "earlier start, then lower incident id")
+                          if group_by == "episode" else "name"}
         evs = self._collect(period, cameras, review, include_detector_only)
         st = self._sum(evs, period.windows)
         rows = []
@@ -343,12 +470,16 @@ class Reports:
             for e in evs:
                 if not within(e.started_at, period.windows):
                     continue
-                v, basis = supported_in(e, [(e.started_at - 86400, self.s.as_of + 1)])   # whole incident
+                v, basis = supported_in(e, [(0.0, self.s.as_of + 1)])   # whole incident
                 rows.append({"key": e.id, "label": f"#{e.id}", "camera": e.camera, "started_at": e.started_at,
                              "supported_s": round(v, 1) if v is not None else None, "status": e.status,
                              "span_s": round(e.span_s, 1) if e.span_s is not None else None,
                              "review": e.feedback, "klass": e.klass})
-            rows.sort(key=lambda r: (r["supported_s"] is None, -(r["supported_s"] or 0), r["started_at"], r["key"]))
+            # every eligible incident is ordered first; the limit is applied only afterwards
+            if order == "latest":
+                rows.sort(key=lambda r: (-r["started_at"], -r["key"]))
+            else:
+                rows.sort(key=lambda r: (r["supported_s"] is None, -(r["supported_s"] or 0), r["started_at"], r["key"]))
         else:  # employee
             if not self.access.employee_reports:
                 out["denied"] = "employee_reports"
@@ -372,7 +503,7 @@ class Reports:
                 if e.employee_id is None:
                     unassigned["supported_s"] += v
                 elif basis == "segments":
-                    tgt["intervals"] += [(a, b) for a, b, c in e.segs]
+                    tgt["intervals"].append(e.segs)
                     tgt["seg_credit"] = tgt.get("seg_credit", 0.0) + v
                 else:
                     tgt["undeduped_s"] += v
@@ -380,7 +511,7 @@ class Reports:
                 # cross-camera de-duplication: the same person's overlapping evidence counts once
                 raw = d.pop("seg_credit", 0.0)
                 iv = d.pop("intervals")
-                union = union_seconds(iv, period.windows)
+                union = union_of(iv, period.windows)
                 d["supported_s"] = round(min(raw, union) + d["undeduped_s"], 1)
                 d["deduplicated_s"] = round(max(0.0, raw - union), 1)
                 rows.append({"key": emp, "label": names.get(emp, f"employee {emp}"), **d})
@@ -403,56 +534,151 @@ class Reports:
         self._evidence(out, [r["key"] for r in rows[:limit]] if group_by == "episode" else st["ids"], period, cameras, review)
         return out
 
+    def _edges(self, lo: float, hi: float, bucket: str) -> list[float]:
+        """Local bucket boundaries inside [lo, hi): day = local midnights (DST-safe via zoneinfo); hour =
+        instants whose LOCAL time is hh:00 (15-minute UTC grid covers every real-world offset)."""
+        tz = get_tz(self.tz)
+        edges = [lo]
+        if bucket == "day":
+            d = datetime.fromtimestamp(lo, tz).date()
+            while True:
+                d += timedelta(days=1)
+                t = datetime.combine(d, dtime(0, 0), tz).timestamp()
+                if t >= hi:
+                    break
+                if t > edges[-1]:
+                    edges.append(t)
+        else:
+            t = math.floor(lo / 900) * 900 + 900
+            while t < hi:
+                lt = datetime.fromtimestamp(t, tz)
+                if lt.minute == 0 and lt.second == 0 and t > edges[-1]:
+                    edges.append(t)
+                t += 900
+        edges.append(hi)
+        return edges
+
+    @staticmethod
+    def _allocate(seg_lists: list, spans: list, starts: list, vals: list):
+        """Add each interval's credit to the buckets it overlaps, proportionally, half-open. Intervals
+        inside one bucket are summed vectorised; only boundary-crossing ones are split one by one."""
+        if not seg_lists or not spans:
+            return
+        try:
+            import numpy as np
+        except ImportError:                               # pragma: no cover
+            np = None
+        if np is None:
+            items = [x for sl in seg_lists for x in sl]
+        else:
+            A = np.concatenate([np.frombuffer(sl.a, dtype=np.float64) for sl in seg_lists])
+            B = np.concatenate([np.frombuffer(sl.b, dtype=np.float64) for sl in seg_lists])
+            C = np.concatenate([np.frombuffer(sl.c, dtype=np.float64) for sl in seg_lists])
+            S = np.asarray(starts)
+            E = np.asarray([x[1] for x in spans])
+            ia = np.searchsorted(S, A, side="right") - 1
+            ib = np.searchsorted(S, np.where(B > A, np.nextafter(B, -np.inf), B), side="right") - 1
+            ok_a = (ia >= 0) & (A < E[np.clip(ia, 0, len(E) - 1)])
+            simple = (ia == ib) & ok_a & (B <= E[np.clip(ia, 0, len(E) - 1)])
+            acc = np.zeros(len(spans))
+            np.add.at(acc, ia[simple], C[simple])
+            for i, v in enumerate(acc):
+                vals[i] += float(v)
+            rest = ~simple
+            items = list(zip(A[rest].tolist(), B[rest].tolist(), C[rest].tolist()))
+        for a, b, c in items:                             # crossing a boundary / partly outside the period
+            if b <= a:
+                i = bisect.bisect_right(starts, a) - 1
+                if i >= 0 and a < spans[i][1]:
+                    vals[i] += c
+                continue
+            i = max(0, bisect.bisect_right(starts, a) - 1)
+            while i < len(spans) and spans[i][0] < b:
+                ov = min(b, spans[i][1]) - max(a, spans[i][0])
+                if ov > 0:
+                    vals[i] += c * ov / (b - a)
+                i += 1
+
     def get_usage_trend(self, period: Period, bucket="hour", cameras=None, review="default",
                         include_detector_only=False) -> dict:
+        """Supported time per local bucket. Evidence intervals are clipped to the period and SPLIT at bucket
+        boundaries (half-open [start, end)), so time is conserved: sum(buckets) + unallocated_s equals the
+        summary total. Total-only (legacy) incidents are placed only when they lie inside one bucket;
+        otherwise their seconds are reported as unallocated - never spread by guesswork."""
         if bucket not in BUCKETS:
             raise ValueError("unsupported bucket")
         out = self._base(period, cameras, review, include_detector_only, "usage_trend")
         evs = self._collect(period, cameras, review, include_detector_only)
-        buckets: dict = {}
+        tz = get_tz(self.tz)
+        base = "day" if bucket == "day" else "hour"
+        spans = []                                    # chronological buckets [(start, end)] inside the period
+        for a, b in period.windows:
+            e = self._edges(a, b, base)
+            spans += list(zip(e[:-1], e[1:]))
+        starts = [x[0] for x in spans]
+        vals = [0.0] * len(spans)
+        incs = [0] * len(spans)
 
-        def key(t):
-            return local_hour(t, self.tz) if bucket == "hour" else local_day(t, self.tz)
-        if bucket == "hour":
-            for h in range(24):
-                buckets[h] = {"supported_s": 0.0, "incidents": 0}
-        else:
-            for d in period.days:
-                buckets[d] = {"supported_s": 0.0, "incidents": 0}
-        unallocated = 0
+        def idx(t):                                   # bucket containing t (half-open), or None
+            i = bisect.bisect_right(starts, t) - 1
+            return i if i >= 0 and t < spans[i][1] else None
+        unalloc_s, unalloc_n = 0.0, 0
+        seg_lists: list = []
         for e in evs:
             if within(e.started_at, period.windows):
-                buckets.setdefault(key(e.started_at), {"supported_s": 0.0, "incidents": 0})["incidents"] += 1
+                i = idx(e.started_at)
+                if i is not None:
+                    incs[i] += 1
             if e.segs and e.status in ("exact", "live", "interrupted"):
-                for a, b, c in e.segs:
-                    inside = clip(a, b, period.windows)
-                    if inside > 0:
-                        buckets.setdefault(key(b), {"supported_s": 0.0, "incidents": 0})["supported_s"] += \
-                            c * inside / (b - a) if b > a else c
-            else:
-                v, basis = supported_in(e, period.windows)
-                if basis == "total" and key(e.started_at) == key(e.ended_at or e.started_at):
-                    buckets[key(e.started_at)]["supported_s"] += v
-                elif basis in ("total", "ambiguous", "missing"):
-                    unallocated += 1
-        series = [{"bucket": k, "supported_s": round(v["supported_s"], 1), "incidents": v["incidents"]}
-                  for k, v in buckets.items()]
-        out["result"] = {"bucket": bucket, "series": series, "unallocated_incidents": unallocated}
+                seg_lists.append(e.segs)
+                continue
+            v, basis = supported_in(e, period.windows)
+            if basis == "total":
+                i = idx(e.started_at)
+                end = e.ended_at if e.ended_at is not None else e.started_at
+                if i is not None and end <= spans[i][1]:
+                    vals[i] += v
+                else:
+                    unalloc_s += v
+                    unalloc_n += 1
+            elif basis in ("ambiguous", "missing"):
+                unalloc_n += 1
+
+        self._allocate(seg_lists, spans, starts, vals)
+
+        def label(t0):
+            lt = datetime.fromtimestamp(t0, tz)
+            if base == "day":
+                return lt.date().isoformat()
+            return lt.strftime("%Y-%m-%d %H:00") + ("" if lt.utcoffset() == datetime.fromtimestamp(t0 + 3600, tz).utcoffset()
+                                                    and lt.utcoffset() == datetime.fromtimestamp(t0 - 3600, tz).utcoffset()
+                                                    else lt.strftime(" (UTC%z)"))
+        if bucket == "hour_of_day":
+            hist: dict = {}
+            for (t0, _), v, n in zip(spans, vals, incs):
+                h = datetime.fromtimestamp(t0, tz).hour
+                d = hist.setdefault(h, {"supported_s": 0.0, "incidents": 0})
+                d["supported_s"] += v
+                d["incidents"] += n
+            series = [{"bucket": h, "supported_s": round(d["supported_s"], 1), "incidents": d["incidents"]}
+                      for h, d in sorted(hist.items())]
+        else:
+            series = [{"bucket": label(t0), "start": t0, "end": t1, "supported_s": round(v, 1), "incidents": n}
+                      for (t0, t1), v, n in zip(spans, vals, incs)]
         st = self._sum(evs, period.windows)
+        out["result"] = {"bucket": bucket, "series": series, "allocated_s": round(sum(vals), 1),
+                         "unallocated_s": round(unalloc_s, 1), "unallocated_incidents": unalloc_n,
+                         "supported_s": st["supported_s"]}
         self._limits(out, evs, period, review, st)
-        if unallocated:
+        if unalloc_n:
             out["limitations"].append("trend_unallocated")
         self._evidence(out, st["ids"], period, cameras, review)
         return out
 
     def find_incidents(self, period: Period, cameras=None, review="default", include_detector_only=False,
                        order="longest", limit=10) -> dict:
-        if order not in ("longest", "latest"):
-            raise ValueError("unsupported order")
-        r = self.get_usage_ranking(period, "episode", "supported_duration", MAX_LIMIT if order == "latest" else limit,
-                                   cameras, review, include_detector_only)
-        if order == "latest":
-            r["rows"] = sorted(r["rows"], key=lambda x: (-x["started_at"], -x["key"]))[:max(1, min(limit, MAX_LIMIT))]
+        r = self.get_usage_ranking(period, "episode", "supported_duration", limit, cameras, review,
+                                   include_detector_only, order=order)
         r["report"] = "find_incidents"
         r["order"] = order
         return r
@@ -468,13 +694,13 @@ class Reports:
         ev = Incident(r["id"], r["camera"], r["started_at"], r["ended_at"], r["judge"], r["episode"], r["feedback"],
                       r["active_use_s"], r["duration"], r["use_status"], r["session"], r["track_ids"])
         if ev.episode and self.s.has_table("evidence_segments"):
-            ev.segs = [(x["start_wall"], x["end_wall"], x["credit_s"]) for x in
-                       self.s.q("SELECT start_wall, end_wall, credit_s FROM evidence_segments WHERE episode=?",
-                                (ev.episode,))]
+            ev.segs = SegList((x["start_wall"], x["end_wall"], x["credit_s"]) for x in
+                              self.s.q("SELECT start_wall, end_wall, credit_s FROM evidence_segments WHERE episode=?",
+                                       (ev.episode,)))
             p = self.s.q("SELECT * FROM episode_progress WHERE episode=?", (ev.episode,))
             ev.progress = dict(p[0]) if p else None
         _classify(ev, self.s.as_of, self.s.current_session)
-        v, basis = supported_in(ev, [(ev.started_at - 86400, self.s.as_of + 1)])
+        v, basis = supported_in(ev, [(0.0, self.s.as_of + 1)])
         d = self.s.q("SELECT state, COUNT(*) n FROM outbox WHERE event_id=? AND kind='alert' GROUP BY state",
                      (ev.id,))
         out = {"report": "incident_details", "contract": CONTRACT_VERSION, "as_of": self.s.as_of, "timezone": self.tz,
@@ -492,33 +718,34 @@ class Reports:
         return out
 
     def get_notification_summary(self, period: Period, cameras=None) -> dict:
+        """Delivery outcome per alerted incident, aggregated in SQL over every row (no display limit
+        applied to the counts). Id lists are display-only and say how many more exist."""
         out = self._base(period, cameras, "default", True, "notification_summary")
         cams = self._query_cams(cameras)
+        empty = {"delivered": 0, "partial": 0, "failed": 0, "pending": 0, "suppressed": 0}
         if not cams or not period.windows:
-            out["result"] = {"alerts": 0, "by_state": {}, "failed_ids": []}
+            out["result"] = {"alerts": 0, "by_state": empty, "failed_ids": [], "suppressed_ids": [],
+                             "failed_more": 0, "suppressed_more": 0}
             return out
         where = " OR ".join("(e.started_at >= ? AND e.started_at < ?)" for _ in period.windows)
-        args = [x for w in period.windows for x in w]
-        rows = self.s.q(f"""SELECT e.id, d.n, d.sent, d.pending, d.suppressed, d.failed FROM events e
-            JOIN (SELECT event_id, COUNT(*) n, SUM(state='sent') sent, SUM(state IN ('pending','sending')) pending,
-                  SUM(state='suppressed') suppressed, SUM(state IN ('failed','expired')) failed
-                  FROM outbox WHERE kind='alert' GROUP BY event_id) d ON d.event_id=e.id
-            WHERE ({where}) AND e.camera IN ({','.join('?' * len(cams))}) AND e.judge != 'fpi_shadow'
-            ORDER BY e.id DESC LIMIT 20000""", (*args, *cams))
-        by = {"delivered": 0, "partial": 0, "failed": 0, "pending": 0, "suppressed": 0}
-        failed, suppressed = [], []
-        for r in rows:
-            st = ("suppressed" if r["suppressed"] else "pending" if r["pending"] else "delivered"
-                  if r["sent"] == r["n"] else "partial" if r["sent"] else "failed")
-            by[st] += 1
-            if st in ("failed", "partial"):
-                failed.append(r["id"])
-            if st == "suppressed":
-                suppressed.append(r["id"])
-        out["result"] = {"alerts": len(rows), "by_state": by, "failed_ids": failed[:MAX_IDS],
-                         "suppressed_ids": suppressed[:MAX_IDS]}
+        args = [x for w in period.windows for x in w] + cams
+        cte = f"""WITH d AS (SELECT event_id, COUNT(*) n, SUM(state='sent') sent, SUM(state IN ('pending','sending')) pending,
+                         SUM(state='suppressed') suppressed FROM outbox WHERE kind='alert' GROUP BY event_id),
+                  x AS (SELECT e.id, CASE WHEN d.suppressed > 0 THEN 'suppressed' WHEN d.pending > 0 THEN 'pending'
+                         WHEN d.sent = d.n THEN 'delivered' WHEN d.sent > 0 THEN 'partial' ELSE 'failed' END st
+                         FROM events e JOIN d ON d.event_id = e.id
+                         WHERE ({where}) AND e.camera IN ({','.join('?' * len(cams))}) AND e.judge != 'fpi_shadow')"""
+        by = dict(empty)
+        for r in self.s.q(cte + " SELECT st, COUNT(*) n FROM x GROUP BY st", args):
+            by[r["st"]] = r["n"]
+        failed = [r["id"] for r in self.s.q(cte + f" SELECT id FROM x WHERE st IN ('failed','partial') ORDER BY id DESC LIMIT {MAX_IDS}", args)]
+        suppressed = [r["id"] for r in self.s.q(cte + f" SELECT id FROM x WHERE st='suppressed' ORDER BY id DESC LIMIT {MAX_IDS}", args)]
+        nf, ns = by["failed"] + by["partial"], by["suppressed"]
+        out["result"] = {"alerts": sum(by.values()), "by_state": by, "failed_ids": failed, "suppressed_ids": suppressed,
+                         "failed_more": max(0, nf - len(failed)), "suppressed_more": max(0, ns - len(suppressed))}
         out["limitations"] = ["delivery_independent_of_incidents"]
-        out["evidence"] = {"incident_ids": (failed or suppressed)[:MAX_IDS], "more": 0,
+        shown = failed or suppressed
+        out["evidence"] = {"incident_ids": shown, "more": max(0, (nf or ns) - len(shown)),
                            "link": {"date_from": period.days[0], "date_to": period.days[-1], "delivery": "failed"}
                            if failed else None}
         return out

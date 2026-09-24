@@ -219,10 +219,14 @@ def test_trend_hourly(dbp):
     s, r = rep(dbp)
     with s:
         t = r.get_usage_trend(P("today"), "hour")["result"]
+        h = r.get_usage_trend(P("today"), "hour_of_day")["result"]
     by = {x["bucket"]: x["supported_s"] for x in t["series"]}
-    assert by[9] == 15.0 and by[10] == 6.0 and by[11] == 8.0 and by[0] == 2.0 and by[6] == 2.0
-    assert by[7] == 8.0                               # total-only incident fully inside 07:00-08:00
+    assert by["2026-09-24 09:00"] == 15.0 and by["2026-09-24 10:00"] == 6.0 and by["2026-09-24 11:00"] == 8.0
+    assert by["2026-09-24 00:00"] == 2.0 and by["2026-09-24 06:00"] == 2.0 and by["2026-09-24 07:00"] == 8.0
+    assert len(t["series"]) == 12                     # 00:00 .. 11:00, nothing after as_of 11:40
     assert t["unallocated_incidents"] == 2            # missing + ambiguous
+    assert round(t["allocated_s"] + t["unallocated_s"], 1) == t["supported_s"] == 41.0
+    assert {x["bucket"]: x["supported_s"] for x in h["series"]}[9] == 15.0
 
 
 def test_live_becomes_interrupted_when_stale(dbp):

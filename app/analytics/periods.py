@@ -121,6 +121,10 @@ def resolve(spec: dict, as_of: float, tz_name: str = "Asia/Tashkent", day_parts:
         a, b = pdate(spec.get("start")), pdate(spec.get("end"))
         if b < a:
             a, b = b, a
+        if (b - a).days + 1 > MAX_DAYS:                # validate BEFORE allocating the day list
+            raise PeriodError("too_long", f"at most {MAX_DAYS} days")
+        if b > today:
+            raise PeriodError("future", "that period has not ended yet")
         days = [a + timedelta(days=i) for i in range((b - a).days + 1)]
         label = f"{a.isoformat()}..{b.isoformat()}"
     elif kind == "last_n_days":
