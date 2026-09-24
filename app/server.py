@@ -22,6 +22,7 @@ import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 import uvicorn
 
 from app.auth import Auth, Session
@@ -530,7 +531,10 @@ async def stream_webrtc(camera: str, req: Request, p: Principal = Depends(writer
     cam = next((c for c in _core.cams if c.name == camera), None)
     if cam is None:
         raise HTTPException(404, "unknown camera")
-    offer = (await req.body()).decode("utf-8", "replace")
+    try:
+        offer = (await req.body()).decode("utf-8", "replace")
+    except ClientDisconnect:                  # the browser gave up (page closed / network switch): not an error
+        return Response(status_code=499)
     if not offer.startswith("v=0") or len(offer) > 64_000:
         raise HTTPException(400, "SDP offer expected")
     api = _core.cfg["go2rtc"].get("api", "http://127.0.0.1:1984").rstrip("/")
@@ -543,6 +547,57 @@ async def stream_webrtc(camera: str, req: Request, p: Principal = Depends(writer
     if r.status_code >= 300 or not r.text.startswith("v=0"):
         raise HTTPException(502, "video service rejected the stream request")
     return Response(r.text, media_type="application/sdp", headers={"Cache-Control": "no-store"})
+
+
+@app.websocket("/ws/stream/{camera}")
+async def stream_mse(sock: WebSocket, camera: str):
+    """Fallback video path for browsers that cannot reach go2rtc's WebRTC ports (phones on mobile data
+    via the public Funnel URL, which only carries TLS). Relays go2rtc's MSE WebSocket (fMP4 over the same
+    HTTPS connection) after the same session + origin check as /ws. Only configured cameras."""
+    import websockets
+    s = _auth.session(sock.cookies.get(COOKIE))
+    origin = sock.headers.get("origin")
+    cam = next((c for c in _core.cams if c.name == camera), None)
+    if s is None or (origin and urlparse(origin).netloc != sock.headers.get("host", "")):
+        await sock.close(code=4401)
+        return
+    if cam is None:
+        await sock.close(code=4404)
+        return
+    await sock.accept()
+    api = _core.cfg["go2rtc"].get("api", "http://127.0.0.1:1984").rstrip("/")
+    stream = cam.stream if not _core.cfg["video"].get("publish_annotated", False) else cam.out_stream
+    url = api.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/api/ws?src=" + stream
+    try:
+        async with websockets.connect(url, max_size=None, open_timeout=10) as up:
+            async def browser_to_g2r():
+                while True:
+                    m = await sock.receive()
+                    if m["type"] == "websocket.disconnect":
+                        return
+                    if m.get("text") is not None:
+                        await up.send(m["text"])
+
+            async def g2r_to_browser():
+                last = time.monotonic()
+                async for m in up:
+                    await (sock.send_bytes(m) if isinstance(m, bytes) else sock.send_text(m))
+                    if time.monotonic() - last > 30:     # logout / expiry / revocation also stops video
+                        last = time.monotonic()
+                        if _auth.session(sock.cookies.get(COOKIE), touch=False) is None:
+                            return
+
+            tasks = [asyncio.create_task(browser_to_g2r()), asyncio.create_task(g2r_to_browser())]
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+    except Exception:
+        pass
+    finally:
+        try:
+            await sock.close()
+        except RuntimeError:
+            pass
 
 
 # ---------------------------------------------------------------- live metadata

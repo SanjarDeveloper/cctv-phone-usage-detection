@@ -29,6 +29,9 @@ class Player {
   drop() {                                        // detach handlers first: a closing peer must not trigger retries
     const pc = this.pc; this.pc = null;
     if (pc) { pc.ontrack = pc.onconnectionstatechange = null; try { pc.close(); } catch {} }
+    const ws = this.ws; this.ws = null;
+    if (ws) { ws.onmessage = ws.onclose = null; try { ws.close(); } catch {} }
+    if (this.msUrl) { URL.revokeObjectURL(this.msUrl); this.msUrl = null; this.video.removeAttribute('src'); this.video.load(); }
   }
   schedule(ms) {
     clearTimeout(this.timer);
@@ -41,6 +44,7 @@ class Player {
     const gen = ++this.gen;
     this.drop();
     this.set(this.retry ? 'reconnecting' : 'connecting', this.why || '');
+    if (Player.mse) { try { await this.connectMse(gen); } finally { this.busy = false; } return; }
     try {
       const pc = this.pc = new RTCPeerConnection({iceServers: [], bundlePolicy: 'max-bundle'});
       pc.addTransceiver('video', {direction: 'recvonly'});
@@ -73,8 +77,49 @@ class Player {
       this.busy = false;
     }
   }
+  // Fallback when WebRTC media cannot reach us (phone on mobile data via the public HTTPS address):
+  // go2rtc's fMP4 stream relayed over an authenticated WebSocket on the same HTTPS connection.
+  async connectMse(gen) {
+    const MS = window.ManagedMediaSource || window.MediaSource;
+    const ms = new MS();
+    this.video.srcObject = null; this.video.disableRemotePlayback = true;
+    this.video.src = this.msUrl = URL.createObjectURL(ms);
+    await new Promise(r => ms.addEventListener('sourceopen', r, {once: true}));
+    if (gen !== this.gen) return;
+    const codecs = ['avc1.640029', 'avc1.64002A', 'avc1.640033', 'hvc1.1.6.L153.B0', 'mp4a.40.2', 'opus']
+      .filter(c => MS.isTypeSupported(`video/mp4; codecs="${c}"`)).join(',');
+    const ws = this.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/stream/${encodeURIComponent(this.cam)}`);
+    ws.binaryType = 'arraybuffer';
+    let sb = null; const queue = [];
+    const pump = () => {
+      if (!sb || sb.updating) return;
+      const b = sb.buffered, v = this.video;
+      if (b.length) {
+        const end = b.end(b.length - 1);
+        if (end - b.start(0) > 20) { try { sb.remove(b.start(0), end - 8); } catch {} return; }
+        if (end - v.currentTime > 3) v.currentTime = end - 0.3;        // stay at the live edge
+      }
+      if (queue.length) { try { sb.appendBuffer(queue.shift()); } catch { this.later('Video decode error'); } }
+    };
+    ws.onopen = () => ws.send(JSON.stringify({type: 'mse', value: codecs}));
+    ws.onmessage = e => {
+      if (gen !== this.gen) return;
+      if (typeof e.data !== 'string') { queue.push(e.data); pump(); return; }
+      const m = JSON.parse(e.data);
+      if (m.type === 'mse' && !sb) {
+        sb = ms.addSourceBuffer(m.value); sb.mode = 'segments'; sb.addEventListener('updateend', pump);
+        this.video.play().catch(() => {});
+      } else if (m.type === 'error') this.later('Video service unavailable');
+    };
+    ws.onclose = e => { if (gen === this.gen) this.later(e.code === 4401 ? 'Sign in required' : 'Connection lost'); };
+    setTimeout(() => { if (gen === this.gen && this.state !== 'live') this.later('No video received'); }, 15000);
+  }
   later(why) {
     if (!this.want || this.timer) return;         // one pending retry at most
+    if (!Player.mse && this.pc && (window.ManagedMediaSource || window.MediaSource)) {
+      Player.mse = true;                          // WebRTC media blocked on this network: all players switch
+      this.drop(); this.schedule(0); return;
+    }
     this.why = why;
     this.retry++;
     this.drop();

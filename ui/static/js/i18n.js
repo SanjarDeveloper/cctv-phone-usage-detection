@@ -57,6 +57,7 @@ const D = {
   'Video paused while this camera is off screen.': ['Видео приостановлено, пока камера вне экрана.', 'Kamera ekranda ko‘rinmayotganda video to‘xtatilgan.'],
   'Video service unavailable': ['Видеосервис недоступен', 'Video xizmati mavjud emas'], 'Connection lost': ['Соединение потеряно', 'Ulanish uzildi'],
   'Connection interrupted': ['Соединение прервано', 'Ulanish uzilib qoldi'], 'No video received': ['Видео не поступает', 'Video kelmayapti'],
+  'Sign in required': ['Требуется вход', 'Tizimga kirish talab qilinadi'], 'Video decode error': ['Ошибка декодирования видео', 'Videoni dekodlashda xatolik'],
   'Could not start video': ['Не удалось запустить видео', "Videoni ishga tushirib bo'lmadi"], 'No connection': ['Нет соединения', "Ulanish yo'q"],
   'retrying automatically': ['автоматический повтор', 'avtomatik qayta urinish'],
   'Focus (double-click video)': ['Во весь экран (двойной щелчок)', "To'liq ekran (ikki marta bosing)"], 'Esc to close': ['Esc — закрыть', 'Yopish — Esc'],
