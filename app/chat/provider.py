@@ -524,7 +524,7 @@ class LocalLlamaProvider(OpenAICompatibleProvider):
         if not self.configured:
             raise ProviderUnavailable("local model not enabled")
         payload = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": max_tokens,
-                   "stream": True, "chat_template_kwargs": {"enable_thinking": False},
+                   "stream": True, "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False},
                    "response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": schema}}}
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
         t = time.perf_counter()

@@ -433,10 +433,12 @@ class Assistant:
                                                                           if k in ReportSpec.model_fields}) for r in filled])
                     interpreter = p.name
                 elif hasattr(p, "interpret_turn"):
-                    tp, usage = await p.interpret_turn(question, cameras=list(access.cameras),
+                    mt, usage = await p.interpret_turn(question, cameras=list(access.cameras),
                                                        context=T.state_for_model(state, access), today=today,
                                                        lang=lang, cancel=cancel)
-                    interpreter, from_model = p.name, True
+                    rt = interpret_rules_turn(question, list(access.cameras), state, today)
+                    tp, source = T.arbitrate(mt, rt, has_context=bool(state.get("last")))
+                    interpreter, from_model = (p.name if source == "model" else p.name + "+rules"), source == "model"
                 elif isinstance(p, RulesProvider):
                     tp = interpret_rules_turn(question, list(access.cameras), state, today)
                     interpreter = p.name

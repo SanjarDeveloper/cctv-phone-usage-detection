@@ -288,3 +288,25 @@ def fill_pending(pending: dict, c: Constraints, question: str, people: list[dict
             r["employees"] = pick
             return reqs
     return None
+
+
+def arbitrate(model: TurnPlan, rules: TurnPlan, *, has_context: bool) -> tuple[TurnPlan, str]:
+    """Where the deterministic layer is STRUCTURALLY confident it wins over the model; otherwise the model
+    interprets (paraphrases, dates the parser does not know). Measured reason: on the held-out set the
+    1.7B model missed follow-up references, which silently re-ran default-scope reports.
+    Returns (plan, "model" | "rules")."""
+    if rules.intent == "out_of_scope" and rules.out_of_scope_reason == "judgement":
+        return rules, "rules"
+    if has_context and rules.uses_context and rules.intent == "answer":
+        return rules, "rules"                      # "and yesterday?", "only office2", "that", "more than ..."
+    if model.intent in ("greeting", "capabilities") and rules.intent == "out_of_scope":
+        return rules, "rules"
+    if model.intent == "clarify" and rules.intent == "answer" and rules.requests:
+        return rules, "rules"                      # the model gave up on something the parser represents
+    if model.intent == "answer" and rules.intent == "out_of_scope" and rules.out_of_scope_reason == "unrelated" \
+            and not model.requests:
+        return rules, "rules"
+    if rules.declined_unrelated and rules.intent == "answer" and \
+            (not model.declined_unrelated or len(model.requests) > len(rules.requests)):
+        return rules, "rules"                      # mixed question: the unrelated part must be declined
+    return model, "model"
