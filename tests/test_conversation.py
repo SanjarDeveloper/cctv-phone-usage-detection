@@ -79,49 +79,73 @@ def use(env, turns, narrations=None, delay=0.0):
 def test_model_turn_with_two_requests_and_verified_narration(env):
     p = use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}},'
                   '{"report":"usage_ranking","group_by":"camera","period":{"kind":"today"}}]}'],
-            ["Today {F3} of supported phone use was recorded in {F4}; the busiest camera was {F8} with {F9}."])
+            [lambda cl: "Here is what I found. " + " ".join("{%s}" % c.id for c in cl if c.required)])
     c = login()
     a = ask(c, conv(c), "How much phone usage today, and which camera had the most?")
     assert a["kind"] == "report" and [x["report"] for x in a["interpreted"]] == ["usage_summary", "usage_ranking"]
-    assert a["interpreter"]["local"] is True and a["reply_state"] == "verified"
-    assert a["reply"] == "Today 41 s of supported phone use was recorded in 8 incidents; the busiest camera was office2 with 36 s."
+    assert a["interpreter"]["local"] is True and a["reply_state"] == "model"
+    assert a["reply"].startswith("Here is what I found. Today (00:00–11:40): 41 s of supported phone use recorded in 8 incidents.")
+    assert "office2 recorded the most supported phone use: 36 s." in a["reply"]
     assert any(b.get("type") == "heading" for b in a["blocks"])            # second report's deterministic card
-    facts_sent = p.calls[-1]["facts"]
-    assert all(set(f) == {"id", "meaning", "value_type"} for f in facts_sent)   # the model sees NO values
+    sent = p.calls[-1]["claims"]
+    assert all(set(x) == {"id", "kind", "required", "sentence"} for x in sent)   # whole server sentences, nothing to fill in
 
 
-@pytest.mark.parametrize("text,reason", [
-    ("Today 41 s were recorded.", "number_outside_fact"),
-    ("office2 had {F3}.", "name_outside_fact"),
-    ("That is more than {F5}.", "comparison_outside_fact"),
-    ("People were lazy: {F4}.", "cause_or_judgement"),
-    ("Usage was {F99}.", "unknown_placeholder"),
-    ("I cannot say.", "no_facts_used"),
-    ("<b>{F4}</b>", "markup_or_length"),
+# ---------------------------------------------------------------- typed-claim replies (REPORTING.md §11.8)
+def _req(claims, extra=""):
+    """an arrangement that keeps every REQUIRED claim, plus `extra` free text"""
+    return " ".join("{%s}" % c.id for c in claims if c.required) + (" " + extra if extra else "")
+
+
+SUMMARY = '{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'
+
+
+@pytest.mark.parametrize("arr,reason", [
+    (lambda cl: _req(cl, "Today it was busy."), "time_outside_claim"),
+    (lambda cl: _req(cl, "It was 41 s."), "number_outside_claim"),
+    (lambda cl: _req(cl, "Mostly office2."), "name_outside_claim"),
+    (lambda cl: _req(cl, "That is more than before."), "comparison_outside_claim"),
+    (lambda cl: _req(cl, "People were lazy."), "cause_or_judgement_outside_claim"),
+    (lambda cl: _req(cl, "Only this."), "quantity_outside_claim"),
+    (lambda cl: _req(cl, "It was not much."), "negation_outside_claim"),
+    (lambda cl: _req(cl, "{C99}"), "unknown_claim"),
+    (lambda cl: "Here is the answer.", "required_claim_missing"),
+    (lambda cl: _req(cl, "{C1}"), "repeated_claim"),
+    (lambda cl: "<b>" + _req(cl) + "</b>", "markup_or_length"),
 ])
-def test_invalid_narration_falls_back_to_deterministic_report(env, text, reason):
-    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'], [text])
+def test_invalid_arrangement_falls_back_to_the_server_reply(env, arr, reason):
+    use(env, [SUMMARY], [arr])
     c = login()
     a = ask(c, conv(c), "How much phone usage today?")
-    assert a["kind"] == "report" and a["reply_state"] == "fallback" and "reply" not in a
-    assert a["reply_fallback_reason"] == reason
-    assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."   # the real report still shown
+    tr = server._assistant_obj().last_trace
+    assert a["kind"] == "report" and a["reply_state"] == "template" and tr["reply_reason"] == reason
+    assert a["reply"].startswith("Today (00:00–11:40): 41 s of supported phone use recorded in 8 incidents.")
+    assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."
 
 
-def test_narration_provider_failure_is_a_fallback_not_an_error(env):
-    use(env, ['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"today"}}]}'], [ProviderTimeout()])
+def test_valid_arrangement_is_shown_and_keeps_required_limitations(env):
+    use(env, [SUMMARY], [lambda cl: "Here is what I found. " + _req(cl)])
     c = login()
     a = ask(c, conv(c), "How much phone usage today?")
-    assert a["kind"] == "report" and a["reply_state"] == "fallback" and a["reply_fallback_reason"] == "provider_timeout"
+    assert a["reply_state"] == "model" and a["reply"].startswith("Here is what I found. Today (00:00–11:40): 41 s of supported")
+    assert "still in progress" in a["reply"] and "without an exact duration" in a["reply"]   # material limitations
 
 
-def test_comparison_direction_comes_from_server_facts(env):
+def test_arrangement_provider_failure_is_not_an_error(env):
+    use(env, [SUMMARY], [ProviderTimeout()])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today?")
+    assert a["kind"] == "report" and a["reply_state"] == "template" and a["reply"]
+    assert server._assistant_obj().last_trace["reply_reason"] == "provider_timeout"
+
+
+def test_comparison_direction_and_size_come_from_the_server(env):
     use(env, ['{"intent":"answer","requests":[{"report":"compare_usage","period":{"kind":"today"},"compare_to":{"kind":"yesterday"}}]}'],
-        ["{F1} had {F6} phone use than {F3}: {F4} versus {F5}."])
+        [lambda cl: _req(cl) + " " + " ".join("{%s}" % c.id for c in cl if c.kind == "comparison" and not c.required)])
     c = login()
     a = ask(c, conv(c), "Compare today with yesterday")
-    assert a["reply_state"] == "verified"
-    assert "more phone use" in a["reply"] and "41 s versus 7 s" in a["reply"]
+    assert a["reply_state"] == "model"
+    assert "34 s more than yesterday" in a["reply"] and "41 s" in a["reply"] and "7 s" in a["reply"]
 
 
 # ---------------------------------------------------------------- invented / dropped restrictions

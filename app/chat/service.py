@@ -23,6 +23,7 @@ from app.chat.responses import MSG, SUGGESTIONS, render, simple, t
 from app.chat.schemas import Interpretation, ReportSpec, TurnPlan, to_turn
 from app.chat import turn as T
 from app.chat import narrate as N
+from app.chat import claims as CL
 from app.analytics.schema import migrate_assistant
 
 log = logging.getLogger("phonewatch.assistant")
@@ -479,12 +480,14 @@ class Assistant:
             stage("retrieving")
             answer, new_state, outcome, rep_name, results = await self._answer_turn(tr, state, access, lang, as_of, tz,
                                                                                     cancel, deadline)
-            # generated narration is OFF unless explicitly enabled (placeholder validation does not prove
-            # semantic truth - see REPORTING.md §11.6)
-            narrate_on = bool(self.cfg.get("narrate", False)) and from_model and hasattr(self.provider, "narrate")
-            if narrate_on and results and answer.get("kind") == "report":
+            # natural reply (REPORTING.md §11.8): assistant.narrate = false | "template" | "model".
+            # Facts are ALWAYS server sentences (typed claims); "model" only lets the local model arrange them.
+            mode = self.cfg.get("narrate", False)
+            mode = "model" if mode is True else mode
+            if mode in ("template", "model") and results and answer.get("kind") == "report":
                 stage("preparing")
-                await self._narrate(answer, results, question, lang, access, people, cancel, deadline)
+                use_model = mode == "model" and interpreter.startswith("local:") and hasattr(self.provider, "arrange")
+                await self._reply(answer, results, question, lang, access, people, cancel, deadline, use_model, trace)
         except Cancelled:
             answer, new_state, outcome = simple("error", t(MSG, "e_cancelled", lang), code="cancelled"), None, "cancelled"
         except ProviderError as e:
@@ -605,7 +608,6 @@ class Assistant:
         specs = [{k: v for k, v in r["plan"].spec.items() if k not in ("employee_ids", "exclude_employee_ids")}
                  for r in records]
         new_scope = T.scope_of(specs[0]) if len(specs) == 1 else {}
-        outs = [r["result"] for r in records if r["status"] == "ok"]
         ok = [r for r in records if r["status"] == "ok"]
         outcome = "denied" if tr.kind == "denied" else "ok" if ok else records[0]["status"]
         if not ok:
@@ -614,7 +616,7 @@ class Assistant:
             answer["notes"] = notes + answer.get("notes", [])
             answer["_scope"] = scope
         return answer, {"v": 3, "scope": new_scope, "last": specs, "pending": None}, outcome, \
-            ",".join(r["plan"].spec["report"] for r in records), outs
+            ",".join(r["plan"].spec["report"] for r in records), ok
 
     def _interpreted(self, plan, out: dict, access: Access, status: str = "ok") -> dict:
         s = plan.spec
@@ -689,6 +691,33 @@ class Assistant:
         if plan.declined_unrelated:
             answer["notes"].append(t(MSG, "declined_part", lang))
         return answer, out, "ok", None
+
+    async def _reply(self, answer, records, question, lang, access, people, cancel, deadline, use_model, trace):
+        """Natural reply from typed claims. The deterministic composition is always available; the model may
+        only re-arrange claims and is shown only when `claims.validate` accepts its text."""
+        claims = CL.build_claims(records, lang)
+        if not claims:
+            return
+        answer["reply"], answer["reply_state"] = CL.compose(claims), "template"
+        trace["claims"] = [{"id": c.id, "kind": c.kind, "required": c.required, **{k: v for k, v in c.fields.items()
+                                                                                   if k != "employees"}} for c in claims]
+        if not use_model or time.monotonic() > deadline - 1:
+            return
+        forbidden = set(access.cameras) | {p["display_name"] for p in people or []} | \
+            {tok for p in people or [] for tok in p["display_name"].split() if len(tok) >= 3}
+        try:
+            text, _ = await self.provider.arrange(question, claims, lang, cancel=cancel, deadline=deadline)
+        except Cancelled:
+            raise
+        except (ProviderError, ValueError) as e:
+            trace["reply_reason"] = getattr(e, "code", "bad_output")
+            return
+        reason = CL.validate(text, claims, forbidden)
+        trace["reply_model_text"], trace["reply_reason"] = text, reason
+        if reason:
+            self.stats["narration_rejected"] = self.stats.get("narration_rejected", 0) + 1
+            return
+        answer["reply"], answer["reply_state"] = CL.render(text, claims), "model"
 
     async def _narrate(self, answer, outs, question, lang, access, people, cancel, deadline):
         """Model-written reply grounded in server facts; shown only if it validates."""

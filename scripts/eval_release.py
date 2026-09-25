@@ -44,7 +44,7 @@ def load_set(name):
     return mod.CONVS, getattr(mod, "PEOPLE", [])
 
 
-def make(tmp: Path, conv: dict, provider_cfg: dict, people: list):
+def make(tmp: Path, conv: dict, provider_cfg: dict, people: list, narrate=False):
     db = tmp / f"{conv['id']}.db"
     build(str(db))
     if conv.get("people"):
@@ -53,7 +53,7 @@ def make(tmp: Path, conv: dict, provider_cfg: dict, people: list):
             idn.create(n, "eval")
     emp_roles = ["superadmin"] + (["admin"] if conv["role"] == "admin_with_employee" else [])
     cfg = {"reporting": {"timezone": "Asia/Tashkent"}, "episode": {"usage_s": 3.0, "pos_ttl_s": 1.2, "end_s": 6.0},
-           "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": emp_roles, "narrate": False,
+           "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": emp_roles, "narrate": narrate,
                          "provider": provider_cfg, "rate_per_minute": 10_000, "report_timeout_s": 60,
                          "turn_deadline_s": 120}}
     a = Assistant(lambda: cfg, str(db), str(tmp / f"{conv['id']}_a.db"), session_id=lambda: "s1", get_cams=lambda: CAMS)
@@ -152,7 +152,7 @@ def check_turn(exp: dict, ans: dict, trace: dict, last_model_spec: dict | None):
     return out
 
 
-async def run(set_name, provider_cfg, meta, out_path: Path, label: str):
+async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=False):
     convs, people = load_set(set_name)
     tmp = Path(tempfile.mkdtemp())
     stats = defaultdict(Counter)
@@ -160,7 +160,7 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str):
     fails = []
     with out_path.open("w", encoding="utf-8") as f:
         for conv in convs:
-            a, cfg = make(tmp, conv, provider_cfg, people)
+            a, cfg = make(tmp, conv, provider_cfg, people, narrate)
             role = "admin" if conv["role"] == "admin_with_employee" else conv["role"]
             user = f"eval_{conv['id']}"
             cid = a.create_conversation(user)["id"]
@@ -196,6 +196,8 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str):
                     st["ms"] += ms
                     st["rules_override"] += bool(tr.get("source") == "rules")
                     st["model_error"] += bool(tr.get("model_error"))
+                    if ans.get("reply_state"):
+                        st["reply_" + ans["reply_state"]] += 1
                 rec = {"set": set_name, "label": label, "conv": conv["id"], "turn": i, "lang": conv["lang"], "role": role,
                        "question": q, "reference_time": "2026-09-24T11:40:00+05:00", "context_in": tr.get("context_in"),
                        "expected": {k: (list(v) if isinstance(v, tuple) else v) for k, v in exp.items()},
@@ -206,6 +208,9 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str):
                                                                       "headline": ans.get("headline"),
                                                                       "notes": ans.get("notes")},
                        "interpreter": (ans.get("interpreter") or {}).get("name"),
+                       "reply": ans.get("reply"), "reply_state": ans.get("reply_state"),
+                       "reply_reason": tr.get("reply_reason"), "reply_model_text": tr.get("reply_model_text"),
+                       "claims": tr.get("claims"),
                        "pass": {"A": res["A"] is None or not res["A"], "B": not res["B"], "C": not res["C"]},
                        "reasons": (res["A"] or []) + res["B"] + res["C"], "silent_scope": res["silent"],
                        "latency_ms": ms, "model_ms": tr.get("model_ms"), "queue_ms": tr.get("queue_ms"),
@@ -228,6 +233,7 @@ def main():
     ap.add_argument("--model-rev", default="")
     ap.add_argument("--runtime", default="")
     ap.add_argument("--label", default="untuned")
+    ap.add_argument("--narrate", default="false", choices=("false", "template", "model"))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     pcfg = {"name": "rules"} if a.provider == "rules" else {
@@ -244,7 +250,7 @@ def main():
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    stats, overrides, fails = asyncio.run(run(a.set, pcfg, meta, out, a.label))
+    stats, overrides, fails = asyncio.run(run(a.set, pcfg, meta, out, a.label, False if a.narrate == "false" else a.narrate))
     summary = {"set": a.set, "label": a.label, **meta, "seconds": round(time.perf_counter() - t0, 1),
                "by_lang": {k: dict(v) for k, v in stats.items()}, "rule_overrides": dict(overrides)}
     Path(str(out) + ".summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -260,6 +266,8 @@ def main():
         line += (f"  silent {st['silent']}  clarify-instead {st['clarified_instead_of_answer']}  "
                  f"rules-override {st['rules_override']}  model-errors {st['model_error']}  avg {st['ms'] / n:6.0f} ms")
         print(line)
+        if st.get("reply_model") or st.get("reply_template"):
+            print(f"      replies: model-arranged {st['reply_model']}  server-composed {st['reply_template']}")
     if overrides:
         print("  overrides:", dict(overrides))
     for r in fails:

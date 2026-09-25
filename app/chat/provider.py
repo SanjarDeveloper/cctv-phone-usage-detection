@@ -677,6 +677,21 @@ class LocalLlamaProvider(OpenAICompatibleProvider):
         except (ValueError, ValidationError):
             raise ProviderBadOutput("schema violation")
 
+    async def arrange(self, question, claims, lang, cancel=None, deadline=None):
+        """The model orders server-written claims ({C1}..) with a few connecting words - it states no fact."""
+        from app.chat import claims as CL
+        from app.chat.schemas import Narration
+        msg = json.dumps({"question": question, "claims": [c.prompt() for c in claims]}, ensure_ascii=False)
+        text, usage = await self._chat([{"role": "system", "content": CL.SYSTEM.format(lang_name=CL.LANG_NAME[lang])},
+                                        {"role": "user", "content": msg}], Narration.model_json_schema(),
+                                       self.narrate_tokens, cancel, deadline)
+        if getattr(usage, "finish", None) == "length":
+            raise ProviderBadOutput("truncated")
+        try:
+            return Narration.model_validate(json.loads(text)).text, usage
+        except (ValueError, ValidationError):
+            raise ProviderBadOutput("arrangement schema violation")
+
     async def narrate(self, question, facts, lang, cancel=None, deadline=None):
         from app.chat import narrate as N
         from app.chat.schemas import Narration
@@ -711,6 +726,13 @@ class MockTurnProvider:
             return TurnPlan.model_validate(json.loads(o)), Usage(self.name, 1, 10, 5)
         except (ValueError, ValidationError):
             raise ProviderBadOutput("schema violation")
+
+    async def arrange(self, question, claims, lang, cancel=None, deadline=None):
+        self.calls.append({"arrange": question, "claims": [c.prompt() for c in claims]})
+        o = self.narrations.pop(0) if self.narrations else ProviderUnavailable("no arrangement")
+        if isinstance(o, Exception):
+            raise o
+        return (o(claims) if callable(o) else o), Usage(self.name, 1, 10, 5)
 
     async def narrate(self, question, facts, lang, cancel=None, deadline=None):
         self.calls.append({"narrate": question, "facts": facts.as_prompt()})

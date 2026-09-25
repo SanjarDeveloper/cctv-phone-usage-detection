@@ -1,0 +1,269 @@
+"""Typed claims: natural replies whose facts are written ONLY by the server (REPORTING.md §11.8).
+
+Pipeline for one answer:
+  1. `build_claims(records, lang)` turns each executed request (plan + report output + its rendered card)
+     into typed claims. A claim binds subject, metric, period, camera scope, value and unit, and carries a
+     complete, localized sentence rendered HERE from the same formatters as the evidence card. Relations
+     (more/less/same, ranking order, ties, missing data, limitations) are computed in code, never by a model.
+  2. The model (optional) only ARRANGES: it returns {"text": "..."} made of claim placeholders {C1}.. plus
+     short connecting words. `validate` rejects any text that states something itself: digits, names,
+     cameras, time words, units, comparisons, quantifiers, negations, causes/judgements, unknown or repeated
+     claims, or a missing REQUIRED claim (the direct answer and every material limitation).
+  3. `compose(claims)` is the deterministic reply used when the model is off, fails or is rejected - so the
+     user always gets a natural reply and every fact in it is a server sentence.
+No second model judges the first one; validation is deterministic.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from app.chat import responses as R
+
+
+@dataclass
+class Claim:
+    id: str
+    kind: str                     # headline | camera_split | top_camera | runner_up | unassigned | comparison | caveat
+    text: str                     # complete localized sentence, rendered by the server
+    required: bool = False
+    fields: dict = field(default_factory=dict)   # the typed binding (subject, metric, period, cameras, value, unit)
+
+    def prompt(self) -> dict:
+        return {"id": self.id, "kind": self.kind, "required": self.required, "sentence": self.text}
+
+
+# limitations that change what a number MEANS: they must be stated whenever present
+MATERIAL = ("live_in_progress", "missing_durations", "interrupted", "boundary_ambiguous", "partial_period",
+            "employee_exclusion_assigned_only", "employee_filter_assigned_only", "coverage")
+
+S = {  # extra fact sentences; every value is formatted by the card formatters
+    "camera_split": {"en": "By camera: {parts}.", "ru": "По камерам: {parts}.", "uz": "Kameralar bo'yicha: {parts}."},
+    "top_camera": {"en": "Most of it was recorded on {cam} ({v}).", "ru": "Больше всего — на камере {cam} ({v}).",
+                   "uz": "Eng ko'pi {cam} kamerasida qayd etilgan ({v})."},
+    "runner_up": {"en": "Next is {who} with {v}.", "ru": "Далее — {who}: {v}.", "uz": "Keyingisi — {who}: {v}."},
+    "unassigned": {"en": "{v} is not assigned to anyone yet.", "ru": "{v} пока ни за кем не закреплено.",
+                   "uz": "{v} hali hech kimga biriktirilmagan."},
+    "cmp_more": {"en": "That is {d} more than {b}.", "ru": "Это на {d} больше, чем {b}.", "uz": "Bu {b}ga nisbatan {d} ko'proq."},
+    "cmp_less": {"en": "That is {d} less than {b}.", "ru": "Это на {d} меньше, чем {b}.", "uz": "Bu {b}ga nisbatan {d} kamroq."},
+    "cmp_same": {"en": "That is the same as {b}.", "ru": "Это столько же, сколько {b}.", "uz": "Bu {b} bilan bir xil."},
+    # ONE caveat sentence for every material limitation (all of them can only make the real figure higher)
+    "caveat": {"en": "Please note: {items}, so the true figure may be higher.",
+               "ru": "Обратите внимание: {items}, поэтому реальная цифра может быть выше.",
+               "uz": "E'tibor bering: {items}, shuning uchun haqiqiy ko'rsatkich yuqoriroq bo'lishi mumkin."},
+    "and": {"en": " and ", "ru": " и ", "uz": " va "},
+    "on_cams": {"en": "on {c}", "ru": "камера {c}", "uz": "{c} kamerasi"},
+    "for_people": {"en": "for {p}", "ru": "сотрудник {p}", "uz": "{p} uchun"},
+}
+CAVEAT = {
+    "live": {"en": ("{n} incident still in progress", "{n} incidents still in progress"),
+             "ru": "ещё идут инциденты: {n}", "uz": "hali davom etayotgan hodisalar: {n}"},
+    "no_time": {"en": ("{n} older incident without an exact duration", "{n} older incidents without an exact duration"),
+                "ru": "инциденты без точной длительности: {n}", "uz": "aniq davomiyligi yo'q hodisalar: {n}"},
+    "interrupted": {"en": ("{n} incident cut short by a restart", "{n} incidents cut short by a restart"),
+                    "ru": "инциденты, прерванные перезапуском: {n}", "uz": "qayta ishga tushirish bilan uzilgan hodisalar: {n}"},
+    "cov_unknown": {"en": "detection uptime unknown for {p} of the period", "ru": "время работы обнаружения неизвестно для {p} периода",
+                    "uz": "davrning {p} qismida aniqlash ishlagani noma'lum"},
+    "cov_low": {"en": "detection running for only {p} of the period", "ru": "обнаружение работало лишь {p} периода",
+                "uz": "aniqlash davrning faqat {p} qismida ishlagan"},
+}
+
+
+def _caveat_item(key, lang, **kw):
+    v = CAVEAT[key][lang]
+    if isinstance(v, tuple):
+        v = v[0 if kw.get("n") == 1 else 1]
+    return v.format(**kw)
+
+
+def _lower_first(s: str) -> str:
+    return s[:1].lower() + s[1:] if s[:1].isupper() and not s[1:2].isupper() else s
+
+
+def build_claims(records: list[dict], lang: str) -> list[Claim]:
+    """records: [{"plan", "status", "result", "answer"}] of ONE turn, in request order (ok ones only)."""
+    out: list[Claim] = []
+
+    def add(kind, text, required=False, **fields):
+        out.append(Claim(f"C{len(out) + 1}", kind, text.strip(), required, fields))
+
+    for rec in records:
+        if rec.get("status") != "ok" or not rec.get("result"):
+            continue
+        r, card = rec["result"], rec.get("answer") or {}
+        rep, tz, res = r.get("report"), r.get("timezone", ""), r.get("result") or {}
+        period = R.period_label(r["period"], lang, tz) if r.get("period") else None
+        cams = (r.get("cameras") or {}).get("included") or []
+        base = {"report": rep, "period": period, "cameras": cams,
+                "employees": (r.get("filters") or {}).get("employees"),
+                "exclude_employees": (r.get("filters") or {}).get("exclude_employees")}
+        # 1. the direct answer = the card headline (same text the card shows)
+        if card.get("headline"):
+            head = card["headline"]
+            if period and rep != "compare_usage":
+                # every direct answer states its own period AND any restricted scope (cameras / person), so a
+                # reply read on its own can never be taken for the whole office or another day
+                spec = (rec.get("plan").spec if rec.get("plan") is not None else {}) or {}
+                scope = [period]
+                if spec.get("cameras") or spec.get("exclude_cameras"):
+                    scope.append(S["on_cams"][lang].format(c=", ".join(cams)))
+                if base["employees"]:
+                    scope.append(S["for_people"][lang].format(p=", ".join(base["employees"])))
+                sep = ", " if re.match(r"^[^.:]{0,40}:", head) else ": "
+                head = ", ".join(scope) + sep + (_lower_first(head) if lang != "uz" else head)
+            add("headline", head, True, **base)
+        # 2. extra typed facts
+        if rep == "usage_summary":
+            per = res.get("per_camera") or {}
+            nz = {c: v for c, v in per.items() if v["supported_s"] > 0}
+            if len(per) > 1 and len(nz) > 1:
+                top = max(nz.items(), key=lambda kv: kv[1]["supported_s"])
+                tie = [c for c, v in nz.items() if v["supported_s"] == top[1]["supported_s"]]
+                if len(tie) == 1:
+                    add("top_camera", S["top_camera"][lang].format(cam=top[0], v=R.fmt_dur(top[1]["supported_s"], lang)),
+                        **base, camera=top[0], metric="supported_s", value=top[1]["supported_s"], unit="s")
+                parts = ", ".join(f"{c} {R.fmt_dur(v['supported_s'], lang)}" for c, v in per.items())
+                add("camera_split", S["camera_split"][lang].format(parts=parts), **base, metric="supported_s",
+                    value={c: v["supported_s"] for c, v in per.items()}, unit="s")
+            if res.get("unassigned") is not None and not res.get("excluded"):   # the exclusion headline says it
+                add("unassigned", S["unassigned"][lang].format(v=R.fmt_dur(res["unassigned"]["supported_s"], lang)),
+                    **base, metric="supported_s", value=res["unassigned"]["supported_s"], unit="s", subject="unassigned")
+        elif rep == "compare_usage":
+            d = res.get("delta_supported_s", 0.0)
+            b = R.period_label(r["compare_period"], lang, tz)
+            key = "cmp_more" if d > 0 else "cmp_less" if d < 0 else "cmp_same"
+            add("comparison", S[key][lang].format(d=R.fmt_dur(abs(d), lang), b=b if lang != "en" else _lower_first(b)),
+                **base, metric="supported_s", value=d, unit="s", direction=key[4:], other_period=b)
+        elif rep == "usage_ranking":
+            rows = r.get("rows") or []
+            by_count = (r.get("ranking") or {}).get("metric") == "incident_count"
+            key = "incidents" if by_count else "supported_s"
+            if len(rows) >= 2 and rows[1][key] > 0 and rows[1][key] != rows[0][key]:
+                third_tie = len(rows) > 2 and rows[2][key] == rows[1][key]
+                if not third_tie:
+                    v = str(rows[1]["incidents"]) if by_count else R.fmt_dur(rows[1]["supported_s"], lang)
+                    add("runner_up", S["runner_up"][lang].format(who=rows[1]["label"], v=v), **base, rank=2,
+                        subject=rows[1]["label"], metric=key, value=rows[1][key])
+            un = r.get("unassigned")
+            if un is not None and not r.get("insufficient_identity") and un.get("supported_s", 0) > 0:
+                add("unassigned", S["unassigned"][lang].format(v=R.fmt_dur(un["supported_s"], lang)), **base,
+                    metric="supported_s", value=un["supported_s"], unit="s", subject="unassigned")
+        # 3. material limitations -> ONE required caveat sentence (the card keeps the full list)
+        comp, lim = res.get("completeness") or {}, set(r.get("limitations") or [])
+        items = []
+        if "live_in_progress" in lim and comp.get("live"):
+            items.append(_caveat_item("live", lang, n=comp["live"]))
+        no_time = (comp.get("missing", 0) if "missing_durations" in lim else 0) + \
+                  (comp.get("ambiguous", 0) if "boundary_ambiguous" in lim else 0)
+        if no_time:
+            items.append(_caveat_item("no_time", lang, n=no_time))
+        if "interrupted" in lim and comp.get("interrupted"):
+            items.append(_caveat_item("interrupted", lang, n=comp["interrupted"]))
+        cov = res.get("coverage") or {}
+        zero_unmonitored = res.get("incidents") == 0 and cov and cov.get("monitored_share", 0) == 0
+        if cov and not zero_unmonitored:                   # that headline already says detection did not run
+            if cov.get("unknown_share", 0) > 0.05:
+                items.append(_caveat_item("cov_unknown", lang, p=R.pct(cov["unknown_share"], lang)))
+            elif cov.get("monitored_share", 1) < 0.95:
+                items.append(_caveat_item("cov_low", lang, p=R.pct(cov["monitored_share"], lang)))
+        if items:
+            joined = ", ".join(items[:-1]) + S["and"][lang] + items[-1] if len(items) > 1 else items[0]
+            add("caveat", S["caveat"][lang].format(items=joined), True, **base,
+                codes=sorted(lim & set(MATERIAL)), coverage=bool(cov))
+    return out
+
+
+def compose(claims: list[Claim], max_optional: int = 2) -> str:
+    """Deterministic natural reply: every direct answer, up to `max_optional` supporting facts, every required
+    limitation - in that order. Used when the model is off, fails or is rejected."""
+    heads = [c for c in claims if c.kind == "headline"]
+    extra = [c for c in claims if c.kind in ("top_camera", "runner_up", "unassigned", "comparison")][:max_optional]
+    lims = [c for c in claims if c.kind == "caveat"]
+    return tidy(" ".join(c.text for c in heads + extra + lims))
+
+
+# ---------------------------------------------------------------- validation of a model arrangement
+PH = re.compile(r"\{(C\d{1,2})\}")
+FORBIDDEN = {  # outside placeholders the model may not STATE anything
+    "comparison": r"\b(?:more|less|fewer|most|least|higher|lower|greater|smaller|bigger|increase\w*|decrease\w*|rose|fell|drop\w*|"
+                  r"doubl\w*|twice|same|equal|top|first|second|last|больше|меньше|выше|ниже|вырос\w*|снизил\w*|вдвое|"
+                  r"одинаков\w*|столько|первы\w*|втор\w*|последн\w*|ko'proq|kamroq|ko'p|kam|oshdi|kamaydi|bir xil|birinchi|"
+                  r"ikkinchi|eng)\b",
+    "quantity": r"\b(?:only|all|every|none|no one|nobody|nothing|several|many|few|some|about|around|almost|nearly|just|"
+                r"total|whole|entire|half|always|never|often|rarely|только|все|всего|всех|никто|ничего|несколько|много|мало|"
+                r"около|почти|целый|половин\w*|всегда|никогда|часто|faqat|hamma|barcha|hech|bir necha|ko'plab|taxminan|"
+                r"deyarli|jami|butun|yarim|doim|hech qachon|tez-tez)\b",
+    "negation": r"\b(?:not|no|n't|without|не|нет|без|emas|yo'q|siz)\b|n't\b",
+    "time": r"\b(?:today|yesterday|tomorrow|morning|afternoon|evening|night|week\w*|month\w*|year\w*|day\w*|hour\w*|minute\w*|"
+            r"second\w*|monday|tuesday|wednesday|thursday|friday|saturday|sunday|now|recent\w*|earlier|later|сегодня|вчера|"
+            r"завтра|утр\w*|днём|вечер\w*|ноч\w*|недел\w*|месяц\w*|год\w*|дн\w*|час\w*|минут\w*|секунд\w*|сейчас|недавн\w*|"
+            r"bugun|kecha|ertaga|ertalab|kechqurun|tun|hafta\w*|oy|yil|kun\w*|soat|daqiqa|soniya|hozir)\b",
+    "cause_or_judgement": r"\b(?:because|due|caused?|reason|so that|therefore|lazy|laziness|productiv\w*|unproductive|slack\w*|"
+                          r"disciplin\w*|punish\w*|fire[ds]?|misconduct|motivat\w*|should|must|потому|из-за|поэтому|причин\w*|"
+                          r"ленив\w*|продуктив\w*|наказ\w*|уволь\w*|дисциплин\w*|мотивац\w*|должн\w*|sababli|chunki|sabab\w*|"
+                          r"dangasa\w*|jazo\w*|intizom\w*|samarador\w*|kerak)\b",
+    "unit": r"%|\b(?:sec|secs|min|mins|hrs?|percent|процент\w*|сек|мин|foiz)\b",
+}
+MAX_FREE_WORDS = 24
+
+
+def validate(text: str, claims: list[Claim], forbidden_literals: set) -> str | None:
+    """None when the arrangement states nothing itself and keeps every required claim, else a reason code."""
+    if not isinstance(text, str) or not text.strip():
+        return "empty"
+    if len(text) > 700 or re.search(r"[<>`*_#\[\]|]|https?:|\n\s*\n", text):
+        return "markup_or_length"
+    ids = PH.findall(text)
+    known = {c.id for c in claims}
+    if any(i not in known for i in ids):
+        return "unknown_claim"
+    if len(ids) != len(set(ids)):
+        return "repeated_claim"
+    missing = [c.id for c in claims if c.required and c.id not in ids]
+    if missing:
+        return "required_claim_missing"
+    bare = PH.sub(" ", text)
+    if re.search(r"\{|\}", bare):
+        return "malformed_placeholder"
+    low = " " + bare.lower().replace("’", "'") + " "
+    for lit in forbidden_literals:
+        if lit and len(lit) >= 3 and re.search(rf"(?<![\w]){re.escape(lit.lower())}(?![\w])", low):
+            return "name_outside_claim"
+    if re.search(r"\d", bare):
+        return "number_outside_claim"
+    for why, rx in FORBIDDEN.items():
+        if re.search(rx, low):
+            return why + "_outside_claim"
+    if len(re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", bare)) > MAX_FREE_WORDS:
+        return "too_much_free_text"
+    return None
+
+
+def render(text: str, claims: list[Claim]) -> str:
+    by = {c.id: c.text for c in claims}
+    return tidy(PH.sub(lambda m: by[m.group(1)], text))
+
+
+def tidy(s: str) -> str:
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\.\s*\.", ".", s)
+    s = re.sub(r"\s+([,.;:!?])", r"\1", s)
+    s = re.sub(r"([.!?])\s+([a-zа-яё'])", lambda m: m.group(1) + " " + m.group(2).upper(), s)
+    return s[:1].upper() + s[1:] if s else s
+
+
+SYSTEM = """You arrange the reply of the Numenor phone-usage assistant in {lang_name}.
+
+You receive CLAIMS. Each claim is a complete, verified sentence with an id like C1. You may NOT state any fact
+yourself. Write a short, friendly reply that answers the user's question using ONLY claim placeholders such as
+{{C1}}, placed as whole sentences, plus a few connecting words (for example: "Here is what I found.", "Also,",
+"Please note:").
+
+Rules:
+- Include EVERY claim marked required=true, each exactly once. Optional claims only if they help answer.
+- Outside placeholders: no numbers, names, cameras, dates, times, units, comparisons, quantities, negations,
+  causes or opinions about people. Never explain why anyone used a phone.
+- At most 24 words of your own. Plain text, no lists or markdown.
+
+Return JSON only: {{"text": "..."}}"""
+LANG_NAME = {"en": "English", "ru": "Russian", "uz": "Uzbek (Latin script)"}
