@@ -77,6 +77,9 @@ def execute_report(db_path, as_of, session, access, cams_cfg, tz, spec, periods)
         R = Reports(snap, access, cams_cfg, tz)
         if spec.get("employee_ids"):
             R.employees = dict(zip(spec["employee_ids"], spec.get("employees") or spec["employee_ids"]))
+        if spec.get("exclude_employee_ids"):
+            R.exclude_employees = dict(zip(spec["exclude_employee_ids"],
+                                           spec.get("exclude_employees") or spec["exclude_employee_ids"]))
         P = periods.get("period")
         kw = dict(cameras=spec.get("cameras"), review=spec.get("review", "default"),
                   include_detector_only=bool(spec.get("include_detector_only")))
@@ -133,6 +136,7 @@ class Assistant:
         self.clock = time.time                            # injectable for reproducible tests
         self.report_cap = Capacity(int((get_cfg().get("assistant", {}) or {}).get("report_capacity", 4)))
         self._progress: dict[str, str] = {}
+        self.last_trace: dict | None = None               # evaluation only: raw interpretation, overrides, records
         db = self._adb()
         migrate_assistant(db)
         db.close()
@@ -407,14 +411,18 @@ class Assistant:
         deadline = time.monotonic() + float(self.cfg.get("turn_deadline_s", 60))
         state = T.load_state(context)
         new_state, outcome, rep_name, results = None, "error", None, []
+        trace: dict = {"as_of": as_of, "context_in": T.state_for_model(state, access)}
         try:
             stage("understanding")
             people = self._people(access)
             today = local_day(as_of, tz)
             from datetime import date as _d
             from app.chat.constraints import Constraints, extract
-            c = extract(question, list(access.cameras), _d.fromisoformat(today),
-                        [p["display_name"] for p in people or []]) if question else Constraints()
+            from app.chat.constraints import clauses
+            names = [p["display_name"] for p in people or []]
+            c = extract(question, list(access.cameras), _d.fromisoformat(today), names) if question else Constraints()
+            parts = clauses(question) if question else [question]
+            cc = [extract(x, list(access.cameras), _d.fromisoformat(today), names) for x in parts] if len(parts) > 1 else None
             if suggestion:
                 if suggestion == "what_supported":
                     tp = TurnPlan(intent="metric_help", term="supported_use")
@@ -433,12 +441,23 @@ class Assistant:
                                                                           if k in ReportSpec.model_fields}) for r in filled])
                     interpreter = p.name
                 elif hasattr(p, "interpret_turn"):
-                    mt, usage = await p.interpret_turn(question, cameras=list(access.cameras),
-                                                       context=T.state_for_model(state, access), today=today,
-                                                       lang=lang, cancel=cancel)
                     rt = interpret_rules_turn(question, list(access.cameras), state, today)
-                    tp, source = T.arbitrate(mt, rt, has_context=bool(state.get("last")))
-                    interpreter, from_model = (p.name if source == "model" else p.name + "+rules"), source == "model"
+                    try:
+                        mt, usage = await p.interpret_turn(question, cameras=list(access.cameras),
+                                                           context=T.state_for_model(state, access), today=today,
+                                                           lang=lang, cancel=cancel, deadline=deadline)
+                    except (ProviderError, ValueError) as e:
+                        # the model failed (timeout, busy, invalid/truncated output): the deterministic
+                        # interpreter answers and the answer is labelled "basic matching"
+                        trace.update(model_error=getattr(e, "code", "bad_output"))
+                        tp, interpreter, from_model = rt, "rules", False
+                        self.stats["provider_errors"] += 1
+                    else:
+                        tp, source, why = T.arbitrate(mt, rt, has_context=bool(state.get("last")),
+                                                      clauses=len(cc) if cc else 1)
+                        interpreter, from_model = (p.name if source == "model" else p.name + "+rules"), source == "model"
+                        trace.update(raw_model=mt.model_dump(exclude_none=True), rules=rt.model_dump(exclude_none=True),
+                                     source=source, override_reason=why)
                 elif isinstance(p, RulesProvider):
                     tp = interpret_rules_turn(question, list(access.cameras), state, today)
                     interpreter = p.name
@@ -450,11 +469,17 @@ class Assistant:
             if cancel.is_set():
                 raise Cancelled()
             tr = T.plan_turn(tp, state, access, c, question, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
-                             work=rc.get("work_schedule"), people=people, from_model=from_model)
+                             work=rc.get("work_schedule"), people=people, from_model=from_model,
+                             clause_constraints=cc if not suggestion else None)
+            trace.update(turn=tp.model_dump(exclude_none=True), kind=tr.kind, code=tr.code, notes=list(tr.notes),
+                         plans=[{k: v for k, v in p.spec.items() if k not in ("employee_ids", "exclude_employee_ids")}
+                                for p in tr.plans])
             stage("retrieving")
             answer, new_state, outcome, rep_name, results = await self._answer_turn(tr, state, access, lang, as_of, tz,
                                                                                     cancel, deadline)
-            narrate_on = bool(self.cfg.get("narrate", True)) and from_model and hasattr(self.provider, "narrate")
+            # generated narration is OFF unless explicitly enabled (placeholder validation does not prove
+            # semantic truth - see REPORTING.md §11.6)
+            narrate_on = bool(self.cfg.get("narrate", False)) and from_model and hasattr(self.provider, "narrate")
             if narrate_on and results and answer.get("kind") == "report":
                 stage("preparing")
                 await self._narrate(answer, results, question, lang, access, people, cancel, deadline)
@@ -471,6 +496,11 @@ class Assistant:
         finally:
             self._cancels.pop(key, None)
             self._progress.pop(key, None)
+        if trace.get("model_error") and answer.get("kind") not in ("error",):
+            answer.setdefault("notes", []).insert(0, t(MSG, "note_model_fallback", lang))
+        trace.update(interpreter=interpreter, records=answer.get("interpreted"), answer_kind=answer.get("kind"),
+                     answer_code=answer.get("code"), state_out=new_state)
+        self.last_trace = trace
         info = self.interpreter_info()
         answer["interpreter"] = {"name": interpreter, "ai": interpreter not in ("rules", "suggested", "-")
                                  and info["ai"], "suggested": interpreter == "suggested",
@@ -488,7 +518,7 @@ class Assistant:
     # ------------------------------------------------------------ one turn -> answer
     async def _answer_turn(self, tr, state, access: Access, lang: str, as_of: float, tz: str, cancel, deadline):
         rule = self.get_cfg().get("episode", {})
-        keep = {"v": 2, "last": state.get("last") or [], "pending": None}
+        keep = {"v": 3, "scope": state.get("scope") or {}, "last": state.get("last") or [], "pending": None}
         if tr.kind == "greeting":
             return simple("greeting", t(MSG, "greeting", lang)), keep, "ok", None, []
         if tr.kind == "capabilities":
@@ -515,7 +545,7 @@ class Assistant:
             if tr.options and tr.code == "which_employee":
                 a["options"] = tr.options
             a["_scope"] = {"employee": emp, "cameras": list(access.cameras) if "cams" in kw else []}
-            return a, {"v": 2, "last": keep["last"], "pending": tr.pending}, "clarify", None, []
+            return a, {**keep, "pending": tr.pending}, "clarify", None, []
         if tr.kind == "denied" and tr.code == "employee_filter":
             # a question about a named person without the permission: never fall back to everyone's total
             return simple("denied", t(MSG, "denied_employee_filter", lang), code="employee_filter"), keep, "denied", None, []
@@ -528,30 +558,32 @@ class Assistant:
             plans, denied_note = [p for p in fb if p.kind == "report"], True
         elif tr.denied_plans:
             denied_note = True
-        answers, outs, scope = [], [], {"employee": False, "cameras": []}
-        for plan in plans:
+        # one explicit record per request: a failed request never shifts a later result onto its scope
+        records, scope = [], {"employee": False, "cameras": []}
+        for i, plan in enumerate(plans):
             if cancel.is_set():
                 raise Cancelled()
-            a, out = await self._run(plan, access, lang, as_of, tz, rule, cancel, deadline)
-            answers.append(a)
+            a, out, status, err = await self._run(plan, access, lang, as_of, tz, rule, cancel, deadline)
+            records.append({"request_id": i, "plan": plan, "status": status, "result": out, "error": err, "answer": a})
             if out is not None:
-                outs.append(out)
                 sc = answer_scope(out, plan.spec)
-                scope["employee"] = scope["employee"] or sc["employee"] or bool(plan.spec.get("employees"))
+                scope["employee"] = scope["employee"] or sc["employee"] or bool(plan.spec.get("employees")) \
+                    or bool(plan.spec.get("exclude_employees"))
                 scope["cameras"] = sorted(set(scope["cameras"]) | set(sc["cameras"]))
-        if not answers:
+        if not records:
             return simple("clarify", t(MSG, "c_ambiguous", lang), code="ambiguous"), keep, "clarify", None, []
-        answer = answers[0]
-        for extra in answers[1:]:
+        answer = records[0]["answer"]
+        for r in records[1:]:
+            extra = r["answer"]
             answer["blocks"].append({"type": "heading", "text": extra.get("headline", "")})
             answer["blocks"] += extra.get("blocks", [])
             for k in ("notes", "limitations", "how", "chips"):
                 answer[k] = answer.get(k, []) + [x for x in extra.get(k, []) if x not in answer.get(k, [])]
             ev, ex = answer.setdefault("evidence", {"incident_ids": [], "more": 0, "link": None}), extra.get("evidence") or {}
             ev["incident_ids"] = sorted(set(ev.get("incident_ids", [])) | set(ex.get("incident_ids", [])), reverse=True)[:50]
-            if extra.get("kind") in ("incomplete", "busy") and answer.get("kind") == "report":
-                answer["partial_parts"] = True
-        answer["interpreted"] = [self._interpreted(p, o, access) for p, o in zip(plans, outs)]
+        if any(r["status"] != "ok" for r in records) and any(r["status"] == "ok" for r in records):
+            answer["partial_parts"] = True
+        answer["interpreted"] = [self._interpreted(r["plan"], r["result"] or {}, access, r["status"]) for r in records]
         notes = []
         if denied_note:
             notes.append(t(MSG, "denied_employee", lang))
@@ -559,33 +591,62 @@ class Assistant:
             notes.append(t(MSG, "note_default_period", lang))
         if any(n.startswith("dropped_invented") for n in tr.notes):
             notes.append(t(MSG, "note_dropped_invented", lang))
+        carried = sorted({d for n in tr.notes if n.startswith("scope_carried:") for d in n.split(":", 1)[1].split(",")})
+        if carried:
+            notes.append(t(MSG, "note_scope_carried", lang, dims=", ".join(t(MSG, "dim_" + d, lang) for d in carried)))
+        if any(r["plan"].spec.get("exclude_employees") for r in records):
+            notes.append(t(MSG, "note_exclusion_unassigned", lang))
         if tr.declined:
             notes.append(t(MSG, "declined_part", lang))
         answer["notes"] = notes + answer.get("notes", [])
         answer["_scope"] = scope
-        specs = [{k: v for k, v in p.spec.items() if k != "employee_ids"} for p in plans]
-        outcome = "denied" if tr.kind == "denied" else "ok" if answer.get("kind") == "report" else answer.get("kind", "error")
-        return answer, {"v": 2, "last": specs, "pending": None}, outcome, ",".join(p.spec["report"] for p in plans), outs
+        specs = [{k: v for k, v in r["plan"].spec.items() if k not in ("employee_ids", "exclude_employee_ids")}
+                 for r in records]
+        new_scope = T.scope_of(specs[0]) if len(specs) == 1 else {}
+        outs = [r["result"] for r in records if r["status"] == "ok"]
+        ok = [r for r in records if r["status"] == "ok"]
+        outcome = "denied" if tr.kind == "denied" else "ok" if ok else records[0]["status"]
+        if not ok:
+            answer = records[0]["answer"]
+            answer["interpreted"] = [self._interpreted(r["plan"], {}, access, r["status"]) for r in records]
+            answer["notes"] = notes + answer.get("notes", [])
+            answer["_scope"] = scope
+        return answer, {"v": 3, "scope": new_scope, "last": specs, "pending": None}, outcome, \
+            ",".join(r["plan"].spec["report"] for r in records), outs
 
-    def _interpreted(self, plan, out: dict, access: Access) -> dict:
+    def _interpreted(self, plan, out: dict, access: Access, status: str = "ok") -> dict:
         s = plan.spec
-        d = {"report": s.get("report"), "period": (out.get("period") or {}).get("label"),
+        d = {"status": status, "report": s.get("report"), "period": (out.get("period") or {}).get("label"),
              "period_spec": s.get("period"), "compare_spec": s.get("compare_to"),
              "compare_to": (out.get("compare_period") or {}).get("label"),
              "cameras": (out.get("cameras") or {}).get("included"), "excluded": s.get("exclude_cameras") or [],
              "review": s.get("review", "default"), "timezone": out.get("timezone")}
         if access.employee_reports and s.get("employees"):
             d["employees"] = s["employees"]
+        if access.employee_reports and s.get("exclude_employees"):
+            d["exclude_employees"] = s["exclude_employees"]
+        r = out.get("result") or {}
+        if "supported_s" in r:                               # the displayed headline numbers of this request
+            d["values"] = {"supported_s": r["supported_s"], "incidents": r.get("incidents")}
+            if r.get("unassigned"):
+                d["values"]["unassigned_s"] = r["unassigned"]["supported_s"]
+        elif "a" in r and "b" in r:
+            d["values"] = {"a_supported_s": r["a"]["supported_s"], "b_supported_s": r["b"]["supported_s"],
+                           "delta_supported_s": r.get("delta_supported_s")}
         return d
 
     async def _run(self, plan, access, lang, as_of, tz, rule, cancel, deadline=None):
+        """-> (answer, result | None, status ok|busy|timeout|too_large, error code | None)."""
         spec = plan.spec
         cams_cfg = self.get_cams()
         if cancel.is_set():
             raise Cancelled()
+        if deadline is not None and time.monotonic() >= deadline:          # never START work after the deadline
+            return simple("incomplete", t(MSG, "e_report_timeout", lang), code="report_timeout"), None, "timeout", \
+                "deadline"
         if not self.report_cap.try_acquire():
             a = simple("busy", t(MSG, "e_busy", lang), code="busy")
-            return a, None
+            return a, None, "busy", "capacity"
         args = (self.db_path, as_of, self.session_id(), access, cams_cfg, tz, spec, plan.periods)
         pool = self._pool() or self._thread_pool()
         try:
@@ -599,14 +660,21 @@ class Assistant:
         limit = float(self.cfg.get("report_timeout_s", 30))
         if deadline is not None:
             limit = max(0.5, min(limit, deadline - time.monotonic()))
+        waiters = [asyncio.shield(fut), asyncio.ensure_future(cancel.wait())]
         try:
-            out = await asyncio.wait_for(asyncio.shield(fut), timeout=limit)
-        except asyncio.TimeoutError:
+            done, _ = await asyncio.wait(waiters, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiters[1].cancel()
+        if cancel.is_set():
+            raise Cancelled()                        # the job keeps its capacity slot until it really ends
+        if waiters[0] not in done:
             a = simple("incomplete", t(MSG, "e_report_timeout", lang), code="report_timeout")
-            return a, None
+            return a, None, "timeout", "report_timeout"
+        try:
+            out = waiters[0].result()
         except TooLarge as e:
             a = simple("incomplete", t(MSG, "e_too_large", lang, n=e.n, limit=e.limit), code="too_large")
-            return a, None
+            return a, None, "too_large", "too_large"
         self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
         if cancel.is_set():
             raise Cancelled()
@@ -618,7 +686,7 @@ class Assistant:
             answer["evidence"] = fb["evidence"]
         if plan.declined_unrelated:
             answer["notes"].append(t(MSG, "declined_part", lang))
-        return answer, out
+        return answer, out, "ok", None
 
     async def _narrate(self, answer, outs, question, lang, access, people, cancel, deadline):
         """Model-written reply grounded in server facts; shown only if it validates."""

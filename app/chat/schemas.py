@@ -13,7 +13,9 @@ TERMS = ("supported_use", "incident", "elapsed_span", "person_time", "anyone_usi
          "false_alarm", "unreviewed", "suppressed", "shadow", "track")
 CLARIFY = ("which_period", "which_camera", "which_incident", "work_schedule", "ambiguous", "which_employee",
            "unknown_employee")
-HHMM = r"^([01]\d|2[0-3]):[0-5]\d$|^24:00$"
+# explicit character classes: llama.cpp's JSON-schema->grammar converter does not support \d (it then
+# accepts ANY string for the field); the server re-validates with the same pattern anyway
+HHMM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$"
 MAX_REQUESTS = 3
 
 
@@ -38,6 +40,7 @@ class ReportSpec(BaseModel):
     cameras: Optional[list[str]] = Field(None, max_length=10)
     exclude_cameras: Optional[list[str]] = Field(None, max_length=10)
     employees: Optional[list[str]] = Field(None, max_length=5)      # names AS WRITTEN; resolved server-side
+    exclude_employees: Optional[list[str]] = Field(None, max_length=5)  # "everyone except <name>"; resolved server-side
     review: Optional[Literal["default", "confirmed", "unreviewed", "false_alarm"]] = None
     include_detector_only: Optional[bool] = None
     group_by: Optional[Literal["camera", "employee", "episode"]] = None

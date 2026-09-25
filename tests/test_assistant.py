@@ -145,8 +145,9 @@ def test_suggested_usage_today_exact(env):
 
 def test_all_example_questions(env):
     c = login()
-    cid = conv(c)
-    out = {q: ask(c, cid, q) for q in [
+    # one conversation per question: within ONE conversation the filters of an answer carry into the next
+    # question (documented scope rule), and these are independent example questions
+    out = {q: ask(c, conv(c), q) for q in [
         "How much phone usage was detected today?", "How many incidents happened yesterday?",
         "Which camera recorded the most usage?", "Show the longest incidents today.",
         "Who used their phone most today?", "Compare this morning with yesterday morning.",
@@ -291,7 +292,7 @@ def test_model_arguments_are_validated_semantically(env):
     _with_provider(env, MockProvider(outs))
     qs = ["how much phone usage", "who used their phone most", "how much phone usage on 2031-01-01",
           "how much phone usage during work today", "show that incident", "how much phone usage"]
-    r = [ask(c, cid, q) for q in qs]
+    r = [ask(c, cid, q) for q in qs[:5]] + [ask(c, conv(c), qs[5])]    # last one: fresh conversation (no carried scope)
     # an invented camera is dropped (disclosed), never used and never echoed
     assert r[0]["kind"] == "report" and "secret_cam" not in json.dumps(r[0])
     assert any("was ignored" in n for n in r[0]["notes"])

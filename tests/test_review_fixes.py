@@ -390,7 +390,7 @@ def test_model_output_that_drops_or_widens_constraints_is_clarified(env):
                '{"intent":"report","report":{"report":"usage_summary","period":{"kind":"today"}}}'])
     a1 = ask(c, cid, "How much phone usage from 2026-09-22 to 2026-09-24?")   # model dropped the range end
     a2 = ask(c, cid, "How much phone usage on office3 today?")                # model dropped the camera
-    a3 = ask(c, cid, "How much phone usage today?")                           # model invented a camera
+    a3 = ask(c, conv(c), "How much phone usage today?")                       # model invented a camera (fresh conversation)
     a4 = ask(c, cid, "How much phone usage on office99 today?")               # unknown camera in the question
     # contradicting an explicit range -> ask; omitting a confidently recognised camera -> restored;
     # inventing a camera -> dropped (disclosed); an unknown camera in the question -> ask

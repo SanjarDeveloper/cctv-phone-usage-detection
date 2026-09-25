@@ -56,6 +56,8 @@ class Constraints:
     unknown_cameras: list = field(default_factory=list)
     employees: list = field(default_factory=list)     # directory names mentioned (exact / unique token)
     employee_tokens: list = field(default_factory=list)   # person-like words NOT resolved (unknown or ambiguous)
+    exclude_employees: list = field(default_factory=list)  # directory names the user EXCLUDED ("everyone except Alice")
+    resets: list = field(default_factory=list)        # scope dimensions explicitly widened: "cameras" | "employees"
     review: str | None = None
     time_window: dict = field(default_factory=dict)   # {"from_time": "HH:MM", "to_time": "HH:MM"}
     temporal: bool = False                            # the question contains ANY time expression
@@ -107,7 +109,7 @@ def _dates(q: str, today: date) -> tuple[list, list]:
 
 ALIAS_PREFIX = {"офис": "office", "ofis": "office", "камера": "cam", "kamera": "cam", "camera": "cam"}
 EXCLUDE = r"(?:excluding|except(?: for)?|without|other than|apart from|not including|кроме|за исключением|без|исключая)"
-EXCLUDE_AFTER = r"(?:dan tashqari|dan boshqa|siz)"
+EXCLUDE_AFTER = r"(?:dan tashqari|dan boshqa|siz(?![\w]))"
 TEMPORAL = (r"\d|today|yesterday|tomorrow|week|month|year|day|morning|afternoon|evening|night|noon|hour|monday|tuesday|"
             r"wednesday|thursday|friday|saturday|sunday|now|recent|latest|сегодня|вчера|завтра|недел|месяц|год|дн|утр|"
             r"вечер|ноч|полдн|обед|час|понедельн|вторник|сред|четверг|пятниц|суббот|воскресен|сейчас|недавн|bugun|kecha|"
@@ -213,7 +215,70 @@ def people_mentions(question: str, people: list[str]) -> tuple[list, list]:
         w = m.group(1).lower()
         if w not in PERSON_STOP and w not in tokens and not any(w in f.lower() for f in found):
             unresolved.append(m.group(1))
+    for m in re.finditer(r"(?:\b(?:except(?: for)?|excluding|other than|apart from|besides|кроме|за исключением|исключая)\s+"
+                         r"([A-ZА-ЯЁ][\w-]{2,}))|(?:\b([A-Z][\w-]{2,})'?(?:dan tashqari|dan boshqa))", question):
+        w = (m.group(1) or m.group(2))
+        wl = w.lower()
+        if wl not in PERSON_STOP and not re.search(CAMERA_LIKE, " " + wl + " ") and \
+                not any(wl in f.lower() for f in found) and w not in unresolved:
+            unresolved.append(w)
     return found, unresolved
+
+
+# ---------------------------------------------------------------- relative weekdays
+# Rules (REPORTING.md §11.4): "last/previous/past <weekday>", "в прошлый <день>", "o'tgan <kun>" and a bare
+# "<weekday>" / "on <weekday>" mean the most recent occurrence STRICTLY BEFORE today, except that a bare
+# weekday equal to today's weekday means today. "next/coming <weekday>" is in the future -> clarify.
+WEEKDAYS = [  # (regex per language, weekday index Monday=0)
+    (r"monday|понедельник\w*|(?<![\w'])dushanba\w*", 0), (r"tuesday|вторник\w*|(?<![\w'])seshanba\w*", 1),
+    (r"wednesday|сред[аује]|среду|(?<![\w'])chorshanba\w*", 2), (r"thursday|четверг\w*|(?<![\w'])payshanba\w*", 3),
+    (r"friday|пятниц\w*|(?<![\w'])juma\w*", 4), (r"saturday|суббот\w*|(?<![\w'])shanba\w*", 5),
+    (r"sunday|воскресень\w*|(?<![\w'])yakshanba\w*", 6)]
+WD_LAST = r"(?:last|previous|past|this past|прошл\w*|минувш\w*|o'tgan|oldingi)\s+$"
+WD_NEXT = r"(?:next|coming|this coming|следующ\w*|будущ\w*|kelasi|keyingi)\s+$"
+AGO = r"(\d{1,2})\s*(?:days?\s+ago|дн\w*\s+назад|kun\s+(?:oldin|avval))"
+
+
+def weekday_dates(q: str, today: date) -> tuple[list, list]:
+    """[(pos, end, date)] for weekday expressions; issues ("future") for next/coming weekdays."""
+    out, issues = [], []
+    for rx, wd in WEEKDAYS:
+        for m in re.finditer(rf"(?<![\w]){rx}", q):
+            before = q[max(0, m.start() - 16):m.start()]
+            back = (today.weekday() - wd) % 7
+            if re.search(WD_NEXT, before):
+                issues.append("future")
+                continue
+            if re.search(WD_LAST, before):
+                back = back or 7
+            out.append((m.start(), m.end(), today - timedelta(days=back)))
+    for m in re.finditer(AGO, q):
+        n = int(m.group(1))
+        if 1 <= n <= MAX_DAYS:
+            out.append((m.start(), m.end(), today - timedelta(days=n)))
+        else:
+            issues.append("too_long")
+    return sorted(out), issues
+
+
+RESET_CAMERAS = r"all cameras|every camera|across all cameras|any camera|все камеры|всем камерам|всех камер|barcha kamera\w*|hamma kamera\w*"
+RESET_PEOPLE = r"(?<![\w])(?:everyone|everybody|all employees|all staff|все сотрудники|всех сотрудников|всем сотрудникам|barcha xodim\w*|hamma xodim\w*)(?![\w])"
+
+
+def clauses(question: str) -> list[str]:
+    """Split "A today and B yesterday" into clauses ONLY when every part carries its own period mention;
+    "office2 and office3 today" stays one clause (the cameras share the period)."""
+    parts = re.split(r"\s*(?:,\s*|\s)(?:and|а также|и|va|hamda|, а)\s+", question, flags=re.IGNORECASE)
+    parts = [p for p in parts if p.strip()]
+    if len(parts) < 2:
+        return [question]
+    per = [bool(_period_mention(normalize(p))) for p in parts]
+    return parts if all(per) else [question]
+
+
+def _period_mention(q: str) -> bool:
+    return bool(re.search("|".join(rx for rx, _ in REL) + "|" + LAST_N + r"|\d{4}-\d{1,2}-\d{1,2}|" +
+                          "|".join(rx for rx, _ in WEEKDAYS), q))
 
 
 def has_temporal_cue(question: str) -> bool:
@@ -229,6 +294,17 @@ def extract(question: str, cameras: list[str], today: date, people: list[str] | 
         c.employees, c.employee_tokens = people_mentions(question, people)
     else:
         c.employees, c.employee_tokens = people_mentions(question, [])
+    for name in list(c.employees):              # "everyone except Alice" / "кроме Alice" / "Alice'dan tashqari"
+        for m in re.finditer(rf"(?<![\w]){re.escape(name.lower())}(?![\w])", q):
+            before, after = q[max(0, m.start() - 26):m.start()], q[m.end():m.end() + 18]
+            if re.search(EXCLUDE + r"\s+$", before) or re.match(r"\s*'?" + EXCLUDE_AFTER, after):
+                c.employees.remove(name)
+                c.exclude_employees.append(name)
+                break
+    if re.search(RESET_CAMERAS, q):
+        c.resets.append("cameras")
+    if re.search(RESET_PEOPLE, q) and not c.employees and not c.exclude_employees:
+        c.resets.append("employees")
     c.temporal = has_temporal_cue(question)
     c.time_window, unrep_time = time_window(q)
     # review filters stated explicitly
@@ -246,6 +322,9 @@ def extract(question: str, cameras: list[str], today: date, people: list[str] | 
     part = part_hits[0][1] if part_hits else None
     dates, issues = _dates(q, today)
     c.issues += issues
+    wds, wissues = weekday_dates(q, today)
+    c.issues += wissues
+    dates = sorted(dates + [(p, d) for p, _, d in wds])
     if len(dates) > 2:
         c.issues.append("too_many_dates")
     elif len(dates) == 2:

@@ -328,6 +328,9 @@ class Reports:
         self.s, self.access, self.cfg_cams, self.tz = s, access, cfg_cams, tz
         # optional filter resolved server-side from REVIEWED assignments: {employee_id: display_name}
         self.employees: dict | None = None
+        # "everyone except X": {employee_id: display_name}. Only time ASSIGNED to other people is counted;
+        # unassigned time is reported separately (it may include X) and never attributed to anyone.
+        self.exclude_employees: dict | None = None
         self._memo: dict = {}                     # (incident id, windows) -> supported_in(); one answer = one snapshot
 
     def _sup(self, e: "Incident", windows: list):
@@ -346,6 +349,8 @@ class Reports:
                "cameras": cams, "limitations": [], "evidence": {}}
         if self.employees is not None:
             out["filters"]["employees"] = sorted(self.employees.values())
+        if self.exclude_employees:
+            out["filters"]["exclude_employees"] = sorted(self.exclude_employees.values())
         return out
 
     def _query_cams(self, cameras) -> list[str]:
@@ -363,7 +368,18 @@ class Reports:
             if not self.access.employee_reports:          # defence in depth: policy already refuses this
                 return []
             evs = [e for e in evs if e.employee_id in self.employees]
+        if self.exclude_employees:
+            if not self.access.employee_reports:
+                return []
+            evs = [e for e in evs if e.employee_id is not None and e.employee_id not in self.exclude_employees]
         return evs
+
+    def _unassigned(self, period: Period, cameras, review, include_detector_only) -> dict:
+        """Time/incidents with NO reviewed assignment in scope (disclosed next to an exclusion total)."""
+        evs = load_incidents(self.s, period.windows, self._query_cams(cameras))
+        evs = [e for e in evs if qualifies(e, review, include_detector_only) and e.employee_id is None]
+        st = self._sum(evs, period.windows)
+        return {"supported_s": st["supported_s"], "incidents": st["incidents"]}
 
     def _evidence(self, out: dict, ids: list[int], period: Period, cameras, review):
         ids = sorted(set(ids), reverse=True)
@@ -377,6 +393,8 @@ class Reports:
         L = out["limitations"]
         if self.employees is not None:
             L.append("employee_filter_assigned_only")
+        if self.exclude_employees:
+            L.append("employee_exclusion_assigned_only")
         if review == "default" and any(e.feedback is None for e in evs):
             L.append("unreviewed_included")
         if stats.get("missing"):
@@ -393,7 +411,7 @@ class Reports:
             L.append("partial_period")
         if len(out["cameras"]["included"]) > 1:
             L.append("camera_observed_person_time")
-        if self.employees is None:
+        if self.employees is None and not self.exclude_employees:
             L.append("no_identity_by_default")
 
     def _sum(self, evs: list[Incident], windows: list, union: bool = False) -> dict:
@@ -432,7 +450,7 @@ class Reports:
             per[cam] = {"supported_s": cs["supported_s"], "incidents": cs["incidents"]}
         anyone = round(union_of(st["intervals"], period.windows), 1)
         dedup = 0.0
-        if self.employees is not None:
+        if self.employees is not None or self.exclude_employees:
             # a person filter: that person's overlapping evidence on several cameras is ONE person's time
             by: dict = {}
             for e in evs:
@@ -457,6 +475,9 @@ class Reports:
             "person_overlap_removed_s": round(dedup, 1),
             "completeness": {k: st[k] for k in ("exact", "total_only", "ambiguous", "missing", "interrupted", "live")},
             "coverage": self.coverage_brief(period, cameras)}
+        if self.exclude_employees:
+            out["result"]["unassigned"] = self._unassigned(period, cameras, review, include_detector_only)
+            out["result"]["excluded"] = sorted(self.exclude_employees.values())
         self._limits(out, evs, period, review, st)
         self._evidence(out, st["ids"], period, cameras, review)
         return out

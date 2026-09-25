@@ -249,6 +249,24 @@ MSG = {
         "ru": "Ограничение, которого не было в вашем вопросе, не применено: отчёт учитывает только то, о чём вы спросили.",
         "uz": "Savolingizda bo'lmagan cheklov qo'llanmadi: hisobot faqat so'raganingizni hisobga oladi."},
     "e_cancelled": {"en": "Cancelled.", "ru": "Отменено.", "uz": "Bekor qilindi."},
+    "note_scope_carried": {
+        "en": "Still using the earlier filters ({dims}). Say \"all cameras\" or \"everyone\" to widen, or name another value.",
+        "ru": "Сохранены прежние фильтры ({dims}). Скажите «все камеры» или «все сотрудники», чтобы расширить, или назовите другое значение.",
+        "uz": "Oldingi filtrlar saqlandi ({dims}). Kengaytirish uchun \"barcha kameralar\" yoki \"barcha xodimlar\" deng yoki boshqa qiymatni ayting."},
+    "note_model_fallback": {
+        "en": "The local AI could not answer in time, so Basic matching interpreted this question.",
+        "ru": "Локальный ИИ не смог ответить вовремя, поэтому вопрос разобран базовым сопоставлением.",
+        "uz": "Mahalliy AI o'z vaqtida javob bera olmadi, shuning uchun savol oddiy moslashtirish orqali tahlil qilindi."},
+    "dim_period": {"en": "period", "ru": "период", "uz": "davr"},
+    "dim_cameras": {"en": "cameras", "ru": "камеры", "uz": "kameralar"},
+    "dim_exclude_cameras": {"en": "excluded cameras", "ru": "исключённые камеры", "uz": "chiqarilgan kameralar"},
+    "dim_employees": {"en": "person", "ru": "сотрудник", "uz": "xodim"},
+    "dim_exclude_employees": {"en": "excluded person", "ru": "исключённый сотрудник", "uz": "chiqarilgan xodim"},
+    "dim_review": {"en": "review filter", "ru": "фильтр проверки", "uz": "tekshiruv filtri"},
+    "note_exclusion_unassigned": {
+        "en": "The total counts only usage a reviewer assigned to other people. Unassigned usage is shown separately: it may include the excluded person, so it is not attributed to anyone.",
+        "ru": "Итог учитывает только использование, назначенное проверяющим другим сотрудникам. Неназначенное использование показано отдельно: оно может включать исключённого сотрудника, поэтому никому не приписывается.",
+        "uz": "Jami faqat tekshiruvchi boshqa xodimlarga biriktirgan foydalanishni hisoblaydi. Biriktirilmagan foydalanish alohida ko'rsatiladi: unda chiqarilgan xodim ham bo'lishi mumkin, shuning uchun hech kimga yozilmaydi."},
     "e_rate_limited": {
         "en": "Too many questions in a short time. Please wait a minute.",
         "ru": "Слишком много вопросов за короткое время. Подождите минуту.",
@@ -302,6 +320,10 @@ LIMIT = {
         "en": "Employee totals use only incidents that a person reviewed and assigned; unassigned time is shown separately.",
         "ru": "Итоги по сотрудникам учитывают только проверенные и назначенные вручную инциденты; неназначенное время показано отдельно.",
         "uz": "Xodimlar bo'yicha jami faqat inson tekshirib biriktirgan hodisalardan olinadi; biriktirilmagan vaqt alohida ko'rsatilgan."},
+    "employee_exclusion_assigned_only": {
+        "en": "Everyone-except totals count only incidents assigned to other people; unassigned incidents are listed separately and never attributed.",
+        "ru": "Итог «все, кроме» учитывает только инциденты, назначенные другим сотрудникам; неназначенные показаны отдельно и никому не приписываются.",
+        "uz": "\"Hammadan tashqari\" jami faqat boshqa xodimlarga biriktirilgan hodisalarni hisoblaydi; biriktirilmaganlari alohida ko'rsatiladi va hech kimga yozilmaydi."},
     "employee_filter_assigned_only": {
         "en": "Only incidents that a reviewer assigned to this person are counted; unassigned usage is never attributed to anyone, and overlapping time of the same person on several cameras counts once.",
         "ru": "Учитываются только инциденты, которые проверяющий назначил этому сотруднику; неназначенное использование никому не приписывается, а одновременное время одного человека на нескольких камерах учитывается один раз.",
@@ -582,6 +604,18 @@ def _summary(r, lang, out):
     items = [(w["supported"], d), (w["incidents"], str(n)), (w["anyone"], fmt_dur(res.get("anyone_using_s"), lang))]
     if cov:
         items.append((w["monitored"], pct(cov.get("monitored_share", 0), lang)))
+    if res.get("unassigned") is not None:
+        # "everyone except X": the headline is time assigned to OTHER people; unassigned time is separate
+        un = res["unassigned"]
+        ex = ", ".join(res.get("excluded") or [])
+        out["headline"] = {
+            "en": f"Excluding {ex}: {d} of supported phone use assigned to other people ({n_inc(n, 'en')}). "
+                  f"Another {fmt_dur(un['supported_s'], lang)} is unassigned and may include {ex}.",
+            "ru": f"Без учёта {ex}: {d} подтверждённого использования, назначенного другим сотрудникам "
+                  f"({n_inc(n, 'ru')}). Ещё {fmt_dur(un['supported_s'], lang)} не назначено и может включать {ex}.",
+            "uz": f"{ex}siz: boshqa xodimlarga biriktirilgan {d} tasdiqlangan foydalanish ({n} ta hodisa). "
+                  f"Yana {fmt_dur(un['supported_s'], lang)} biriktirilmagan va unda {ex} ham bo'lishi mumkin."}[lang]
+        items.append((w["unassigned"], fmt_dur(un["supported_s"], lang)))
     out["blocks"].append(_metrics(items))
     per = res.get("per_camera") or {}
     if len(per) > 1:

@@ -11,8 +11,14 @@ The deterministic parser is NOT the language gate: a model interpretation it can
 "last Tuesday") is accepted as long as it does not contradict or invent restrictions.
 
 Conversation state (conversations.context, JSON, owner-checked by the service):
-  {"v": 2, "last": [spec, ...], "pending": {"requests": [...], "code": str, "options": [...]} | null}
+  {"v": 3, "scope": {period, cameras, exclude_cameras, employees, exclude_employees, review},
+   "last": [spec, ...], "pending": {"requests": [...], "code": str, "options": [...]} | null}
 Only structured specs are stored - never answer text, numbers or names beyond what the user asked.
+
+Conversation SCOPE is separate from the report type: the filters of the last single-request answer carry
+into later turns until the user states another value for that dimension or resets it ("all cameras",
+"everyone"). Carried filters are disclosed in the answer (note "scope_carried") and re-authorised every
+turn - an inherited person filter without the permission is refused, never silently dropped.
 """
 from __future__ import annotations
 
@@ -25,7 +31,9 @@ from app.chat import policy
 from app.chat.constraints import Constraints, normalize, people_mentions
 from app.chat.schemas import MAX_REQUESTS, Interpretation, ReportSpec, TurnPlan
 
-CONTEXT_FIELDS = ("period", "compare_to", "cameras", "exclude_cameras", "employees", "review", "include_detector_only")
+CONTEXT_FIELDS = ("period", "compare_to", "cameras", "exclude_cameras", "employees", "exclude_employees", "review",
+                  "include_detector_only")
+SCOPE_FIELDS = ("period", "cameras", "exclude_cameras", "employees", "exclude_employees", "review")
 
 
 @dataclass
@@ -42,12 +50,19 @@ class TurnResult:
 
 
 # ---------------------------------------------------------------- state
+def scope_of(spec: dict) -> dict:
+    return {k: copy.deepcopy(spec[k]) for k in SCOPE_FIELDS if spec.get(k) not in (None, [], "default")}
+
+
 def load_state(ctx: dict | None) -> dict:
     if not ctx:
-        return {"v": 2, "last": [], "pending": None}
-    if ctx.get("v") == 2:
-        return {"v": 2, "last": list(ctx.get("last") or []), "pending": ctx.get("pending")}
-    return {"v": 2, "last": [ctx] if ctx.get("report") else [], "pending": None}   # single-spec legacy context
+        return {"v": 3, "scope": {}, "last": [], "pending": None}
+    if ctx.get("v") in (2, 3):
+        last = list(ctx.get("last") or [])
+        scope = ctx.get("scope") if ctx.get("v") == 3 else (scope_of(last[0]) if len(last) == 1 else {})
+        return {"v": 3, "scope": dict(scope or {}), "last": last, "pending": ctx.get("pending")}
+    last = [ctx] if ctx.get("report") else []                               # single-spec legacy context
+    return {"v": 3, "scope": scope_of(ctx) if last else {}, "last": last, "pending": None}
 
 
 def state_for_model(state: dict, access) -> dict:
@@ -57,6 +72,7 @@ def state_for_model(state: dict, access) -> dict:
         s = {k: v for k, v in s.items() if k in CONTEXT_FIELDS + ("report", "group_by", "order", "bucket", "focus")}
         if not access.employee_reports:
             s.pop("employees", None)
+            s.pop("exclude_employees", None)
             if s.get("group_by") == "employee":
                 s.pop("group_by")
         s["cameras"] = [c for c in s.get("cameras") or [] if c in access.cameras] or None
@@ -126,11 +142,12 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
                 if len(keep) != len(req[key]):
                     notes.append("dropped_invented_camera")
                 req[key] = keep or None
-        if req.get("employees"):
-            keep = _mentioned_names(question, req["employees"]) or (req["employees"] if uses_context else [])
-            if len(keep) != len(req["employees"]):
-                notes.append("dropped_invented_employee")
-            req["employees"] = keep or None
+        for key in ("employees", "exclude_employees"):
+            if req.get(key):
+                keep = _mentioned_names(question, req[key]) or (req[key] if uses_context else [])
+                if len(keep) != len(req[key]):
+                    notes.append("dropped_invented_employee")
+                req[key] = keep or None
         if req.get("review") and req["review"] != "default" and req["review"] != c.review:
             req.pop("review")
             notes.append("dropped_invented_filter")
@@ -171,6 +188,11 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
             return req, "which_period"
     if c.review and req.get("review") in (None, "default"):
         req["review"] = c.review
+    if c.exclude_employees:
+        # a confident exclusion is never run as an inclusion filter (the model may copy the name into employees)
+        ex = {_fold(x) for x in c.exclude_employees}
+        req["employees"] = [n for n in req.get("employees") or [] if _fold(n) not in ex] or None
+        req["exclude_employees"] = sorted(set(req.get("exclude_employees") or []) | set(c.exclude_employees))
     if c.employees:
         if not req.get("employees"):
             req["employees"] = list(c.employees)
@@ -183,8 +205,32 @@ def policy_period_eq(a: dict, b: dict) -> bool:
 
 
 # ---------------------------------------------------------------- the turn
+def _carry_scope(req: dict, scope: dict, c: Constraints, notes: list) -> dict:
+    """Fill scope dimensions the request does not state from the conversation scope (see module doc)."""
+    carried = []
+    stated_person = bool(req.get("employees") or req.get("exclude_employees"))
+    stated_camera = bool(req.get("cameras") or req.get("exclude_cameras"))
+    for k in SCOPE_FIELDS:
+        if k not in scope or req.get(k) not in (None, [], "default"):
+            continue
+        if k in ("cameras", "exclude_cameras") and (stated_camera or "cameras" in c.resets
+                                                   or req.get("group_by") == "camera"):
+            continue
+        if k in ("employees", "exclude_employees") and (stated_person or "employees" in c.resets
+                                                       or req.get("group_by") == "employee"):
+            continue
+        if k == "period" and req.get("report") == "incident_details":
+            continue
+        req[k] = copy.deepcopy(scope[k])
+        carried.append(k)
+    if carried:
+        notes.append("scope_carried:" + ",".join(carried))
+    return req
+
+
 def plan_turn(turn: TurnPlan, state: dict, access, c: Constraints, question: str, *, as_of: float, tz: str,
-              day_parts, work, people: list[dict] | None, from_model: bool) -> TurnResult:
+              day_parts, work, people: list[dict] | None, from_model: bool,
+              clause_constraints: list | None = None) -> TurnResult:
     if turn.intent in ("greeting", "capabilities"):
         return TurnResult(turn.intent)
     if turn.intent == "out_of_scope":
@@ -196,26 +242,41 @@ def plan_turn(turn: TurnPlan, state: dict, access, c: Constraints, question: str
                           pending={"requests": [r.model_dump(exclude_none=True) for r in turn.requests] or
                                    [{"report": "usage_summary"}], "code": turn.clarify or "ambiguous", "options": []})
     last = state.get("last") or []
+    scope = state.get("scope") or {}
     reqs = [r.model_dump(exclude_none=True) for r in turn.requests][:MAX_REQUESTS] or [{}]
     notes: list = []
     res = TurnResult("answer", declined=turn.declined_unrelated, notes=notes)
-    # a person the parser saw but could not resolve (ambiguous / not in the directory / no permission)
-    person_asked = bool(c.employees or c.employee_tokens or any(r.get("employees") for r in reqs))
-    if person_asked and not access.employee_reports:
-        res.kind, res.code = "denied", "employee_filter"
-        return res
+    multi = bool(clause_constraints and len(clause_constraints) > 1)
+    if multi and len(reqs) != len(clause_constraints):
+        # "A today and B yesterday": each clause must map to its own request - never a shared merged scope
+        return TurnResult("clarify", code="ambiguous", notes=notes,
+                          pending={"requests": reqs, "code": "ambiguous", "options": []})
     for i, raw in enumerate(reqs):
+        ci = clause_constraints[i] if multi else c
         req = _inherit(raw, last[min(i, len(last) - 1)] if last else None, turn.uses_context)
-        req, code = enforce(req, c, question, idx=i, from_model=from_model, uses_context=turn.uses_context, notes=notes)
+        req, code = enforce(req, ci, question, idx=0 if multi else i, from_model=from_model,
+                            uses_context=turn.uses_context, notes=notes)
         if code:
             return TurnResult("clarify", code=code, pending={"requests": [req], "code": code, "options": []}, notes=notes)
+        if not multi and len(reqs) == 1 and scope:
+            req = _carry_scope(req, scope, ci, notes)
+        # person filters (stated or carried) need the employee-report permission NOW - never fall back to
+        # everyone's total
+        if (req.get("employees") or req.get("exclude_employees") or ci.employee_tokens) and not access.employee_reports:
+            res.kind, res.code, res.plans = "denied", "employee_filter", []
+            return res
         # employees -> reviewed directory ids (never tracker ids, never everyone's total)
-        emp_map = None
+        emp_map = ex_map = None
         names = list(req.get("employees") or [])
-        if c.employee_tokens and not names:
-            names = [t for t in c.employee_tokens]
+        if ci.employee_tokens and not names:
+            names = list(ci.employee_tokens)
         if names:
             emp_map, ecode, opts = resolve_people(names, people or [])
+            if ecode:
+                return TurnResult("clarify", code=ecode, options=opts,
+                                  pending={"requests": [req], "code": ecode, "options": opts}, notes=notes)
+        if req.get("exclude_employees"):
+            ex_map, ecode, opts = resolve_people(list(req["exclude_employees"]), people or [])
             if ecode:
                 return TurnResult("clarify", code=ecode, options=opts,
                                   pending={"requests": [req], "code": ecode, "options": opts}, notes=notes)
@@ -230,10 +291,15 @@ def plan_turn(turn: TurnPlan, state: dict, access, c: Constraints, question: str
             if not req["cameras"]:
                 return TurnResult("clarify", code="which_camera", pending={"requests": [req], "code": "which_camera",
                                                                           "options": []}, notes=notes)
-        if not req.get("period") and not turn.uses_context and "default_period" not in notes \
-                and req.get("report") not in ("incident_details",) and not (req.get("review") == "false_alarm"):
-            notes.append("default_period")
-        spec_for_policy = {k: v for k, v in req.items() if k not in ("employees", "exclude_cameras")}
+        if not req.get("period") and req.get("report") not in ("incident_details",) \
+                and not (req.get("review") == "false_alarm"):
+            if _unresolved_time(question) and not turn.uses_context:
+                # an explicit time expression that could not be resolved never becomes "today"
+                return TurnResult("clarify", code="which_period", notes=notes,
+                                  pending={"requests": [req], "code": "which_period", "options": []})
+            if not turn.uses_context and "default_period" not in notes:
+                notes.append("default_period")
+        spec_for_policy = {k: v for k, v in req.items() if k not in ("employees", "exclude_employees", "exclude_cameras")}
         p = policy.plan(Interpretation(intent="report", report=ReportSpec(**spec_for_policy)), None, access,
                         as_of=as_of, tz=tz, day_parts=day_parts, work=work)
         if p.kind == "clarify":
@@ -247,10 +313,24 @@ def plan_turn(turn: TurnPlan, state: dict, access, c: Constraints, question: str
         if emp_map:
             p.spec["employees"] = sorted(emp_map.values())
             p.spec["employee_ids"] = sorted(emp_map)
+        if ex_map:
+            p.spec["exclude_employees"] = sorted(ex_map.values())
+            p.spec["exclude_employee_ids"] = sorted(ex_map)
         res.plans.append(p)
     if not res.plans and res.denied_plans:
         res.kind, res.code = "denied", "employee_reports"
     return res
+
+
+# words that name a day/period: if one is present but nothing was resolved, ask instead of defaulting to today
+UNRESOLVED_TIME = (r"(?<![\w])(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|понедельник|вторник|сред[ау]|"
+                   r"четверг|пятниц|суббот|воскресен|dushanba|seshanba|chorshanba|payshanba|juma|shanba|yakshanba|"
+                   r"ago|назад|oldin|week|недел|hafta|month|месяц|yesterday|вчера|kecha|today|сегодня|bugun|tomorrow|"
+                   r"завтра|ertaga)")
+
+
+def _unresolved_time(question: str) -> bool:
+    return bool(re.search(UNRESOLVED_TIME, normalize(question)))
 
 
 def fill_pending(pending: dict, c: Constraints, question: str, people: list[dict] | None) -> list[dict] | None:
@@ -290,23 +370,23 @@ def fill_pending(pending: dict, c: Constraints, question: str, people: list[dict
     return None
 
 
-def arbitrate(model: TurnPlan, rules: TurnPlan, *, has_context: bool) -> tuple[TurnPlan, str]:
+def arbitrate(model: TurnPlan, rules: TurnPlan, *, has_context: bool, clauses: int = 1) -> tuple[TurnPlan, str, str]:
     """Where the deterministic layer is STRUCTURALLY confident it wins over the model; otherwise the model
     interprets (paraphrases, dates the parser does not know). Measured reason: on the held-out set the
     1.7B model missed follow-up references, which silently re-ran default-scope reports.
-    Returns (plan, "model" | "rules")."""
+    Returns (plan, "model" | "rules", reason) - the reason is recorded for every override."""
     if rules.intent == "out_of_scope" and rules.out_of_scope_reason == "judgement":
-        return rules, "rules"
+        return rules, "rules", "judgement_request"
+    if clauses > 1 and rules.intent == "answer" and len(rules.requests) == clauses and len(model.requests) != clauses:
+        return rules, "rules", "multi_clause_scope"        # each clause needs its own request and scope
     if has_context and rules.uses_context and rules.intent == "answer":
-        return rules, "rules"                      # "and yesterday?", "only office2", "that", "more than ..."
+        return rules, "rules", "context_follow_up"         # "and yesterday?", "only office2", "that", "more than ..."
     if model.intent in ("greeting", "capabilities") and rules.intent == "out_of_scope":
-        return rules, "rules"
+        return rules, "rules", "unrelated_not_greeting"
     if model.intent == "clarify" and rules.intent == "answer" and rules.requests:
-        return rules, "rules"                      # the model gave up on something the parser represents
-    if model.intent == "answer" and rules.intent == "out_of_scope" and rules.out_of_scope_reason == "unrelated" \
-            and not model.requests:
-        return rules, "rules"
-    if rules.declined_unrelated and rules.intent == "answer" and \
-            (not model.declined_unrelated or len(model.requests) > len(rules.requests)):
-        return rules, "rules"                      # mixed question: the unrelated part must be declined
-    return model, "model"
+        return rules, "rules", "model_gave_up"             # the model gave up on something the parser represents
+    if model.intent == "answer" and rules.intent == "out_of_scope" and rules.out_of_scope_reason == "unrelated"             and not model.requests:
+        return rules, "rules", "unrelated_empty_answer"
+    if rules.declined_unrelated and rules.intent == "answer" and             (not model.declined_unrelated or len(model.requests) > len(rules.requests)):
+        return rules, "rules", "mixed_unrelated_part"      # mixed question: the unrelated part must be declined
+    return model, "model", ""

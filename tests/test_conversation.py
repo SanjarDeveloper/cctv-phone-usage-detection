@@ -269,12 +269,14 @@ def test_capacity_exhausted_gives_busy_not_queue_growth(env):
 
 
 def test_model_busy_and_failures_are_visible(env):
+    # a busy / invalid local model never blocks the answer: Basic matching answers, labelled, with a note
     use(env, [ProviderBusy(), "not json"])
     c = login()
-    cid = conv(c)
-    assert ask(c, cid, "How much phone usage today?")["code"] == "busy"
-    bad = ask(c, cid, "How much phone usage today?")
-    assert bad["kind"] == "error" and bad["code"] == "provider_bad_output" and not bad["blocks"]
+    for _ in range(2):
+        r = ask(c, conv(c), "How much phone usage today?")
+        assert r["kind"] == "report" and r["interpreter"]["name"] == "rules" and not r["interpreter"]["local"]
+        assert any("local AI" in n for n in r["notes"])
+        assert r["headline"] == "41 s of supported phone use recorded in 8 incidents."
 
 
 def test_progress_endpoint_reports_stages_only(env, monkeypatch):
