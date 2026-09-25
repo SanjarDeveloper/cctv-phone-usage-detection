@@ -196,7 +196,9 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
     if c.exclude_employees:
         # a confident exclusion is never run as an inclusion filter (the model may copy the name into employees)
         ex = {_fold(x) for x in c.exclude_employees}
-        req["employees"] = [n for n in req.get("employees") or [] if _fold(n) not in ex] or None
+        # also drops phrases such as "everyone except Alice" that a model copies into the INCLUDED list
+        req["employees"] = [n for n in req.get("employees") or []
+                            if _fold(n) not in ex and not any(re.search(rf"(?<![\w]){re.escape(x)}(?![\w])", _fold(n)) for x in ex)] or None
         req["exclude_employees"] = sorted(set(req.get("exclude_employees") or []) | set(c.exclude_employees))
     if c.employees:
         if not req.get("employees"):

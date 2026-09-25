@@ -269,3 +269,14 @@ def test_model_declining_a_usage_question_is_overridden(tmp_path):
     r = ask(a, conv(a), "Сколько использования было в прошлый вторник?", lang="ru")
     assert r["kind"] == "report" and a.last_trace["override_reason"] == "model_declined_domain_question"
     assert ask(a, conv(a), "How much phone usage next Friday?")["kind"] == "clarify"
+
+
+def test_model_phrase_everyone_except_is_not_an_included_person(tmp_path):
+    # measured in production smoke (Qwen3.5-2B): employees=["everyone except Alice"] + exclude_employees=["Alice"]
+    raw = json.dumps({"intent": "answer", "requests": [{"report": "usage_summary", "employees": ["everyone except Alice"],
+                                                        "exclude_employees": ["Alice"]}]})
+    a, _ = make(tmp_path, provider=MockTurnProvider([raw]))
+    r = ask(a, conv(a), "How much phone usage today for everyone except Alice?")
+    it = r["interpreted"][0]
+    assert r["kind"] == "report" and it["exclude_employees"] == ["Alice"] and not it.get("employees")
+    assert it["values"]["supported_s"] == 6.0 and it["values"]["unassigned_s"] == 20.0
