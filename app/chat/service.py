@@ -573,7 +573,7 @@ class Assistant:
             if rules and rules.intent == "answer":
                 return rules, "model_non_data_for_data_question"
             return TurnPlan(intent="clarify", clarify="ambiguous"), "model_non_data_for_data_question"
-        if tp.intent == "answer" and rules and rules.intent == "metric_help":
+        if tp.intent in ("answer", "clarify") and rules and rules.intent == "metric_help":
             return rules, "definition_request"                 # "what does supported usage mean?"
         if tp.intent == "answer" and route.intent == "unknown" and not has_ctx:
             if _has(" " + q.lower() + " ", *UNRELATED):

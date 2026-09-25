@@ -172,24 +172,24 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
     # explicit periods
     if c.periods:
         want = c.periods[idx] if idx < len(c.periods) and req.get("report") != "compare_usage" else c.periods[0]
-        if req.get("report") == "compare_usage" and uses_context and len(c.periods) == 1 and req.get("period")                 and not policy_period_eq(req["period"], c.periods[0]):
+        if req.get("report") == "compare_usage" and uses_context and len(c.periods) == 1 and req.get("period")                 and not policy_period_eq(req["period"], c.periods[0], c.today):
             # "Was that more than yesterday?": the previous period vs the ONE period named now
-            if req.get("compare_to") and not policy_period_eq(req["compare_to"], c.periods[0]):
+            if req.get("compare_to") and not policy_period_eq(req["compare_to"], c.periods[0], c.today):
                 return req, "which_period"
             req["compare_to"] = c.periods[0]
         elif req.get("report") == "compare_usage":
             if not req.get("period"):
                 req["period"] = c.periods[0]
-            elif not policy_period_eq(req["period"], c.periods[0]):
+            elif not policy_period_eq(req["period"], c.periods[0], c.today):
                 return req, "which_period"
             if len(c.periods) > 1:
                 if not req.get("compare_to"):
                     req["compare_to"] = c.periods[1]
-                elif not policy_period_eq(req["compare_to"], c.periods[1]):
+                elif not policy_period_eq(req["compare_to"], c.periods[1], c.today):
                     return req, "which_period"
         elif not req.get("period") or (uses_context and not from_model):
             req["period"] = want
-        elif not policy_period_eq(req["period"], want):
+        elif not policy_period_eq(req["period"], want, c.today):
             return req, "which_period"
     if c.review and req.get("review") in (None, "default"):
         req["review"] = c.review
@@ -206,9 +206,20 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
     return req, None
 
 
-def policy_period_eq(a: dict, b: dict) -> bool:
+def _canon(p: dict | None, today: str | None) -> dict:
+    """today/yesterday and the equivalent single date compare equal (the model may resolve them itself)."""
+    p = dict(p or {})
+    if today and p.get("kind") in ("today", "yesterday"):
+        from datetime import date, timedelta
+        d = date.fromisoformat(today) - timedelta(days=1 if p["kind"] == "yesterday" else 0)
+        p = {**p, "kind": "date", "date": d.isoformat()}
+    return p
+
+
+def policy_period_eq(a: dict, b: dict, today: str | None = None) -> bool:
     keys = ("kind", "date", "start", "end", "n", "part", "from_time", "to_time")
-    return all((a or {}).get(k) == (b or {}).get(k) for k in keys)
+    a, b = _canon(a, today), _canon(b, today)
+    return all(a.get(k) == b.get(k) for k in keys)
 
 
 # ---------------------------------------------------------------- the turn
@@ -386,6 +397,10 @@ def arbitrate(model: TurnPlan, rules: TurnPlan, *, has_context: bool, clauses: i
         return rules, "rules", "judgement_request"
     if clauses > 1 and rules.intent == "answer" and len(rules.requests) == clauses and len(model.requests) != clauses:
         return rules, "rules", "multi_clause_scope"        # each clause needs its own request and scope
+    if model.intent == "answer" and rules.intent == "answer" and len(rules.requests) == 1 and model.requests \
+            and rules.requests[0].report in ("monitoring_coverage", "notification_summary") \
+            and model.requests[0].report != rules.requests[0].report:
+        return rules, "rules", "explicit_report_keyword"   # "was detection running?", "which alerts failed?"
     if {model.intent, rules.intent} <= {"greeting", "capabilities"} and model.intent != rules.intent:
         return rules, "rules", "greeting_vs_capabilities"  # exact patterns decide
     if model.intent == "out_of_scope" and model.out_of_scope_reason != "judgement" \

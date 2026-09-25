@@ -61,6 +61,7 @@ class Constraints:
     review: str | None = None
     time_window: dict = field(default_factory=dict)   # {"from_time": "HH:MM", "to_time": "HH:MM"}
     temporal: bool = False                            # the question contains ANY time expression
+    today: str | None = None                          # reference day (ISO) the relative periods were resolved against
     issues: list = field(default_factory=list)        # "unparsed_date" | "too_long" | "time_of_day" | "future" | ...
 
     @property
@@ -287,7 +288,7 @@ def has_temporal_cue(question: str) -> bool:
 
 def extract(question: str, cameras: list[str], today: date, people: list[str] | None = None) -> Constraints:
     q = normalize(question)
-    c = Constraints()
+    c = Constraints(today=today.isoformat())
     # cameras: known ones by exact word; camera-like tokens that are not known -> unknown (never guessed)
     c.cameras, c.exclude_cameras, c.unknown_cameras = camera_mentions(q, cameras)
     if people:

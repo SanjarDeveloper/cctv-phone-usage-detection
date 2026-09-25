@@ -214,3 +214,23 @@ def test_one_primary_answer_no_repeated_headline(tmp_path, ex):
     assert heads and all(b["section"] and b["section"] not in (b["text"],) for b in heads)
     assert heads[0]["section"].endswith("office3")                      # a scope label, not the repeated headline
     assert r["headline"] in r["reply"] or r["headline"].rstrip(".") in r["reply"]   # the headline lives in the reply
+
+
+
+# ---------------------------------------------------------------- tuned after the live-model run (2026-09-25)
+def test_model_date_equal_to_yesterday_is_not_a_conflict(tmp_path, ex):
+    a = make(tmp_path, turns=['{"intent":"answer","requests":[{"report":"usage_summary","period":{"kind":"date","date":"2026-09-23"}}]}'])
+    r, _ = ask(a, "Could you tell me how much phone usage there was yesterday?")
+    assert r["kind"] == "report" and ex == ["usage_summary"] and r["interpreted"][0]["values"]["supported_s"] == 15.0
+
+
+def test_definition_wins_over_a_model_clarification(tmp_path, ex):
+    a = make(tmp_path, turns=['{"intent":"clarify","clarify":"ambiguous"}'])
+    r, _ = ask(a, "Что означает подтверждённое использование?", lang="ru")
+    assert r["kind"] == "metric_help" and ex == []
+
+
+def test_explicit_coverage_keyword_decides_the_report(tmp_path, ex):
+    a = make(tmp_path, turns=['{"intent":"answer","requests":[{"report":"usage_summary"}]}'])
+    r, _ = ask(a, "Bugun aniqlash ishladimi?", lang="uz")
+    assert r["kind"] == "report" and ex == ["monitoring_coverage"] and a.last_trace["override_reason"] == "explicit_report_keyword"

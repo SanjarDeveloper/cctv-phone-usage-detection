@@ -321,3 +321,29 @@ binding (report, period, cameras, people, metric, value, unit) in the evaluation
   Rejected, failed or late -> the `template` reply (never an error, never unverified text).
 The four failures of §11.6 cannot be expressed: values, units, people and periods exist only inside server
 sentences. What remains the model's: which optional claims to include, their order, and neutral connectors.
+
+### 11.9 Intent routing before any report (`app/chat/intent.py`)
+A valid report schema is not evidence that the user asked for data. Every question first goes through a
+small deterministic router with explicit semantics:
+
+| router intent | meaning | what happens |
+|---|---|---|
+| greeting | "hello" (whole message) | greeting; no model call, no report |
+| capabilities | about the assistant: what it can do, available reports, what to ask, help, "can you compare cameras?" without a concrete scope | role-aware help text + 4 validated suggestions; no model call, no report, no DB needed |
+| vague | a bare command ("show me", "покажи", "ko'rsat") with no conversation | clarification |
+| mixed | a help part AND an explicit data part | help text + the data part interpreted and answered on its own |
+| data | a period, camera, person, clock window, incident number, or a quantity/ranking/coverage question | model + rules as before (§11) |
+| unknown | none of the above | model + rules, then the relevance gate |
+
+Relevance gate (before any default period/camera is applied; recorded as the routing reason):
+* model says greeting/capabilities for a data question -> the rules plan (or a clarification);
+* rules recognise a definition ("what does X mean") -> definition, never a report;
+* router `unknown`, no conversation context, and either unrelated words or the rules do not see a usage
+  question -> decline / clarify. A rejected plan is never rewritten into another report.
+Conversation: help, greetings, definitions and declined questions change nothing - scope, the last request
+and a pending clarification all stay; a later short reply can still complete the pending question.
+Diagnostics: one `assistant.route` log line per question (router/model/rules intent, selected intent and
+reason, reports executed, model error, override, clarification, ms) - no question text; nothing of it is
+sent to the browser. UI: when the reply contains the headline claims (`primary: "reply"`), the card shows
+the scope title (period · cameras), the reply once, and further report sections under their scope title.
+Paraphrase set: `tests/intent_paraphrases.py` (frozen before the change); `python scripts/eval_intents.py`.

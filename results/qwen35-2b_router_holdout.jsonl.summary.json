@@ -1,0 +1,64 @@
+{
+ "set": "holdout",
+ "label": "router-candidate",
+ "provider": "local",
+ "model": "qwen35-2b",
+ "model_revision": "unsloth/Qwen3.5-2B-GGUF@f6d5376b sha256:1b04acba",
+ "runtime": "llama.cpp b11160 70c4e158 CPU",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "276fa51",
+ "seconds": 592.5,
+ "by_lang": {
+  "en": {
+   "turns": 33,
+   "C_ok": 32,
+   "B_ok": 33,
+   "silent": 0,
+   "ms": 207858,
+   "rules_override": 11,
+   "model_error": 0,
+   "reply_model": 22,
+   "clarified_instead_of_answer": 2
+  },
+  "all": {
+   "turns": 57,
+   "C_ok": 56,
+   "B_ok": 57,
+   "silent": 0,
+   "ms": 590471,
+   "rules_override": 20,
+   "model_error": 0,
+   "reply_model": 41,
+   "clarified_instead_of_answer": 4,
+   "reply_template": 1
+  },
+  "ru": {
+   "turns": 13,
+   "C_ok": 13,
+   "B_ok": 13,
+   "silent": 0,
+   "ms": 176017,
+   "rules_override": 5,
+   "model_error": 0,
+   "reply_model": 11,
+   "clarified_instead_of_answer": 1
+  },
+  "uz": {
+   "turns": 11,
+   "C_ok": 11,
+   "B_ok": 11,
+   "silent": 0,
+   "ms": 206596,
+   "rules_override": 4,
+   "model_error": 0,
+   "reply_model": 8,
+   "reply_template": 1,
+   "clarified_instead_of_answer": 1
+  }
+ },
+ "rule_overrides": {
+  "context_follow_up": 12,
+  "extra_requests": 5,
+  "model_declined_domain_question": 3
+ }
+}
