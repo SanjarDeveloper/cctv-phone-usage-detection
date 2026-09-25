@@ -680,17 +680,20 @@ class LocalLlamaProvider(OpenAICompatibleProvider):
     async def arrange(self, question, claims, lang, cancel=None, deadline=None):
         """The model orders server-written claims ({C1}..) with a few connecting words - it states no fact."""
         from app.chat import claims as CL
-        from app.chat.schemas import Narration
-        msg = json.dumps({"question": question, "claims": [c.prompt() for c in claims]}, ensure_ascii=False)
+        msg = json.dumps({"question": question, "claims": [c.prompt() for c in claims],
+                          "allowed_connectors": CL.CONNECTORS[lang]}, ensure_ascii=False)
         text, usage = await self._chat([{"role": "system", "content": CL.SYSTEM.format(lang_name=CL.LANG_NAME[lang])},
-                                        {"role": "user", "content": msg}], Narration.model_json_schema(),
+                                        {"role": "user", "content": msg}], CL.arrangement_schema(claims, lang),
                                        self.narrate_tokens, cancel, deadline)
         if getattr(usage, "finish", None) == "length":
             raise ProviderBadOutput("truncated")
         try:
-            return Narration.model_validate(json.loads(text)).text, usage
-        except (ValueError, ValidationError):
+            data = json.loads(text)
+        except ValueError:
+            raise ProviderBadOutput("arrangement not JSON")
+        if not isinstance(data, dict) or set(data) != {"parts"}:
             raise ProviderBadOutput("arrangement schema violation")
+        return CL.parts_to_text(data["parts"], lang), usage
 
     async def narrate(self, question, facts, lang, cancel=None, deadline=None):
         from app.chat import narrate as N

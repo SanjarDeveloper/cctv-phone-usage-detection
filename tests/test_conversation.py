@@ -109,7 +109,6 @@ SUMMARY = '{"intent":"answer","requests":[{"report":"usage_summary","period":{"k
     (lambda cl: _req(cl, "Only this."), "quantity_outside_claim"),
     (lambda cl: _req(cl, "It was not much."), "negation_outside_claim"),
     (lambda cl: _req(cl, "{C99}"), "unknown_claim"),
-    (lambda cl: "Here is the answer.", "required_claim_missing"),
     (lambda cl: _req(cl, "{C1}"), "repeated_claim"),
     (lambda cl: "<b>" + _req(cl) + "</b>", "markup_or_length"),
 ])
@@ -121,6 +120,15 @@ def test_invalid_arrangement_falls_back_to_the_server_reply(env, arr, reason):
     assert a["kind"] == "report" and a["reply_state"] == "template" and tr["reply_reason"] == reason
     assert a["reply"].startswith("Today (00:00–11:40): 41 s of supported phone use recorded in 8 incidents.")
     assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."
+
+
+def test_missing_required_claims_are_added_by_the_server(env):
+    use(env, [SUMMARY], [lambda cl: "Here is the answer."])
+    c = login()
+    a = ask(c, conv(c), "How much phone usage today?")
+    tr = server._assistant_obj().last_trace
+    assert a["reply_state"] == "model" and tr["reply_repaired"] is True
+    assert a["reply"].startswith("Today (00:00–11:40): 41 s") and "still in progress" in a["reply"]
 
 
 def test_valid_arrangement_is_shown_and_keeps_required_limitations(env):

@@ -104,3 +104,27 @@ def test_the_reported_narration_errors_cannot_be_expressed():
                 "Last Tuesday, {C1}"):           # another period
         assert CL.validate(bad, cl, {"Alice", "Carol", "office2"}) is not None, bad
     assert CL.validate("Here is what I found. {C1}", cl, {"Alice"}) is None
+
+
+def test_every_connector_passes_the_validator_by_construction():
+    cl = CL.build_claims([_rec({"supported_s": 41.0, "incidents": 8})], "en")
+    for lang, conns in CL.CONNECTORS.items():
+        for c in conns:
+            assert CL.validate(f"{c} {{C1}}", cl, {"Alice", "office2"}) is None, (lang, c)
+
+
+def test_parts_are_limited_to_claims_and_connectors():
+    assert CL.parts_to_text([{"say": "Also,"}, {"claim": "C2"}], "en") == "Also, {C2}"
+    assert CL.parts_to_text([{"say": "Alice used it most."}], "en") == "<invalid part>"
+    assert CL.parts_to_text([{"claim": "C1", "say": "x"}], "en") == "<invalid part>"
+    s = CL.arrangement_schema(CL.build_claims([_rec({"supported_s": 1.0, "incidents": 1})], "en"), "en")
+    items = s["properties"]["parts"]["items"]["anyOf"]
+    assert items[0]["properties"]["claim"]["enum"] == ["C1"] and "Here is what I found." in items[1]["properties"]["say"]["enum"]
+
+
+def test_missing_required_claim_is_added_by_the_server():
+    cl = CL.build_claims([_rec({"supported_s": 3.0, "incidents": 1, "completeness": {"live": 1}},
+                               limitations=["live_in_progress"])], "en")
+    fixed = CL.repair_required("Here is what I found.", cl)
+    assert CL.validate(fixed, cl, set()) is None and fixed.startswith("{C1} Here is what I found.")
+    assert CL.render("Also, {C1}", cl).startswith("Also, today:")

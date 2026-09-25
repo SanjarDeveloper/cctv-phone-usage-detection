@@ -713,6 +713,9 @@ class Assistant:
             trace["reply_reason"] = getattr(e, "code", "bad_output")
             return
         reason = CL.validate(text, claims, forbidden)
+        if reason == "required_claim_missing":
+            text, trace["reply_repaired"] = CL.repair_required(text, claims), True
+            reason = CL.validate(text, claims, forbidden)
         trace["reply_model_text"], trace["reply_reason"] = text, reason
         if reason:
             self.stats["narration_rejected"] = self.stats.get("narration_rejected", 0) + 1

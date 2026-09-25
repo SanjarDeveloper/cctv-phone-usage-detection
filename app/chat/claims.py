@@ -182,6 +182,49 @@ def compose(claims: list[Claim], max_optional: int = 2) -> str:
     return tidy(" ".join(c.text for c in heads + extra + lims))
 
 
+# ---------------------------------------------------------------- constrained arrangement
+# The model may only choose claim ids and these vetted connectors (each passes `validate` by construction,
+# see tests/test_claims.py). Measured on 2026-09-25: with free text, Qwen3.5-2B copied or re-worded the
+# claim sentences instead of using placeholders in 20 of 21 replies (all rejected).
+CONNECTORS = {
+    "en": ["Here is what I found.", "Also,", "In addition,", "For context,", "In short,", "Here are the details."],
+    "ru": ["Вот что я нашёл.", "Кроме того,", "Также", "Для контекста:", "Коротко:", "Подробнее:"],
+    "uz": ["Mana natijalar.", "Bundan tashqari,", "Shuningdek,", "Qisqacha:", "Batafsil:"],
+}
+
+
+def arrangement_schema(claims: list[Claim], lang: str) -> dict:
+    """JSON schema (-> llama.cpp grammar) that admits ONLY this turn's claim ids and the vetted connectors."""
+    return {"type": "object", "additionalProperties": False, "required": ["parts"],
+            "properties": {"parts": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"anyOf": [
+                {"type": "object", "additionalProperties": False, "required": ["claim"],
+                 "properties": {"claim": {"enum": [c.id for c in claims]}}},
+                {"type": "object", "additionalProperties": False, "required": ["say"],
+                 "properties": {"say": {"enum": CONNECTORS[lang]}}}]}}}}
+
+
+def parts_to_text(parts: list, lang: str) -> str:
+    """[{"claim": "C1"} | {"say": connector}] -> placeholder text (re-checked by `validate`)."""
+    out = []
+    for p in parts if isinstance(parts, list) else []:
+        if isinstance(p, dict) and set(p) == {"claim"}:
+            out.append("{%s}" % p["claim"])
+        elif isinstance(p, dict) and set(p) == {"say"} and p["say"] in CONNECTORS[lang]:
+            out.append(p["say"])
+        else:
+            return "<invalid part>"
+    return " ".join(out)
+
+
+def repair_required(text: str, claims: list[Claim]) -> str:
+    """A model that left out a REQUIRED claim: the server adds it (answers first, caveat last). Only claim
+    placeholders are added - never text."""
+    have = set(PH.findall(text))
+    heads = " ".join("{%s}" % c.id for c in claims if c.required and c.kind == "headline" and c.id not in have)
+    tail = " ".join("{%s}" % c.id for c in claims if c.required and c.kind != "headline" and c.id not in have)
+    return " ".join(x for x in (heads, text, tail) if x)
+
+
 # ---------------------------------------------------------------- validation of a model arrangement
 PH = re.compile(r"\{(C\d{1,2})\}")
 FORBIDDEN = {  # outside placeholders the model may not STATE anything
@@ -241,7 +284,12 @@ def validate(text: str, claims: list[Claim], forbidden_literals: set) -> str | N
 
 def render(text: str, claims: list[Claim]) -> str:
     by = {c.id: c.text for c in claims}
-    return tidy(PH.sub(lambda m: by[m.group(1)], text))
+
+    def sub(m):
+        s = by[m.group(1)]
+        before = text[:m.start()].rstrip()
+        return _lower_first(s) if before.endswith((",", ":")) else s    # "Also, today (...)"
+    return tidy(PH.sub(sub, text))
 
 
 def tidy(s: str) -> str:
@@ -254,16 +302,13 @@ def tidy(s: str) -> str:
 
 SYSTEM = """You arrange the reply of the Numenor phone-usage assistant in {lang_name}.
 
-You receive CLAIMS. Each claim is a complete, verified sentence with an id like C1. You may NOT state any fact
-yourself. Write a short, friendly reply that answers the user's question using ONLY claim placeholders such as
-{{C1}}, placed as whole sentences, plus a few connecting words (for example: "Here is what I found.", "Also,",
-"Please note:").
+You receive the user's question and CLAIMS: complete, verified sentences with ids (C1, C2, ...). You cannot
+write sentences yourself. Build the reply as a list of parts; each part is either {{"claim": "<id>"}} or
+{{"say": "<one of the allowed connectors>"}}.
 
-Rules:
-- Include EVERY claim marked required=true, each exactly once. Optional claims only if they help answer.
-- Outside placeholders: no numbers, names, cameras, dates, times, units, comparisons, quantities, negations,
-  causes or opinions about people. Never explain why anyone used a phone.
-- At most 24 words of your own. Plain text, no lists or markdown.
+- Put the claim that answers the question first; you may start with a connector such as "Here is what I found.".
+- Include EVERY claim with required=true exactly once. Add an optional claim only if it helps the answer.
+- Keep it short: at most 6 parts.
 
-Return JSON only: {{"text": "..."}}"""
+Return JSON only: {{"parts": [...]}}"""
 LANG_NAME = {"en": "English", "ru": "Russian", "uz": "Uzbek (Latin script)"}
