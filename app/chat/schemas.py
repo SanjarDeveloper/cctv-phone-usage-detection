@@ -15,7 +15,7 @@ CLARIFY = ("which_period", "which_camera", "which_incident", "work_schedule", "a
            "unknown_employee")
 # explicit character classes: llama.cpp's JSON-schema->grammar converter does not support \d (it then
 # accepts ANY string for the field); the server re-validates with the same pattern anyway
-HHMM = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$|^24:00$"
+HHMM = r"^(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00)$"      # anchors only at the ends (grammar converter)
 MAX_REQUESTS = 3
 
 
