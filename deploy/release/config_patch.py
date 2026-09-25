@@ -25,7 +25,15 @@ def _set(out: str, rx: str, line: str, after_rx: str | None = None) -> str:
 
 
 def patch(text: str, model: str, narrate: str = "model", mode: str | None = None) -> str:
-    out = text
+    # every edit is confined to the top-level `assistant:` block: other sections reuse keys at the same indent
+    # (judge `  mode: "vlm"` is a DETECTION setting - caught by the dry run on egox, 2026-09-25)
+    m = re.search(r"(?m)^assistant:\n(?:(?:[ \t].*|[ \t]*)\n)*", text)
+    if not m:
+        raise SystemExit("no top-level assistant: section")
+    return text[:m.start()] + _patch_block(m.group(0), model, narrate, mode) + text[m.end():]
+
+
+def _patch_block(out: str, model: str, narrate: str, mode: str | None) -> str:
     if mode:
         tmo, dl = MODE_TIMING[mode]
         out = _set(out, r"(?m)^    timeout_s: ", f"    timeout_s: {tmo}", after_rx=r'(^    model: "qwen.*)$')
@@ -55,9 +63,11 @@ if __name__ == "__main__":
     arg = lambda k, d: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d      # noqa: E731
     src = open(path, encoding="utf-8").read()
     new = patch(src, arg("--model", "qwen35-2b"), arg("--narrate", "model"), arg("--mode", None))
-    changed = [(a, b) for a, b in zip(src.splitlines(), new.splitlines()) if a != b]
+    import difflib
+    changed = [x for x in difflib.unified_diff(src.splitlines(), new.splitlines(), lineterm="", n=0)
+               if x[:1] in "+-" and not x.startswith(("+++", "---"))]
     if "--check" in sys.argv:
-        print("\n".join(f"- {a}\n+ {b}" for a, b in changed) or "no change")
+        print("\n".join(changed) or "no change")
         sys.exit(0)
     open(path, "w", encoding="utf-8", newline="\n").write(new)
     print(f"patched {len(changed)} line(s)")
