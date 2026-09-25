@@ -265,7 +265,7 @@ function answerCard(a) {
   if (!a) return el('div');
   const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
                    withheld: 'withheld', incomplete: 'asst-err', busy: 'asst-err', denied: 'withheld',
-                   greeting: 'help', capabilities: 'help'}[a.kind] || '';
+                   greeting: 'help', capabilities: 'help', general: 'help'}[a.kind] || '';
   const card = el('article', {class: `asst-a ${kindCls}`, translate: 'no'});
   const head = el('div', {class: 'asst-a-h'});
   if (a.kind === 'clarify') head.append(ico('info'));

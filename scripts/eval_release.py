@@ -44,7 +44,7 @@ def load_set(name):
     return mod.CONVS, getattr(mod, "PEOPLE", [])
 
 
-def make(tmp: Path, conv: dict, provider_cfg: dict, people: list, narrate=False):
+def make(tmp: Path, conv: dict, provider_cfg: dict, people: list, narrate=False, mode=None):
     db = tmp / f"{conv['id']}.db"
     build(str(db))
     if conv.get("people"):
@@ -53,7 +53,7 @@ def make(tmp: Path, conv: dict, provider_cfg: dict, people: list, narrate=False)
             idn.create(n, "eval")
     emp_roles = ["superadmin"] + (["admin"] if conv["role"] == "admin_with_employee" else [])
     cfg = {"reporting": {"timezone": "Asia/Tashkent"}, "episode": {"usage_s": 3.0, "pos_ttl_s": 1.2, "end_s": 6.0},
-           "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": emp_roles, "narrate": narrate,
+           "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": emp_roles, "narrate": narrate, "mode": mode,
                          "provider": provider_cfg, "rate_per_minute": 10_000, "report_timeout_s": 60,
                          "turn_deadline_s": 120}}
     a = Assistant(lambda: cfg, str(db), str(tmp / f"{conv['id']}_a.db"), session_id=lambda: "s1", get_cams=lambda: CAMS)
@@ -102,6 +102,8 @@ def check_turn(exp: dict, ans: dict, trace: dict, last_model_spec: dict | None):
     """-> {"A": [...]|None, "B": [...], "C": [...], "silent": bool, "clarified": bool}"""
     kinds = exp["kind"] if isinstance(exp.get("kind"), tuple) else (exp.get("kind"),)
     kind = ans.get("kind")
+    if kind == "general" and "out_of_scope" in kinds:
+        kind = "out_of_scope"            # agent policy: a labelled general answer instead of a decline
     out = {"A": None, "B": [], "C": [], "silent": False, "clarified": kind == "clarify"}
     # ---- C: final
     if kind not in kinds:
@@ -152,7 +154,7 @@ def check_turn(exp: dict, ans: dict, trace: dict, last_model_spec: dict | None):
     return out
 
 
-async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=False):
+async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=False, mode=None):
     convs, people = load_set(set_name)
     tmp = Path(tempfile.mkdtemp())
     stats = defaultdict(Counter)
@@ -160,7 +162,7 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=
     fails = []
     with out_path.open("w", encoding="utf-8") as f:
         for conv in convs:
-            a, cfg = make(tmp, conv, provider_cfg, people, narrate)
+            a, cfg = make(tmp, conv, provider_cfg, people, narrate, mode)
             role = "admin" if conv["role"] == "admin_with_employee" else conv["role"]
             user = f"eval_{conv['id']}"
             cid = a.create_conversation(user)["id"]
@@ -234,11 +236,12 @@ def main():
     ap.add_argument("--runtime", default="")
     ap.add_argument("--label", default="untuned")
     ap.add_argument("--narrate", default="false", choices=("false", "template", "model"))
+    ap.add_argument("--mode", default=None, choices=(None, "agent"))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     pcfg = {"name": "rules"} if a.provider == "rules" else {
         "name": "local_llama", "enabled": True, "base_url": a.base_url, "api_key_file": a.key_file, "model": a.model or "local",
-        "timeout_s": 60, "max_tokens": 320}
+        "timeout_s": 120, "max_tokens": 320, "agent_max_tokens": 400}
     try:
         commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
         dirty = bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "app"], capture_output=True, text=True).stdout.strip())
@@ -250,7 +253,7 @@ def main():
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    stats, overrides, fails = asyncio.run(run(a.set, pcfg, meta, out, a.label, False if a.narrate == "false" else a.narrate))
+    stats, overrides, fails = asyncio.run(run(a.set, pcfg, meta, out, a.label, False if a.narrate == "false" else a.narrate, a.mode))
     summary = {"set": a.set, "label": a.label, **meta, "seconds": round(time.perf_counter() - t0, 1),
                "by_lang": {k: dict(v) for k, v in stats.items()}, "rule_overrides": dict(overrides)}
     Path(str(out) + ".summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")

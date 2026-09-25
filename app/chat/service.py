@@ -53,6 +53,10 @@ class RateLimited(Exception):
     pass
 
 
+class _AgentAnswered(Exception):
+    """control flow: the tool-calling agent already built the answer"""
+
+
 class Capacity:
     """Admission control for work that may outlive its caller (a timed-out report keeps running in its
     worker): a slot is released only by the job's own completion callback, never by the waiter."""
@@ -417,6 +421,7 @@ class Assistant:
         trace: dict = {"as_of": as_of, "context_in": T.state_for_model(state, access)}
         routing: dict = {}
         trace["routing"] = routing
+        agent_done = False
         mixed_help, dq = False, question
         try:
             stage("understanding")
@@ -464,6 +469,26 @@ class Assistant:
                 elif rt_.intent == "vague":
                     tp, interpreter = TurnPlan(intent="clarify", clarify="ambiguous"), "rules"
                     routing.update(selected="clarify", reason="bare_command")
+                elif self.cfg.get("mode") == "agent" and hasattr(p, "chat_tools") and not rt_.intent == "mixed" \
+                        and not self._judgement(dq):
+                    from app.chat import agent as AG
+                    stage("retrieving")
+                    try:
+                        answer, new_state, outcome, rep_name, results = await AG.run(
+                            self, question=dq, lang=lang, access=access, state=state, c=c, people=people, as_of=as_of,
+                            tz=tz, today=today, cancel=cancel, deadline=deadline, trace=trace,
+                            general=bool(self.cfg.get("general_answers", True)))
+                        interpreter, from_model = p.name, True
+                        routing.update(selected="agent", reason="tool_calling")
+                        agent_done = True
+                    except AG.AgentFallback as e:
+                        trace["agent_fallback"] = str(e)
+                        routing.update(agent_fallback=str(e))
+                    except (ProviderError, ValueError) as e:
+                        trace["agent_fallback"] = getattr(e, "code", "bad_output")
+                        routing.update(agent_fallback=trace["agent_fallback"])
+                    if not agent_done:                  # the standard (rules) pipeline answers instead
+                        tp, interpreter = interpret_rules_turn(dq, list(access.cameras), state, today), "rules"
                 elif hasattr(p, "interpret_turn"):
                     rt = interpret_rules_turn(dq, list(access.cameras), state, today)
                     try:
@@ -487,12 +512,14 @@ class Assistant:
                 elif isinstance(p, RulesProvider):
                     tp = interpret_rules_turn(dq, list(access.cameras), state, today)
                     interpreter = p.name
+                elif not hasattr(p, "interpret"):                         # e.g. a tools-only provider
+                    tp, interpreter = interpret_rules_turn(dq, list(access.cameras), state, today), "rules"
                 else:                                                     # legacy single-report adapter
                     interp, usage = await p.interpret(question, cameras=list(access.cameras),
                                                       context=(state.get("last") or [None])[0], today=today,
                                                       lang=lang, cancel=cancel)
                     tp, interpreter, from_model = to_turn(interp), p.name, True
-                if not filled and rt_.intent not in ("greeting", "capabilities", "vague"):
+                if not filled and not agent_done and rt_.intent not in ("greeting", "capabilities", "vague"):
                     tp, gate = self._relevance_gate(tp, rt_, dq, state, trace)
                     if gate:
                         interpreter = "rules" if tp.intent != "answer" else interpreter
@@ -502,6 +529,8 @@ class Assistant:
                     routing.setdefault("reason", trace.get("override_reason") or ("model" if from_model else "rules"))
             if cancel.is_set():
                 raise Cancelled()
+            if agent_done:
+                raise _AgentAnswered()
             question_for_plan = dq if not suggestion else question
             tr = T.plan_turn(tp, state, access, c, question_for_plan, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
                              work=rc.get("work_schedule"), people=people, from_model=from_model,
@@ -524,6 +553,8 @@ class Assistant:
                 stage("preparing")
                 use_model = mode == "model" and interpreter.startswith("local:") and hasattr(self.provider, "arrange")
                 await self._reply(answer, results, question, lang, access, people, cancel, deadline, use_model, trace)
+        except _AgentAnswered:
+            pass                                          # the tool-calling agent produced the answer above
         except Cancelled:
             answer, new_state, outcome = simple("error", t(MSG, "e_cancelled", lang), code="cancelled"), None, "cancelled"
         except ProviderError as e:
@@ -562,6 +593,11 @@ class Assistant:
         scope = answer.pop("_scope", None) or {"employee": False, "cameras": []}
         await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer, new_state, scope)
         return answer
+
+    @staticmethod
+    def _judgement(q: str) -> bool:
+        from app.chat.provider import JUDGEMENT
+        return _has(" " + q.lower() + " ", *JUDGEMENT)
 
     @staticmethod
     def _relevance_gate(tp: TurnPlan, route, q: str, state: dict, trace: dict):
@@ -629,16 +665,23 @@ class Assistant:
         elif tr.denied_plans:
             denied_note = True
         # one explicit record per request: a failed request never shifts a later result onto its scope
-        records, scope = [], {"employee": False, "cameras": []}
+        records = []
         for i, plan in enumerate(plans):
             if cancel.is_set():
                 raise Cancelled()
             a, out, status, err = await self._run(plan, access, lang, as_of, tz, rule, cancel, deadline)
             records.append({"request_id": i, "plan": plan, "status": status, "result": out, "error": err, "answer": a})
-            if out is not None:
-                sc = answer_scope(out, plan.spec)
-                scope["employee"] = scope["employee"] or sc["employee"] or bool(plan.spec.get("employees")) \
-                    or bool(plan.spec.get("exclude_employees"))
+        return self._compose(records, tr, lang, access, keep, denied_note)
+
+    def _compose(self, records, tr, lang, access, keep, denied_note):
+        """Execution records -> (answer, new state, outcome, report names, ok records). Shared by the report
+        pipeline and the tool-calling agent."""
+        scope = {"employee": False, "cameras": []}
+        for r in records:
+            if r["result"] is not None:
+                sc = answer_scope(r["result"], r["plan"].spec)
+                scope["employee"] = scope["employee"] or sc["employee"] or bool(r["plan"].spec.get("employees")) \
+                    or bool(r["plan"].spec.get("exclude_employees"))
                 scope["cameras"] = sorted(set(scope["cameras"]) | set(sc["cameras"]))
         if not records:
             return simple("clarify", t(MSG, "c_ambiguous", lang), code="ambiguous"), keep, "clarify", None, []
@@ -665,13 +708,14 @@ class Assistant:
             if b.get("type") == "heading" and b.get("request") is not None and b["request"] < len(titles):
                 b["section"] = titles[b["request"]]
         notes = []
+        tr_notes = list(tr.notes) + [n for r in records for n in r.get("notes") or []]
         if denied_note:
             notes.append(t(MSG, "denied_employee", lang))
-        if "default_period" in tr.notes:
+        if "default_period" in tr_notes:
             notes.append(t(MSG, "note_default_period", lang))
-        if any(n.startswith("dropped_invented") for n in tr.notes):
+        if any(n.startswith("dropped_invented") for n in tr_notes):
             notes.append(t(MSG, "note_dropped_invented", lang))
-        carried = sorted({d for n in tr.notes if n.startswith("scope_carried:") for d in n.split(":", 1)[1].split(",")})
+        carried = sorted({d for n in tr_notes if n.startswith("scope_carried:") for d in n.split(":", 1)[1].split(",")})
         if carried:
             notes.append(t(MSG, "note_scope_carried", lang, dims=", ".join(t(MSG, "dim_" + d, lang) for d in carried)))
         if any(r["plan"].spec.get("exclude_employees") for r in records):

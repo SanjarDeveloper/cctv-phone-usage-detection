@@ -46,13 +46,13 @@ def kind_of(ans: dict) -> str:
     return k
 
 
-async def run(pcfg, out: Path, label: str):
+async def run(pcfg, out: Path, label: str, mode=None):
     tmp = Path(tempfile.mkdtemp())
     db = tmp / "ev.db"
     build(str(db))
     cfg = {"reporting": {"timezone": "Asia/Tashkent"}, "episode": {"usage_s": 3.0, "pos_ttl_s": 1.2, "end_s": 6.0},
            "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": ["superadmin"], "provider": pcfg,
-                         "rate_per_minute": 10_000, "narrate": "template", "turn_deadline_s": 90}}
+                         "rate_per_minute": 10_000, "narrate": "template", "turn_deadline_s": 120, "mode": mode}}
     a = Assistant(lambda: cfg, str(db), str(tmp / "a.db"), session_id=lambda: "s1", get_cams=lambda: CAMS)
     a.clock = lambda: AS_OF
     stats, rows = Counter(), []
@@ -64,6 +64,9 @@ async def run(pcfg, out: Path, label: str):
             ans = await a.ask(acc, a.create_conversation("u")["id"], question=q, lang=lang)
             ms = round((time.perf_counter() - t) * 1000)
             got = kind_of(ans)
+            if got == "general":
+                got = "out_of_scope"      # agent policy: labelled general answer (reported as answered_generally)
+                stats["answered_generally"] += 1
             ok = exp if isinstance(exp, tuple) else (exp,)
             primary = ok[0]
             verdict = "correct" if got == primary or (got in ok and got != "clarify") else \
@@ -81,7 +84,9 @@ async def run(pcfg, out: Path, label: str):
                    "reports_executed": list(EXECUTED), "scaffold": scaffold, "notes": ans.get("notes"),
                    "routing": tr.get("routing"), "raw_model": tr.get("raw_model"), "model_error": tr.get("model_error"),
                    "override_reason": tr.get("override_reason"), "latency_ms": ms,
-                   "headline": ans.get("headline"), "text": ans.get("text") or ans.get("reply")}
+                   "headline": ans.get("headline"), "text": ans.get("text") or ans.get("reply"),
+                   "reply_state": ans.get("reply_state"), "agent_steps": tr.get("agent_steps"),
+                   "agent_fallback": tr.get("agent_fallback"), "agent_ground": tr.get("agent_ground")}
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             rows.append(rec)
     return stats, rows
@@ -93,14 +98,15 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8766/v1")
     ap.add_argument("--key-file")
     ap.add_argument("--label", default="untuned")
+    ap.add_argument("--mode", default=None)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     pcfg = {"name": "rules"} if a.provider == "rules" else {
         "name": "local_llama", "enabled": True, "base_url": a.base_url, "api_key_file": a.key_file, "model": "qwen3.5-2b-q8_0",
-        "timeout_s": 60, "max_tokens": 320}
+        "timeout_s": 120, "max_tokens": 320, "agent_max_tokens": 400}
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    stats, rows = asyncio.run(run(pcfg, out, a.label))
+    stats, rows = asyncio.run(run(pcfg, out, a.label, a.mode))
     n = len(rows)
     print(f"{a.provider} [{a.label}]  correct {stats['correct']}/{n}  safe-clarify {stats['safe_clarify']}  wrong {stats['wrong']}")
     for L in ("en", "ru", "uz"):

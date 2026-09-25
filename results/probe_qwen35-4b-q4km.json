@@ -1,0 +1,69 @@
+{
+ "props": {
+  "build": "b11160-70c4e1582",
+  "model_path": "/home/user/numenor_llm_eval/Qwen3.5-4B-Q4_K_M.gguf",
+  "n_ctx": 4096,
+  "chat_template_sha256": "7f0e529032c25183bcd66c7f238da2d377f43be754a94e2725a58c4e16d2ed67",
+  "template_mentions_thinking": true,
+  "modalities": {
+   "vision": false,
+   "video": false,
+   "audio": false
+  }
+ },
+ "no_key_status": 401,
+ "thinking": {
+  "reasoning_content": false,
+  "think_tag": false,
+  "completion_tokens": 2
+ },
+ "grammar_output": "{\"intent\": \"answer\", \"requests\": [{\"report\": \"usage_summary\", \"cameras\": [\"office2\"], \"metric\": \"incident_count\", \"order\": \"longest\", \"bucket\": \"hour\", \"focus\": \"time\"}]}",
+ "cold_first_call": {
+  "wall_s": 31.57,
+  "prompt_n": 846,
+  "prompt_tps": 37.2,
+  "decode_n": 55,
+  "decode_tps": 6.2
+ },
+ "warm": [
+  {
+   "wall_s": 11.21,
+   "prompt_n": 4,
+   "prompt_tps": 14.3,
+   "decode_n": 55,
+   "decode_tps": 4.9
+  },
+  {
+   "wall_s": 10.91,
+   "prompt_n": 4,
+   "prompt_tps": 9.5,
+   "decode_n": 55,
+   "decode_tps": 5.2
+  },
+  {
+   "wall_s": 10.44,
+   "prompt_n": 4,
+   "prompt_tps": 13.6,
+   "decode_n": 55,
+   "decode_tps": 5.3
+  },
+  {
+   "wall_s": 10.59,
+   "prompt_n": 4,
+   "prompt_tps": 13.5,
+   "decode_n": 55,
+   "decode_tps": 5.2
+  },
+  {
+   "wall_s": 10.48,
+   "prompt_n": 4,
+   "prompt_tps": 13.3,
+   "decode_n": 55,
+   "decode_tps": 5.3
+  }
+ ],
+ "overflow": {
+  "status": 400,
+  "error": "exceed_context_size_error"
+ }
+}

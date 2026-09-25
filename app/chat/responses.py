@@ -257,6 +257,10 @@ MSG = {
         "en": "The local AI could not answer in time, so Basic matching interpreted this question.",
         "ru": "Локальный ИИ не смог ответить вовремя, поэтому вопрос разобран базовым сопоставлением.",
         "uz": "Mahalliy AI o'z vaqtida javob bera olmadi, shuning uchun savol oddiy moslashtirish orqali tahlil qilindi."},
+    "note_general_answer": {
+        "en": "General answer from the local AI - not based on Numenor data.",
+        "ru": "Общий ответ локального ИИ - не на основе данных Numenor.",
+        "uz": "Mahalliy AI umumiy javobi - Numenor ma'lumotlariga asoslanmagan."},
     "dim_period": {"en": "period", "ru": "период", "uz": "davr"},
     "dim_cameras": {"en": "cameras", "ru": "камеры", "uz": "kameralar"},
     "dim_exclude_cameras": {"en": "excluded cameras", "ru": "исключённые камеры", "uz": "chiqarilgan kameralar"},

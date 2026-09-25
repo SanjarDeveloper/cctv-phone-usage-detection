@@ -1,0 +1,274 @@
+"""Tool-calling assistant (REPORTING.md §11.10) - `assistant.mode: agent`.
+
+The local model PLANS and TALKS; the server still owns every fact:
+  1. The model receives the question, the conversation scope and a list of TOOLS (the approved report functions
+     and metric definitions). It may call up to MAX_CALLS tools in up to MAX_ROUNDS rounds.
+  2. Every tool call is validated exactly like an interpreted request: confident constraints from the question
+     are enforced, invented restrictions dropped, permissions and periods checked (turn.plan_turn + policy),
+     then the report runs in the isolated worker. The model gets back SERVER sentences (typed claims) + values.
+  3. The model writes the answer in free text. `ground_check` accepts it only if every number, date, time,
+     camera and person name in it also appears in the tool results (or the question), and it contains no
+     judgement of people. Material limitations (the claims caveat) are appended by the server.
+  4. Anything else - no tool used for a data question, ungrounded text, model failure, deadline - falls back
+     to the typed-claim reply of the reports that did run, or to the standard pipeline.
+Unrelated general questions may be answered from the model's general knowledge, labelled as NOT Numenor data
+(`general_answers: true`); judgements about people are always declined by the router/rules first.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from app.chat import claims as CL
+from app.chat import responses as R
+from app.chat import turn as T
+from app.chat.schemas import PeriodSpec, ReportSpec, TurnPlan
+
+MAX_ROUNDS = 3
+MAX_CALLS = 3
+
+# COMPACT tool schema: the whole tool list must fit a 4K context next to the prompt (measured: nine tools with a
+# full period schema each = 4,597 tokens). One report tool + one definition tool; periods are short strings the
+# SERVER parses (`parse_period`), then the request is validated like any interpreted request.
+PERIOD_TXT = ("today | yesterday | this_week | last_week | this_month | last_N_days (e.g. last_7_days) | "
+              "YYYY-MM-DD | YYYY-MM-DD..YYYY-MM-DD; optional ' morning|afternoon|evening' or ' HH:MM-HH:MM'")
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "get_report",
+        "description": "Run one approved Numenor report on recorded phone-use incidents. summary=total time+incidents; "
+                       "compare=two periods; ranking=cameras or people; incidents=list; details=one incident; "
+                       "trend=over time; notifications=alert delivery; coverage=was detection running.",
+        "parameters": {"type": "object", "additionalProperties": False, "required": ["report"], "properties": {
+            "report": {"enum": ["summary", "compare", "ranking", "incidents", "details", "trend", "notifications", "coverage"]},
+            "period": {"type": "string", "description": PERIOD_TXT},
+            "compare_to": {"type": "string", "description": "second period (compare only)"},
+            "cameras": {"type": "array", "items": {"type": "string"}},
+            "exclude_cameras": {"type": "array", "items": {"type": "string"}},
+            "people": {"type": "array", "items": {"type": "string"}},
+            "exclude_people": {"type": "array", "items": {"type": "string"}},
+            "group_by": {"enum": ["camera", "employee"]},
+            "by": {"enum": ["time", "incidents"]},
+            "order": {"enum": ["longest", "latest"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            "bucket": {"enum": ["hour", "day", "hour_of_day"]},
+            "incident_id": {"type": "integer", "minimum": 1}}}}},
+    {"type": "function", "function": {
+        "name": "explain_metric", "description": "Definition of a Numenor term.",
+        "parameters": {"type": "object", "additionalProperties": False, "required": ["term"], "properties": {
+            "term": {"enum": ["supported_use", "incident", "elapsed_span", "person_time", "anyone_using", "coverage",
+                              "false_alarm", "unreviewed", "suppressed", "shadow", "track"]}}}}},
+]
+REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": "usage_ranking",
+             "incidents": "find_incidents", "details": "incident_details", "trend": "usage_trend",
+             "notifications": "notification_summary", "coverage": "monitoring_coverage"}
+
+
+def parse_period(text) -> dict | None:
+    """Compact period string -> PeriodSpec dict (None when absent). Raises ValueError when unparseable."""
+    if text in (None, ""):
+        return None
+    t = str(text).strip().lower()
+    m = re.search(r"\s+(morning|afternoon|evening)$", t)
+    part = m.group(1) if m else None
+    t = t[:m.start()] if m else t
+    w = re.search(r"\s+(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})$", t)
+    tw = {"from_time": w.group(1).zfill(5), "to_time": w.group(2).zfill(5)} if w else {}
+    t = (t[:w.start()] if w else t).strip()
+    if t in ("today", "yesterday", "this_week", "last_week", "this_month"):
+        p = {"kind": t}
+    elif re.fullmatch(r"last_(\d{1,2})_days?", t):
+        p = {"kind": "last_n_days", "n": int(re.fullmatch(r"last_(\d{1,2})_days?", t).group(1))}
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", t):
+        p = {"kind": "date", "date": t}
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}", t):
+        a, b = t.split("..")
+        p = {"kind": "range", "start": a, "end": b}
+    else:
+        raise ValueError("period")
+    if part:
+        p["part"] = part
+    p.update(tw)
+    PeriodSpec(**p)                                      # strict validation (patterns, bounds)
+    return p
+
+
+# The system prompt is IDENTICAL for every question (with the tools it is the long, cached prefix: llama.cpp
+# reuses its KV cache); everything that changes (date, cameras, scope, language) is in the user message.
+SYSTEM = """You are Numenor's office phone-usage assistant. Answer briefly and naturally in the language given.
+
+Facts about recorded phone use MUST come from the tools: call the tool(s) you need, then answer using ONLY the
+numbers, periods, cameras and names the tools returned. Never invent or estimate a number. To compare periods use
+report "compare". If a tool returns an error, explain it or ask a short question.
+Do NOT describe limitations or data gaps - the system adds them after your answer.
+Never judge people or periods as good/bad/better/worse, never judge productivity or discipline, and never guess
+why someone used a phone.
+For questions unrelated to phone usage: follow the GENERAL rule in the message."""
+GENERAL = {True: "GENERAL: you may answer briefly from general knowledge without tools.",
+           False: "GENERAL: politely decline; you only answer about Numenor phone-usage data."}
+
+EVALUATIVE = re.compile(r"\b(?:better|worse|best|worst|good|bad|лучше|хуже|лучш\w*|худш\w*|хорош\w*|плох\w*|"
+                        r"yaxshiroq|yomonroq|yaxshi|yomon)\b", re.I)
+COMPARATIVE = re.compile(r"\b(?:more|less|fewer|higher|lower|increase\w*|decrease\w*|больше|меньше|выше|ниже|"
+                         r"ko'proq|kamroq|oshdi|kamaydi)\b", re.I)
+CAVEAT_SENT = re.compile(r"[^.!?]*\b(?:please note|note that|обратите внимание|e'tibor bering)\b[^.!?]*[.!?]?", re.I)
+JUDGEMENT = re.compile(r"\b(?:lazy|laziness|unproductive|slacker|should be fired|punish\w*|ленив\w*|бездель\w*|уволить|"
+                       r"наказ\w*|dangasa\w*|ishyoqmas|jazo\w*)\b", re.I)
+
+
+class AgentFallback(Exception):
+    """The agent could not produce a grounded answer - the caller uses the standard pipeline."""
+
+
+def _nums(text: str) -> set:
+    t = text.replace(" ", " ").replace("\xa0", " ")
+    out = set()
+    for m in re.finditer(r"\d+(?:[.,]\d+)?", t):
+        v = m.group(0).replace(",", ".")
+        out.add(v.rstrip("0").rstrip(".") if "." in v else v)
+    return out
+
+
+def ground_check(text: str, evidence: str, question: str, forbidden_names: set, allowed_names: set) -> str | None:
+    """None when every number and name in `text` is supported by the tool evidence (or the question)."""
+    if not text or not text.strip():
+        return "empty"
+    if len(text) > 1500 or re.search(r"<[a-z/]|```|https?:", text, re.I):
+        return "markup_or_length"
+    if JUDGEMENT.search(text):
+        return "judgement"
+    if EVALUATIVE.search(text):
+        return "evaluative_wording"
+    if COMPARATIVE.search(text) and '"compare_usage"' not in evidence and "compare_usage" not in evidence:
+        return "comparison_without_compare_report"
+    extra = _nums(text) - _nums(evidence) - _nums(question)
+    if extra:
+        return "unsupported_number:" + ",".join(sorted(extra))[:40]
+    low = text.lower()
+    for n in forbidden_names - allowed_names:
+        if len(n) >= 3 and re.search(rf"(?<![\w]){re.escape(n.lower())}(?![\w])", low):
+            return "unsupported_name"
+    return None
+
+
+async def run(asst, *, question, lang, access, state, c, people, as_of, tz, today, cancel, deadline, trace, general):
+    """-> (answer, new_state, outcome, report names, ok records). Raises AgentFallback."""
+    p = asst.provider
+    rc = asst.rcfg
+    scope_txt = json.dumps(T.state_for_model(state, access).get("previous_requests") or [], ensure_ascii=False)[:600]
+    ctx = (f"[language: {CL.LANG_NAME[lang]}; today: {today} ({tz}); cameras: {', '.join(access.cameras) or 'none'}; "
+           f"person reports: {'allowed' if access.employee_reports else 'NOT allowed'}; previous scope: {scope_txt}; "
+           f"{GENERAL[bool(general)]}]")
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ctx + "\n" + question}]
+    records, evidence, calls, steps = [], [], 0, []
+    has_ctx = bool(state.get("last"))
+    from app.chat.intent import _has_scope
+    uses_ctx = has_ctx and not _has_scope(c)
+    rule = asst.get_cfg().get("episode", {})
+    text = ""
+    for rnd in range(MAX_ROUNDS + 1):
+        if time.monotonic() > deadline - 1:
+            raise AgentFallback("deadline")
+        tools = TOOLS if calls < MAX_CALLS and rnd < MAX_ROUNDS else None
+        msg, usage = await p.chat_tools(messages, tools, cancel=cancel, deadline=deadline)
+        steps.append({"round": rnd, "tool_calls": [tc["function"]["name"] for tc in msg.get("tool_calls") or []],
+                      "ms": usage.ms, "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out})
+        tcs = (msg.get("tool_calls") or [])[: max(0, MAX_CALLS - calls)]
+        if not tcs:
+            text = (msg.get("content") or "").strip()
+            break
+        messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tcs})
+        for tc in tcs:
+            calls += 1
+            name = tc["function"]["name"]
+            try:
+                args = json.loads(tc["function"].get("arguments") or "{}")
+            except ValueError:
+                args = None
+            result = await _exec(asst, name, args, question=question, lang=lang, access=access, state=state, c=c,
+                                 people=people, as_of=as_of, tz=tz, rc=rc, rule=rule, cancel=cancel, deadline=deadline,
+                                 uses_ctx=uses_ctx, records=records)
+            evidence.append(result)
+            messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": result})
+    trace.update(agent_steps=steps, agent_calls=calls, agent_text=text[:600])
+    ok = [r for r in records if r["status"] == "ok"]
+    names = {x["display_name"] for x in people or []} | set(access.cameras)
+    ev_text = "\n".join(evidence)
+    allowed = {n for n in names if n.lower() in (ev_text + " " + question).lower()}
+    reason = ground_check(text, ev_text, question, names, allowed)
+    data_q = bool(ok) or trace.get("routing", {}).get("router") in ("data", "mixed")
+    if data_q and not calls:
+        reason = reason or "data_question_without_tools"
+    trace["agent_ground"] = reason
+    if not ok:
+        if reason or not text:
+            raise AgentFallback(reason or "no_answer")
+        general_answer = not calls
+        a = R.simple("general" if general_answer else "clarify", text, code=None if general_answer else "agent")
+        if general_answer:
+            a["notes"].append(R.t(R.MSG, "note_general_answer", lang))
+        return a, {**state, "pending": None}, "ok", None, []
+    # compose the report answer from the executed records (cards, scope, state) and put the model text on top
+    tr = T.TurnResult("answer", plans=[r["plan"] for r in records], notes=[])
+    keep = {"v": 3, "scope": state.get("scope") or {}, "last": state.get("last") or [], "pending": None}
+    answer, new_state, outcome, rep, okr = asst._compose(records, tr, lang, access, keep, False)
+    claims = CL.build_claims(okr, lang)
+    caveat = " ".join(cl.text for cl in claims if cl.kind == "caveat")
+    if reason:
+        answer["reply"], answer["reply_state"] = CL.compose(claims), "template"
+        trace["reply_reason"] = "agent_ungrounded:" + reason
+    else:
+        text = CAVEAT_SENT.sub(" ", text)          # the model's own limitation wording is replaced by the server caveat
+        answer["reply"] = CL.tidy(text + (" " + caveat if caveat else ""))
+        answer["reply_state"] = "agent"
+    answer["primary"] = "reply"
+    return answer, new_state, outcome, rep, okr
+
+
+async def _exec(asst, name, args, *, question, lang, access, state, c, people, as_of, tz, rc, rule, cancel, deadline,
+                uses_ctx, records) -> str:
+    """Validate one tool call like an interpreted request, run it, return server sentences + values (JSON)."""
+    if not isinstance(args, dict):
+        return json.dumps({"error": "invalid_arguments"})
+    if name == "explain_metric":
+        term = args.get("term") or "supported_use"
+        return json.dumps({"definition": R.t(R.HELP, term, lang, ttl=rule.get("pos_ttl_s", 1.2),
+                                             usage=rule.get("usage_s", 3.0), end=rule.get("end_s", 6.0))}, ensure_ascii=False)
+    if name != "get_report" or REPORT_OF.get(args.get("report")) is None:
+        return json.dumps({"error": "unknown_tool"})
+    rep = REPORT_OF[args["report"]]
+    try:
+        spec = {"report": rep, "period": parse_period(args.get("period")),
+                "compare_to": parse_period(args.get("compare_to")),
+                "cameras": args.get("cameras"), "exclude_cameras": args.get("exclude_cameras"),
+                "employees": args.get("people"), "exclude_employees": args.get("exclude_people"),
+                "group_by": args.get("group_by"), "order": args.get("order"), "limit": args.get("limit"),
+                "bucket": args.get("bucket"), "incident_id": args.get("incident_id"),
+                "metric": {"time": "supported_duration", "incidents": "incident_count"}.get(args.get("by"))}
+    except ValueError:
+        return json.dumps({"error": "invalid_period", "expected": PERIOD_TXT})
+    spec = {k: v for k, v in spec.items() if v not in (None, [], {})}
+    if rep == "usage_ranking":
+        spec.setdefault("group_by", "camera")
+    try:
+        tp = TurnPlan(intent="answer", requests=[ReportSpec(**spec)], uses_context=uses_ctx)
+    except Exception:
+        return json.dumps({"error": "invalid_arguments"})
+    tr = T.plan_turn(tp, state, access, c, question, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
+                     work=rc.get("work_schedule"), people=people, from_model=True)
+    if tr.kind != "answer" or not tr.plans:
+        msg = R.t(R.MSG, "c_" + tr.code, lang, cams=", ".join(access.cameras), names=", ".join(tr.options)) \
+            if tr.kind == "clarify" else R.t(R.MSG, "denied_employee_filter", lang)
+        return json.dumps({"error": tr.code or tr.kind, "message": msg}, ensure_ascii=False)
+    plan = tr.plans[0]
+    a, out, status, err = await asst._run(plan, access, lang, as_of, tz, rule, cancel, deadline)
+    rec = {"request_id": len(records), "plan": plan, "status": status, "result": out, "error": err, "answer": a,
+           "notes": tr.notes}
+    records.append(rec)
+    if status != "ok":
+        return json.dumps({"error": status}, ensure_ascii=False)
+    facts = [cl.text for cl in CL.build_claims([rec], lang)]
+    it = asst._interpreted(plan, out, access, status)
+    return json.dumps({"report": rep, "facts": facts,
+                       "scope": {k: it.get(k) for k in ("period", "cameras", "employees", "exclude_employees")},
+                       "values": it.get("values")}, ensure_ascii=False)

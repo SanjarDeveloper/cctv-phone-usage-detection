@@ -562,6 +562,7 @@ class LocalLlamaProvider(OpenAICompatibleProvider):
                 self.key = ""
         self.max_tokens = int(cfg.get("max_tokens", 320))
         self.narrate_tokens = int(cfg.get("narrate_max_tokens", 160))
+        self.agent_tokens = int(cfg.get("agent_max_tokens", 400))
         self.timeout = float(cfg.get("timeout_s", 20))
         if not is_local_url(self.base):
             self.approved = False                      # local means local: never a remote host
@@ -664,6 +665,61 @@ class LocalLlamaProvider(OpenAICompatibleProvider):
         u.queue_ms = queue_ms
         u.finish = finish[0] if finish else None
         return "".join(parts), u
+
+    async def chat_tools(self, messages: list, tools: list | None, *, cancel=None, deadline=None, max_tokens=None):
+        """One OpenAI-style tool-calling round. -> (message dict with content / tool_calls, Usage)."""
+        if not self.configured:
+            raise ProviderUnavailable("local model not enabled")
+        def left():
+            return self.timeout if deadline is None else min(self.timeout, deadline - time.monotonic())
+        if left() <= 0.2:
+            raise ProviderTimeout()
+        payload = {"model": self.model, "messages": messages, "temperature": 0,
+                   "max_tokens": int(max_tokens or self.agent_tokens)}
+        if tools:
+            payload.update(tools=tools, tool_choice="auto")
+        headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+        t = time.perf_counter()
+        await self._acquire(cancel, left())
+        try:
+            if left() <= 0.2:
+                raise ProviderTimeout()
+            async def call():
+                async with httpx.AsyncClient(timeout=left(), transport=self.transport) as cl:
+                    return await cl.post(f"{self.base}/chat/completions", json=payload, headers=headers)
+            task = asyncio.ensure_future(call())
+            waiters = [task] + ([asyncio.ensure_future(cancel.wait())] if cancel else [])
+            try:
+                done, _ = await asyncio.wait(waiters, timeout=left(), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waiters[1:]:
+                    w.cancel()
+            if task not in done:
+                task.cancel()
+                if cancel and cancel.is_set():
+                    raise Cancelled()
+                raise ProviderTimeout()
+            try:
+                r = task.result()
+            except httpx.TimeoutException:
+                raise ProviderTimeout()
+            except httpx.HTTPError:
+                raise ProviderUnavailable("connection failed")
+        finally:
+            self.sem.release()
+        if r.status_code >= 300:
+            raise ProviderUnavailable(f"HTTP {r.status_code}")
+        try:
+            j = r.json()
+            ch = j["choices"][0]
+            msg, usage = ch["message"], j.get("usage") or {}
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise ProviderBadOutput("unexpected response shape")
+        u = Usage(self.name, int((time.perf_counter() - t) * 1000), usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        u.finish = ch.get("finish_reason")
+        if u.finish == "length" and not msg.get("tool_calls"):
+            raise ProviderBadOutput("truncated")
+        return {"content": msg.get("content"), "tool_calls": msg.get("tool_calls") or []}, u
 
     async def interpret_turn(self, question, *, cameras, context, today, lang, cancel=None, deadline=None):
         from app.chat.schemas import TurnPlan, turn_schema
