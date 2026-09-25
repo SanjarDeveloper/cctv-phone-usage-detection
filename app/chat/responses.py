@@ -835,6 +835,36 @@ def _details(r, lang, out):
     out["chips"] = [W[lang]["tz"].format(tz=tz), w["cams"].format(c=e["camera"])]
 
 
+CAPABILITIES = {
+    "base": {
+        "en": "I can summarize recorded phone use for a period, compare periods, rank cameras, find the longest or "
+              "latest incidents, and check alert delivery and whether detection was running. Totals are the time the "
+              "system confirmed from camera views, not an exact measure of real phone use.",
+        "ru": "Я могу подвести итог зафиксированного использования телефона за период, сравнить периоды, сравнить "
+              "камеры, найти самые длинные или последние инциденты, проверить доставку уведомлений и работу "
+              "обнаружения. Итоги - это время, подтверждённое системой по камерам, а не точная мера реального использования.",
+        "uz": "Men davr bo'yicha qayd etilgan telefon foydalanishini jamlay olaman, davrlarni solishtira olaman, "
+              "kameralarni taqqoslay olaman, eng uzun yoki so'nggi hodisalarni topa olaman, bildirishnomalar yetkazilishi "
+              "va aniqlash ishlaganini tekshira olaman. Jami - tizim kameralar orqali tasdiqlagan vaqt, haqiqiy "
+              "foydalanishning aniq o'lchovi emas."},
+    "people": {
+        "en": " Where a reviewer has assigned incidents to people, I can also show person-level reports.",
+        "ru": " Если проверяющий закрепил инциденты за сотрудниками, я также могу показать отчёты по сотрудникам.",
+        "uz": " Tekshiruvchi hodisalarni xodimlarga biriktirgan bo'lsa, xodimlar bo'yicha hisobotlarni ham ko'rsata olaman."},
+    "try": {"en": "You could ask:", "ru": "Можно спросить:", "uz": "So'rashingiz mumkin:"},
+}
+
+
+def capabilities_answer(lang: str, employee_reports: bool) -> dict:
+    """Server-owned, role-aware help: features the user can actually use + 4 validated suggested reports.
+    No report runs, no names, no cameras."""
+    lang = lang if lang in LANGS else "en"
+    text = CAPABILITIES["base"][lang] + (CAPABILITIES["people"][lang] if employee_reports else "")
+    keys = ["usage_today", "camera_most", "longest_today", "people_today" if employee_reports else "coverage_today"]
+    return simple("capabilities", text, suggestions=[{"key": k, "text": SUGGESTIONS[k][lang]} for k in keys],
+                  suggestions_label=CAPABILITIES["try"][lang])
+
+
 def simple(kind: str, text: str, **extra) -> dict:
     return {"kind": kind, "headline": text, "blocks": [], "notes": [], "chips": [], "how": [], "limitations": [],
             "evidence": {"incident_ids": [], "more": 0, "link": None}, **extra}

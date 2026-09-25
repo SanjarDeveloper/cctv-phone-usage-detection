@@ -253,6 +253,14 @@ function errorCard(msg, retry) {
       ico('refresh'), t('Try again')) : null);
 }
 
+function suggestionButtons(s) {
+  // validated suggested reports (keys the server knows); the text is the server's localized question
+  return el('div', {class: 'asst-sugg'},
+    s.suggestions_label ? el('span', {class: 'faint', text: s.suggestions_label}) : '',
+    (s.suggestions || []).map(x => el('button', {class: 'asst-chip', type: 'button',
+      onclick: () => send({suggestion: x.key, text: x.text})}, x.text)));
+}
+
 function answerCard(a) {
   if (!a) return el('div');
   const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
@@ -265,12 +273,24 @@ function answerCard(a) {
   if (a.kind === 'error' || a.kind === 'incomplete') head.append(ico('alert'));
   if (a.kind === 'withheld' || a.kind === 'denied') head.append(ico('lock'));
   if (a.kind === 'busy') head.append(ico('clock'));
-  if (a.reply) {
-    // the model's sentence, already VERIFIED server-side against the report facts (rendered as text)
-    card.append(el('p', {class: 'asst-reply'}, a.reply));
+  const primaryReply = a.reply && a.primary === 'reply';
+  if (a.capabilities) {
+    // a mixed question: the help part (server text) first, then the data answer
+    card.append(el('p', {class: 'asst-reply', text: a.capabilities.text}));
+    card.append(suggestionButtons(a.capabilities));
   }
-  head.append(el(a.reply ? 'h4' : 'h3', {text: a.headline || ''}));
-  card.append(head);
+  if (primaryReply) {
+    // ONE primary answer: the reply is made of server-written claims that already contain every headline,
+    // so the headline is not repeated; the heading is the short scope title (period · cameras)
+    head.append(el('h3', {class: 'asst-title', text: a.title || ''}));
+    card.append(head);
+    card.append(el('p', {class: 'asst-reply', text: a.reply}));
+  } else {
+    if (a.reply) card.append(el('p', {class: 'asst-reply', text: a.reply}));
+    head.append(el(a.reply ? 'h4' : 'h3', {text: a.headline || ''}));
+    card.append(head);
+  }
+  if (a.kind === 'capabilities' && a.suggestions) card.append(suggestionButtons(a));
   if (a.reply_state === 'fallback') {
     card.append(el('p', {class: 'asst-note', translate: 'yes'}, ico('info'), ' ',
       t('The conversational reply could not be verified against the report, so the standard report is shown.')));
@@ -280,7 +300,8 @@ function answerCard(a) {
       onclick: () => send({question: o})}, o))));
   }
   for (const n of a.notes || []) card.append(el('p', {class: 'asst-note', text: n}));
-  for (const b of a.blocks || []) card.append(block(b));
+  for (const b of a.blocks || []) card.append(block(primaryReply && b.type === 'heading' && b.section
+                                                    ? {...b, text: b.section} : b));
   const extra = [];
   for (const i of a.interpreted || []) {
     for (const x of i.excluded || []) extra.push(`${t('Excluded')}: ${x}`);

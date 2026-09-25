@@ -18,7 +18,9 @@ from collections import deque
 from app.analytics.periods import local_day
 from app.analytics.queries import Access, Reports, Snapshot, TooLarge
 from app.chat import policy, responses
-from app.chat.provider import Cancelled, ProviderError, RulesProvider, build as build_provider, interpret_rules_turn
+from app.chat.provider import (GREETING, UNRELATED, Cancelled, ProviderError, RulesProvider, _has,
+                               build as build_provider, interpret_rules_turn)
+from app.chat import intent as IR
 from app.chat.responses import MSG, SUGGESTIONS, render, simple, t
 from app.chat.schemas import Interpretation, ReportSpec, TurnPlan, to_turn
 from app.chat import turn as T
@@ -413,6 +415,9 @@ class Assistant:
         state = T.load_state(context)
         new_state, outcome, rep_name, results = None, "error", None, []
         trace: dict = {"as_of": as_of, "context_in": T.state_for_model(state, access)}
+        routing: dict = {}
+        trace["routing"] = routing
+        mixed_help, dq = False, question
         try:
             stage("understanding")
             people = self._people(access)
@@ -421,6 +426,7 @@ class Assistant:
             from app.chat.constraints import Constraints, extract
             from app.chat.constraints import clauses
             names = [p["display_name"] for p in people or []]
+            _d_today = _d.fromisoformat(today)
             c = extract(question, list(access.cameras), _d.fromisoformat(today), names) if question else Constraints()
             parts = clauses(question) if question else [question]
             cc = [extract(x, list(access.cameras), _d.fromisoformat(today), names) for x in parts] if len(parts) > 1 else None
@@ -437,14 +443,31 @@ class Assistant:
                 p = self.provider
                 if getattr(p, "ai", False) and not getattr(p, "configured", True):
                     p = RulesProvider()               # never pretend: the answer is labelled "basic matching"
+                # intent router FIRST (REPORTING.md §11.9): help / greeting / bare commands never reach a report
+                rt_ = IR.route(question, c, has_context=bool(state.get("last")), greeting_rx=GREETING)
+                routing.update(router=rt_.intent, router_reason=rt_.reason)
+                dq = question
+                if rt_.intent == "mixed":             # interpret ONLY the data clause; help is answered by the server
+                    dq, mixed_help = rt_.data_text, True
+                    c = extract(dq, list(access.cameras), _d.fromisoformat(today), names)
+                    parts = clauses(dq)
+                    cc = [extract(x, list(access.cameras), _d.fromisoformat(today), names) for x in parts] \
+                        if len(parts) > 1 else None
                 if filled:
                     tp = TurnPlan(intent="answer", requests=[ReportSpec(**{k: v for k, v in r.items()
                                                                           if k in ReportSpec.model_fields}) for r in filled])
                     interpreter = p.name
+                    routing.update(selected="pending_fill")
+                elif rt_.intent in ("greeting", "capabilities"):
+                    tp, interpreter = TurnPlan(intent=rt_.intent), "rules"          # no model call, no report
+                    routing.update(selected=rt_.intent, reason="router_confident")
+                elif rt_.intent == "vague":
+                    tp, interpreter = TurnPlan(intent="clarify", clarify="ambiguous"), "rules"
+                    routing.update(selected="clarify", reason="bare_command")
                 elif hasattr(p, "interpret_turn"):
-                    rt = interpret_rules_turn(question, list(access.cameras), state, today)
+                    rt = interpret_rules_turn(dq, list(access.cameras), state, today)
                     try:
-                        mt, usage = await p.interpret_turn(question, cameras=list(access.cameras),
+                        mt, usage = await p.interpret_turn(dq, cameras=list(access.cameras),
                                                            context=T.state_for_model(state, access), today=today,
                                                            lang=lang, cancel=cancel, deadline=deadline)
                     except (ProviderError, ValueError) as e:
@@ -462,16 +485,25 @@ class Assistant:
                                      model_ms=usage.ms, queue_ms=usage.queue_ms, tokens_in=usage.tokens_in,
                                      tokens_out=usage.tokens_out)
                 elif isinstance(p, RulesProvider):
-                    tp = interpret_rules_turn(question, list(access.cameras), state, today)
+                    tp = interpret_rules_turn(dq, list(access.cameras), state, today)
                     interpreter = p.name
                 else:                                                     # legacy single-report adapter
                     interp, usage = await p.interpret(question, cameras=list(access.cameras),
                                                       context=(state.get("last") or [None])[0], today=today,
                                                       lang=lang, cancel=cancel)
                     tp, interpreter, from_model = to_turn(interp), p.name, True
+                if not filled and rt_.intent not in ("greeting", "capabilities", "vague"):
+                    tp, gate = self._relevance_gate(tp, rt_, dq, state, trace)
+                    if gate:
+                        interpreter = "rules" if tp.intent != "answer" else interpreter
+                        from_model = from_model and tp.intent == "answer"
+                        routing.update(reason=gate)
+                    routing.setdefault("selected", tp.intent)
+                    routing.setdefault("reason", trace.get("override_reason") or ("model" if from_model else "rules"))
             if cancel.is_set():
                 raise Cancelled()
-            tr = T.plan_turn(tp, state, access, c, question, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
+            question_for_plan = dq if not suggestion else question
+            tr = T.plan_turn(tp, state, access, c, question_for_plan, as_of=as_of, tz=tz, day_parts=rc.get("day_parts"),
                              work=rc.get("work_schedule"), people=people, from_model=from_model,
                              clause_constraints=cc if not suggestion else None)
             trace.update(turn=tp.model_dump(exclude_none=True), kind=tr.kind, code=tr.code, notes=list(tr.notes),
@@ -480,6 +512,10 @@ class Assistant:
             stage("retrieving")
             answer, new_state, outcome, rep_name, results = await self._answer_turn(tr, state, access, lang, as_of, tz,
                                                                                     cancel, deadline)
+            if mixed_help and answer.get("kind") in ("report", "clarify", "denied", "incomplete", "busy"):
+                cap = responses.capabilities_answer(lang, access.employee_reports)
+                answer["capabilities"] = {"text": cap["headline"], "suggestions": cap["suggestions"],
+                                          "suggestions_label": cap["suggestions_label"]}
             # natural reply (REPORTING.md §11.8): assistant.narrate = false | "template" | "model".
             # Facts are ALWAYS server sentences (typed claims); "model" only lets the local model arrange them.
             mode = self.cfg.get("narrate", False)
@@ -503,6 +539,13 @@ class Assistant:
             self._progress.pop(key, None)
         if trace.get("model_error") and answer.get("kind") not in ("error",):
             answer.setdefault("notes", []).insert(0, t(MSG, "note_model_fallback", lang))
+        routing.update(model_intent=(trace.get("raw_model") or {}).get("intent"),
+                       rules_intent=(trace.get("rules") or {}).get("intent"), answer_kind=answer.get("kind"),
+                       reports_executed=len([x for x in answer.get("interpreted") or [] if x.get("status") == "ok"]),
+                       model_error=trace.get("model_error"), override=trace.get("override_reason"),
+                       clarify=answer.get("code") if answer.get("kind") == "clarify" else None,
+                       ms=int((time.perf_counter() - t0) * 1000))
+        log.info("assistant.route %s", json.dumps(routing, sort_keys=True))      # no question text, no names
         trace.update(interpreter=interpreter, records=answer.get("interpreted"), answer_kind=answer.get("kind"),
                      answer_code=answer.get("code"), state_out=new_state)
         self.last_trace = trace
@@ -520,25 +563,47 @@ class Assistant:
         await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer, new_state, scope)
         return answer
 
+    @staticmethod
+    def _relevance_gate(tp: TurnPlan, route, q: str, state: dict, trace: dict):
+        """A report plan must be RELEVANT before any default period/camera is applied.
+        -> (plan, gate reason or None). Never rewrites a rejected plan into another report."""
+        rules = TurnPlan.model_validate(trace["rules"]) if trace.get("rules") else None
+        has_ctx = bool(state.get("last"))
+        if tp.intent in ("greeting", "capabilities") and route.intent in ("data", "mixed"):
+            if rules and rules.intent == "answer":
+                return rules, "model_non_data_for_data_question"
+            return TurnPlan(intent="clarify", clarify="ambiguous"), "model_non_data_for_data_question"
+        if tp.intent == "answer" and rules and rules.intent == "metric_help":
+            return rules, "definition_request"                 # "what does supported usage mean?"
+        if tp.intent == "answer" and route.intent == "unknown" and not has_ctx:
+            if _has(" " + q.lower() + " ", *UNRELATED):
+                return TurnPlan(intent="out_of_scope", out_of_scope_reason="unrelated"), "unrelated_without_data_cue"
+            if rules is not None and rules.intent != "answer":
+                return (rules if rules.intent in ("out_of_scope", "clarify", "metric_help") else
+                        TurnPlan(intent="clarify", clarify="ambiguous")), "report_without_data_cue"
+        return tp, None
+
     # ------------------------------------------------------------ one turn -> answer
     async def _answer_turn(self, tr, state, access: Access, lang: str, as_of: float, tz: str, cancel, deadline):
         rule = self.get_cfg().get("episode", {})
         keep = {"v": 3, "scope": state.get("scope") or {}, "last": state.get("last") or [], "pending": None}
+        # a help / greeting / definition / unrelated turn changes NOTHING in the conversation: scope, last
+        # request and a pending clarification all stay (REPORTING.md §11.9)
+        keep_all = {**keep, "pending": state.get("pending")}
         if tr.kind == "greeting":
-            return simple("greeting", t(MSG, "greeting", lang)), keep, "ok", None, []
+            return simple("greeting", t(MSG, "greeting", lang)), keep_all, "ok", None, []
         if tr.kind == "capabilities":
-            a = simple("capabilities", t(MSG, "capabilities", lang))
-            return a, keep, "ok", None, []
+            return responses.capabilities_answer(lang, access.employee_reports), keep_all, "ok", None, []
         if tr.kind == "out_of_scope":
             return simple("out_of_scope", t(MSG, "judgement" if tr.code == "judgement" else "out_of_scope", lang)), \
-                keep, "out_of_scope", None, []
+                keep_all, "out_of_scope", None, []
         if tr.kind == "metric_help":
             txt = t(responses.HELP, tr.term, lang, ttl=rule.get("pos_ttl_s", 1.2), usage=rule.get("usage_s", 3.0),
                     end=rule.get("end_s", 6.0))
             a = simple("metric_help", txt)
             if tr.declined:
                 a["notes"].append(t(MSG, "declined_part", lang))
-            return a, keep, "ok", "metric_definition", []
+            return a, keep_all, "ok", "metric_definition", []
         if tr.kind == "clarify":
             kw, emp = {}, False
             if tr.code == "which_camera":
@@ -578,9 +643,9 @@ class Assistant:
         if not records:
             return simple("clarify", t(MSG, "c_ambiguous", lang), code="ambiguous"), keep, "clarify", None, []
         answer = records[0]["answer"]
-        for r in records[1:]:
+        for i, r in enumerate(records[1:], start=1):
             extra = r["answer"]
-            answer["blocks"].append({"type": "heading", "text": extra.get("headline", "")})
+            answer["blocks"].append({"type": "heading", "text": extra.get("headline", ""), "request": i})
             answer["blocks"] += extra.get("blocks", [])
             for k in ("notes", "limitations", "how", "chips"):
                 answer[k] = answer.get(k, []) + [x for x in extra.get(k, []) if x not in answer.get(k, [])]
@@ -589,6 +654,16 @@ class Assistant:
         if any(r["status"] != "ok" for r in records) and any(r["status"] == "ok" for r in records):
             answer["partial_parts"] = True
         answer["interpreted"] = [self._interpreted(r["plan"], r["result"] or {}, access, r["status"]) for r in records]
+        # short scope titles (period + cameras) - used as headings when the reply is the primary answer
+        def _title(r):
+            out = r["result"] or {}
+            per = responses.period_label(out["period"], lang, out.get("timezone", "")) if out.get("period") else None
+            return " · ".join(x for x in (per, ", ".join((out.get("cameras") or {}).get("included") or [])) if x)
+        titles = [_title(r) for r in records]
+        answer["title"] = titles[0] if titles else None
+        for b in answer["blocks"]:
+            if b.get("type") == "heading" and b.get("request") is not None and b["request"] < len(titles):
+                b["section"] = titles[b["request"]]
         notes = []
         if denied_note:
             notes.append(t(MSG, "denied_employee", lang))
@@ -699,6 +774,8 @@ class Assistant:
         if not claims:
             return
         answer["reply"], answer["reply_state"] = CL.compose(claims), "template"
+        # every headline is a REQUIRED claim of the reply -> the reply is the one primary answer (no repetition)
+        answer["primary"] = "reply" if any(c.kind == "headline" for c in claims) else "headline"
         trace["claims"] = [{"id": c.id, "kind": c.kind, "required": c.required, **{k: v for k, v in c.fields.items()
                                                                                    if k != "employees"}} for c in claims]
         if not use_model or time.monotonic() > deadline - 1:

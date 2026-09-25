@@ -249,7 +249,8 @@ def test_greeting_and_capabilities(env):
     cid = conv(c)
     assert ask(c, cid, "Hi!")["kind"] == "greeting"
     cap = ask(c, cid, "Что ты умеешь?", lang="ru")
-    assert cap["kind"] == "capabilities" and cap["headline"].startswith("Я отвечаю")
+    assert cap["kind"] == "capabilities" and cap["headline"].startswith("Я могу") and not cap["blocks"]
+    assert len(cap["suggestions"]) == 4 and not cap["notes"]
 
 
 def test_day_parts_attach_to_their_own_period(env):

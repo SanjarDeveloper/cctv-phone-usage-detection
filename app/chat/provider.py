@@ -234,7 +234,8 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
         rs.update(report="find_incidents", order="latest")
         rs.setdefault("period", {"kind": "last_n_days", "n": 7})
     elif _has(q, "working", "coverage", "work all day", "throughout", "uptime", "работал", "покрыт", "ishladi",
-              "qamrov", "uzilish", "перебо", "outage", "downtime"):
+              "qamrov", "uzilish", "перебо", "outage", "downtime", "detection running", "detection on",
+              "was detection", "is detection", "работает ли обнаружение", "обнаружение работает", "aniqlash ishla"):
         rs["report"] = "monitoring_coverage"
     elif _has(q, "longest", "самые длинные", "самых длинных", "самый длинный", "дольше всего", "eng uzun"):
         rs.update(report="find_incidents", order="longest", limit=10)
@@ -429,9 +430,9 @@ def interpret_rules_turn(question: str, cameras: list[str], state: dict, today) 
     last = (state.get("last") or [None])[0]
     if re.search(GREETING, q.strip()):
         return TurnPlan(intent="greeting")
-    if re.search(CAPABILITIES, q) and not _has(q, *JUDGEMENT):
-        return TurnPlan(intent="capabilities")
     c = extract(question, cameras, today_d)
+    if re.search(CAPABILITIES, q) and not _has(q, *JUDGEMENT) and not (c.periods or c.cameras or c.unknown_cameras):
+        return TurnPlan(intent="capabilities")             # "help me find ... today" is a data request
     # "Was that more than yesterday?" -> compare the previous period with the one named now
     if last and re.search(MORE_THAN, q) and len(c.periods) == 1 and not _has(q, *UNRELATED):
         return TurnPlan(intent="answer", uses_context=True,
