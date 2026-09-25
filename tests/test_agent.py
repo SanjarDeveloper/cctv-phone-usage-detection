@@ -132,3 +132,37 @@ def test_evaluative_and_unbacked_comparisons_are_rejected():
     assert ground_check("Today had more: 41 s vs 15 s.", ev, "q", set(), set()) == "comparison_without_compare_report"
     ev2 = '{"report": "compare_usage", "facts": ["Today: 41 s. Yesterday: 15 s. That is 26 s more than yesterday."]}'
     assert ground_check("Today had 26 s more than yesterday (41 s vs 15 s).", ev2, "q", set(), set()) is None
+
+
+def _conv_ask(a, conv, q, role="superadmin"):
+    return asyncio.run(a.ask(a.access_for("u", role), conv, question=q, lang="en"))
+
+
+def test_follow_up_keeps_previous_cameras_when_model_widens_them(tmp_path):
+    # measured on the 2B: "who used it most?" after an office2 question ran over every camera
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office2"]}),
+                        ("say", "Today office2 recorded 36 s."),
+                        ("call", "get_report", {"report": "ranking", "period": "today", "cameras": ["office2", "office3"]}),
+                        ("say", "Ranking done.")])
+    conv = a.create_conversation("u")["id"]
+    _conv_ask(a, conv, "How much phone usage on office2 today?")
+    r = _conv_ask(a, conv, "Which camera had the most?")
+    assert r["interpreted"][0]["cameras"] == ["office2"]
+
+
+def test_follow_up_camera_switch_keeps_the_report(tmp_path):
+    # measured on the 2B: "What about office3?" after an incident list became a monitoring-coverage report
+    a = make(tmp_path, [("call", "get_report", {"report": "incidents", "period": "today", "cameras": ["office2"]}),
+                        ("say", "Listed."),
+                        ("call", "get_report", {"report": "coverage", "period": "today", "cameras": ["office3"]}),
+                        ("say", "Listed.")])
+    conv = a.create_conversation("u")["id"]
+    _conv_ask(a, conv, "Show incidents on office2 today")
+    r = _conv_ask(a, conv, "What about office3?")
+    assert r["interpreted"][0]["report"] != "monitoring_coverage" and r["interpreted"][0]["cameras"] == ["office3"]
+
+
+def test_multi_clause_scope_goes_to_the_standard_pipeline(tmp_path):
+    a = make(tmp_path, [("say", "should not be called")])
+    r = ask(a, "Show usage on office2 today and on office3 yesterday")
+    assert a._provider.seen == [] and len(r["interpreted"]) == 2

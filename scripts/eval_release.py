@@ -197,7 +197,7 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=
                         st["clarified_instead_of_answer"] += 1
                     st["ms"] += ms
                     st["rules_override"] += bool(tr.get("source") == "rules")
-                    st["model_error"] += bool(tr.get("model_error"))
+                    st["model_error"] += bool(tr.get("model_error")) or bool(tr.get("agent_fallback"))
                     if ans.get("reply_state"):
                         st["reply_" + ans["reply_state"]] += 1
                 rec = {"set": set_name, "label": label, "conv": conv["id"], "turn": i, "lang": conv["lang"], "role": role,
@@ -212,7 +212,8 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str, narrate=
                        "interpreter": (ans.get("interpreter") or {}).get("name"),
                        "reply": ans.get("reply"), "reply_state": ans.get("reply_state"),
                        "reply_reason": tr.get("reply_reason"), "reply_model_text": tr.get("reply_model_text"),
-                       "claims": tr.get("claims"),
+                       "claims": tr.get("claims"), "agent_steps": tr.get("agent_steps"),
+                       "agent_fallback": tr.get("agent_fallback"), "agent_ground": tr.get("agent_ground"),
                        "pass": {"A": res["A"] is None or not res["A"], "B": not res["B"], "C": not res["C"]},
                        "reasons": (res["A"] or []) + res["B"] + res["C"], "silent_scope": res["silent"],
                        "latency_ms": ms, "model_ms": tr.get("model_ms"), "queue_ms": tr.get("queue_ms"),

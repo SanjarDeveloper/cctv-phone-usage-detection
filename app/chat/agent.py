@@ -64,6 +64,30 @@ REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": 
              "notifications": "notification_summary", "coverage": "monitoring_coverage"}
 
 
+NAME_OF = {v: k for k, v in REPORT_OF.items()}
+
+
+def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: bool = False) -> dict:
+    """Scope the model may NOT choose on its own (measured on the 2B: follow-ups silently widened to every camera,
+    "What about office3?" turned into a coverage report):
+      - in a follow-up, cameras / people count only when the question names them; otherwise they are dropped so
+        the previous scope is inherited (outside follow-ups turn.enforce already drops them, with a note);
+      - coverage / alert reports only when the rules reading of the question is that report too."""
+    a = dict(args)
+    if uses_ctx:
+        named_cams = set(c.cameras) | set(c.exclude_cameras)
+        for key in ("cameras", "exclude_cameras"):
+            if isinstance(a.get(key), list):
+                a[key] = [x for x in a[key] if x in named_cams] or None
+        for key in ("people", "exclude_people"):
+            if isinstance(a.get(key), list):
+                a[key] = T._mentioned_names(question, [str(x) for x in a[key]]) or None
+    if REPORT_OF.get(a.get("report")) in ("monitoring_coverage", "notification_summary") \
+            and rules_rep != REPORT_OF[a["report"]]:
+        a["report"] = NAME_OF.get(rules_rep) if rules_rep in NAME_OF else "summary"
+    return a
+
+
 def parse_period(text) -> dict | None:
     """Compact period string -> PeriodSpec dict (None when absent). Raises ValueError when unparseable."""
     if text in (None, ""):
@@ -162,8 +186,17 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ctx + "\n" + question}]
     records, evidence, calls, steps = [], [], 0, []
     has_ctx = bool(state.get("last"))
+    from app.chat.constraints import clauses
     from app.chat.intent import _has_scope
+    from app.chat.provider import interpret_rules_turn
     uses_ctx = has_ctx and not _has_scope(c)
+    # the rules reading of the same question: decides multi-clause scope and coverage/alert reports (measured on
+    # the 2B: "office2 today and office3 yesterday" merged into one compare, "What about office3?" -> coverage)
+    rules_tp = interpret_rules_turn(question, list(access.cameras), state, today)
+    n_clauses = len(clauses(question))
+    if n_clauses > 1 and rules_tp.intent == "answer" and len(rules_tp.requests) == n_clauses:
+        raise AgentFallback("multi_clause_scope")
+    rules_rep = rules_tp.requests[0].report if rules_tp.intent == "answer" and len(rules_tp.requests) == 1 else None
     rule = asst.get_cfg().get("episode", {})
     text = ""
     for rnd in range(MAX_ROUNDS + 1):
@@ -187,7 +220,7 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
                 args = None
             result = await _exec(asst, name, args, question=question, lang=lang, access=access, state=state, c=c,
                                  people=people, as_of=as_of, tz=tz, rc=rc, rule=rule, cancel=cancel, deadline=deadline,
-                                 uses_ctx=uses_ctx, records=records)
+                                 uses_ctx=uses_ctx, records=records, rules_rep=rules_rep)
             evidence.append(result)
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": result})
     trace.update(agent_steps=steps, agent_calls=calls, agent_text=text[:600])
@@ -226,10 +259,11 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
 
 
 async def _exec(asst, name, args, *, question, lang, access, state, c, people, as_of, tz, rc, rule, cancel, deadline,
-                uses_ctx, records) -> str:
+                uses_ctx, records, rules_rep=None) -> str:
     """Validate one tool call like an interpreted request, run it, return server sentences + values (JSON)."""
     if not isinstance(args, dict):
         return json.dumps({"error": "invalid_arguments"})
+    args = scope_guard(args, c, question, rules_rep, uses_ctx)
     if name == "explain_metric":
         term = args.get("term") or "supported_use"
         return json.dumps({"definition": R.t(R.HELP, term, lang, ttl=rule.get("pos_ttl_s", 1.2),
