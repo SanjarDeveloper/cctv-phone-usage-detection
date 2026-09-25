@@ -166,3 +166,15 @@ def test_multi_clause_scope_goes_to_the_standard_pipeline(tmp_path):
     a = make(tmp_path, [("say", "should not be called")])
     r = ask(a, "Show usage on office2 today and on office3 yesterday")
     assert a._provider.seen == [] and len(r["interpreted"]) == 2
+
+
+def test_follow_up_all_cameras_widens_the_scope(tmp_path):
+    # measured on egox: "Now across all cameras." after an office3 question stayed on office3
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office3"]}),
+                        ("say", "Listed."),
+                        ("call", "get_report", {"report": "summary", "period": "today"}),
+                        ("say", "Listed.")])
+    conv = a.create_conversation("u")["id"]
+    _conv_ask(a, conv, "How much phone usage on office3 today?")
+    r = _conv_ask(a, conv, "Now across all cameras.")
+    assert sorted(r["interpreted"][0]["cameras"]) == ["office2", "office3"]

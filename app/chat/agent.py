@@ -67,7 +67,8 @@ REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": 
 NAME_OF = {v: k for k, v in REPORT_OF.items()}
 
 
-def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: bool = False) -> dict:
+def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: bool = False,
+                cameras: list | None = None) -> dict:
     """Scope the model may NOT choose on its own (measured on the 2B: follow-ups silently widened to every camera,
     "What about office3?" turned into a coverage report):
       - in a follow-up, cameras / people count only when the question names them; otherwise they are dropped so
@@ -79,6 +80,10 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
         for key in ("cameras", "exclude_cameras"):
             if isinstance(a.get(key), list):
                 a[key] = [x for x in a[key] if x in named_cams] or None
+        if "cameras" in c.resets and not c.cameras:
+            # "Now across all cameras." states a camera scope: every permitted camera (measured on egox 2026-09-25:
+            # dropping it silently kept the previous office3 scope)
+            a["cameras"], a["exclude_cameras"] = list(cameras or []) or None, None
         for key in ("people", "exclude_people"):
             if isinstance(a.get(key), list):
                 a[key] = T._mentioned_names(question, [str(x) for x in a[key]]) or None
@@ -263,7 +268,7 @@ async def _exec(asst, name, args, *, question, lang, access, state, c, people, a
     """Validate one tool call like an interpreted request, run it, return server sentences + values (JSON)."""
     if not isinstance(args, dict):
         return json.dumps({"error": "invalid_arguments"})
-    args = scope_guard(args, c, question, rules_rep, uses_ctx)
+    args = scope_guard(args, c, question, rules_rep, uses_ctx, list(access.cameras))
     if name == "explain_metric":
         term = args.get("term") or "supported_use"
         return json.dumps({"definition": R.t(R.HELP, term, lang, ttl=rule.get("pos_ttl_s", 1.2),
