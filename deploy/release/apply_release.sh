@@ -7,10 +7,11 @@
 # 3. stale files: files under app/ tests/ scripts/ deploy/ on the host that are NOT in the manifest are MOVED to
 #    <backup>/stale/ (recoverable), never deleted; ui/*.html and models/ are outside the managed scope
 # 4. extract release.tar over the project; patch config.yaml (assistant section only, narrate false)
-# 5. LLM: model.env -> Qwen3.5-2B (1.7B file stays for rollback); unit symlink -> the release's unit
+# 5. LLM: model.env -> $MODEL (older model files stay for rollback); unit symlink -> the release's unit
 # 6. print the two restart commands (LLM service, container) - they are NOT run by this script
 set -euo pipefail
 R=$(cd "$1" && pwd); GO=${2:-}
+MODEL=${MODEL:-qwen35-2b}; MODE=${MODE:-}      # e.g. MODEL=qwen35-4b MODE=agent
 PROJ=/media/egox/42/PHONEWATCH_DS; LLM=/media/egox/42/NUMENOR_LLM
 TS=$(date +%Y%m%d_%H%M%S); BK=/media/egox/42/DS_TEST/backup_release_$TS
 DETECTION="app/main.py app/episodes.py app/vlm.py app/logic.py app/association.py app/samples.py app/store.py
@@ -23,7 +24,7 @@ echo "detection files identical to production"
 stale=$(cd "$PROJ" && for d in app tests scripts deploy; do [ -d $d ] && find $d -type f ! -path '*/__pycache__/*'; done | sort | \
         comm -23 - <(cut -c67- "$R/MANIFEST.sha256" | sort))
 echo "stale files (moved to backup): ${stale:-none}"
-python3 "$T/deploy/release/config_patch.py" "$PROJ/config.yaml" --check 2>/dev/null || python3 "$R/config_patch.py" "$PROJ/config.yaml" --check
+python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE} --check
 [ "$GO" = "--go" ] || { echo "DRY RUN - nothing changed. Re-run with --go after approval."; rm -rf "$T"; exit 0; }
 
 mkdir -p "$BK/stale"
@@ -40,9 +41,9 @@ PY
 for f in $stale; do mkdir -p "$BK/stale/$(dirname $f)"; mv "$PROJ/$f" "$BK/stale/$f"; done
 cut -c67- "$R/MANIFEST.sha256" > "$BK/release_files.txt"
 tar -C "$PROJ" -xf "$R/release.tar"
-python3 "$R/config_patch.py" "$PROJ/config.yaml" --model qwen35-2b
+python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE}
 mkdir -p "$LLM/deploy/rel_$TS" && cp "$T/deploy/llm/numenor-llm.service" "$T/deploy/llm/model.env."* "$LLM/deploy/rel_$TS/"
-cp "$LLM/deploy/rel_$TS/model.env.qwen35-2b" "$LLM/deploy/model.env"
+cp "$LLM/deploy/rel_$TS/model.env.$MODEL" "$LLM/deploy/model.env"
 cp "$LLM/deploy/rel_$TS/numenor-llm.service" "$LLM/deploy/numenor-llm.service"
 for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { echo "!! detection file changed: $f"; exit 1; }; done
 echo "$BK" > "$BK/ROLLBACK_FROM_HERE"; rm -rf "$T"

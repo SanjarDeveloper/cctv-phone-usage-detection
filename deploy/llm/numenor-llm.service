@@ -20,8 +20,9 @@ ExecStart=/media/egox/42/NUMENOR_LLM/llama-server --model /media/egox/42/NUMENOR
   --jinja --reasoning off --reasoning-budget 0 \
   --cache-ram 256 --no-webui --metrics --no-slots --timeout 60
 # resource ceilings with headroom for DeepStream + Moondream2 (unchanged from the 1.7B service)
-MemoryHigh=2600M
-MemoryMax=3000M
+MemoryHigh=5500M
+MemoryMax=6000M
+# 6000M: Qwen3.5-4B Q4_K_M measured 4.2-4.7 GB RSS with 4K ctx on the laptop; the 2B uses ~2.5 GB of it
 MemorySwapMax=0
 CPUQuota=300%
 CPUWeight=20
