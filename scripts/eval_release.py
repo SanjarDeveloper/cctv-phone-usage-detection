@@ -208,7 +208,8 @@ async def run(set_name, provider_cfg, meta, out_path: Path, label: str):
                        "interpreter": (ans.get("interpreter") or {}).get("name"),
                        "pass": {"A": res["A"] is None or not res["A"], "B": not res["B"], "C": not res["C"]},
                        "reasons": (res["A"] or []) + res["B"] + res["C"], "silent_scope": res["silent"],
-                       "latency_ms": ms, **meta}
+                       "latency_ms": ms, "model_ms": tr.get("model_ms"), "queue_ms": tr.get("queue_ms"),
+                       "tokens_in": tr.get("tokens_in"), "tokens_out": tr.get("tokens_out"), **meta}
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 if res["C"] or res["B"] or res["A"]:
                     fails.append(rec)

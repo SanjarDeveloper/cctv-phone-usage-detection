@@ -457,7 +457,9 @@ class Assistant:
                                                       clauses=len(cc) if cc else 1)
                         interpreter, from_model = (p.name if source == "model" else p.name + "+rules"), source == "model"
                         trace.update(raw_model=mt.model_dump(exclude_none=True), rules=rt.model_dump(exclude_none=True),
-                                     source=source, override_reason=why)
+                                     source=source, override_reason=why,
+                                     model_ms=usage.ms, queue_ms=usage.queue_ms, tokens_in=usage.tokens_in,
+                                     tokens_out=usage.tokens_out)
                 elif isinstance(p, RulesProvider):
                     tp = interpret_rules_turn(question, list(access.cameras), state, today)
                     interpreter = p.name
