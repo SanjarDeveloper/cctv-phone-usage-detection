@@ -19,7 +19,7 @@ assistant:
     timeout_s: 20
     # timeout_s: 15
   turn_deadline_s: 60           # whole turn
-  narrate: "model"              # typed-claim replies
+  narrate: "model"              # typed-claim replies (REPORTING.md §11.8)
 
 analytics:
   turn_deadline_s: 7
