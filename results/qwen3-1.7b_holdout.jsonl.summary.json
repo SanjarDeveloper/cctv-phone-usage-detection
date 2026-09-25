@@ -1,0 +1,59 @@
+{
+ "set": "holdout",
+ "label": "tuned",
+ "provider": "local",
+ "model": "qwen3-1.7b",
+ "model_revision": "Qwen/Qwen3-1.7B-GGUF@90862c4b sha256:061b54da",
+ "runtime": "llama.cpp b11160 70c4e158 CPU",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "84149c6",
+ "seconds": 333.4,
+ "by_lang": {
+  "en": {
+   "turns": 33,
+   "C_ok": 32,
+   "B_ok": 33,
+   "silent": 0,
+   "ms": 185207,
+   "rules_override": 12,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "all": {
+   "turns": 57,
+   "C_ok": 56,
+   "B_ok": 57,
+   "silent": 0,
+   "ms": 331428,
+   "rules_override": 22,
+   "model_error": 0,
+   "clarified_instead_of_answer": 3
+  },
+  "ru": {
+   "turns": 13,
+   "C_ok": 13,
+   "B_ok": 13,
+   "silent": 0,
+   "ms": 88519,
+   "rules_override": 5,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "uz": {
+   "turns": 11,
+   "C_ok": 11,
+   "B_ok": 11,
+   "silent": 0,
+   "ms": 57702,
+   "rules_override": 5,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  }
+ },
+ "rule_overrides": {
+  "extra_requests": 10,
+  "context_follow_up": 10,
+  "mixed_unrelated_part": 1,
+  "unrelated_not_greeting": 1
+ }
+}

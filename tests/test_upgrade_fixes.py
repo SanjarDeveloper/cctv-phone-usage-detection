@@ -191,8 +191,9 @@ def test_local_url_uses_exact_hosts():
 def test_queue_wait_is_cancellable_and_bounded():
     async def go():
         p = P.LocalLlamaProvider({"enabled": True, "base_url": "http://127.0.0.1:1/v1", "model": "m", "max_waiting": 1,
-                                  "timeout_s": 30})
+                                  "timeout_s": 30, "max_concurrency": 1})     # production: one generation slot
         await p.sem.acquire()                                  # the single slot is busy
+        assert p.sem.locked()
         cancel = asyncio.Event()
         t = time.monotonic()
         task = asyncio.ensure_future(p._chat([], {}, 10, cancel))

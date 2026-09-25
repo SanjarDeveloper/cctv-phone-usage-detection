@@ -50,7 +50,8 @@ def main():
             row(f"C final correct ({L})", lambda rs, L=L: f"{sum(r['pass']['C'] for r in rs if r['lang'] == L)}/{sum(r['lang'] == L for r in rs)}")
         row("C final correct (all)", lambda rs: f"{sum(r['pass']['C'] for r in rs)}/{len(rs)}")
         row("B validated correct", lambda rs: f"{sum(r['pass']['B'] for r in rs)}/{len(rs)}")
-        row("A raw model correct (re-scored)", lambda rs: f"{sum(bool(a_ok(r)) for r in rs if a_ok(r) is not None)}/{sum(a_ok(r) is not None for r in rs)}")
+        row("A raw model correct (re-scored)", lambda rs: "n/a (legacy expectations have no raw-model check)" if s == "holdout" else
+            f"{sum(bool(a_ok(r)) for r in rs if a_ok(r) is not None)}/{sum(a_ok(r) is not None for r in rs)}")
         row("silent scope changes", lambda rs: sum(r["silent_scope"] for r in rs))
         row("clarified instead of answering", lambda rs: sum(r["answer"]["kind"] == "clarify" and (r["expected"]["kind"] if isinstance(r["expected"]["kind"], str) else r["expected"]["kind"][0]) != "clarify" for r in rs))
         row("rule overrides", lambda rs: dict(Counter(r["override_reason"] for r in rs if r["override_reason"])))

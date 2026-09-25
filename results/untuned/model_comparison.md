@@ -66,7 +66,7 @@ qwen35-2b final failures:
 | C final correct (uz) | 11/11 | 11/11 |
 | C final correct (all) | 53/57 | 53/57 |
 | B validated correct | 57/57 | 57/57 |
-| A raw model correct (re-scored) | 54/54 | 54/54 |
+| A raw model correct (re-scored) | n/a (legacy expectations have no raw-model check) | n/a (legacy expectations have no raw-model check) |
 | silent scope changes | 0 | 0 |
 | clarified instead of answering | 5 | 4 |
 | rule overrides | {'context_follow_up': 12, 'mixed_unrelated_part': 4, 'unrelated_not_greeting': 1} | {'context_follow_up': 12, 'mixed_unrelated_part': 4} |

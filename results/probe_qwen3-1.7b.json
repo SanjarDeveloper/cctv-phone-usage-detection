@@ -19,47 +19,47 @@
  },
  "grammar_output": "{\"intent\":\"answer\",\"requests\":[{\"report\":\"usage_summary\",\"cameras\":[\"office2\"],\"group_by\":\"employee\",\"metric\":\"incident_count\",\"order\":\"latest\",\"bucket\":\"hour\",\"focus\":\"time\"}]}",
  "cold_first_call": {
-  "wall_s": 10.66,
+  "wall_s": 12.26,
   "prompt_n": 813,
-  "prompt_tps": 106.5,
+  "prompt_tps": 100.3,
   "decode_n": 45,
-  "decode_tps": 14.6
+  "decode_tps": 10.6
  },
  "warm": [
   {
-   "wall_s": 3.08,
+   "wall_s": 4.27,
    "prompt_n": 1,
-   "prompt_tps": 15.0,
+   "prompt_tps": 10.8,
    "decode_n": 45,
-   "decode_tps": 14.6
+   "decode_tps": 10.6
   },
   {
-   "wall_s": 3.09,
+   "wall_s": 4.31,
    "prompt_n": 1,
-   "prompt_tps": 15.3,
+   "prompt_tps": 11.1,
    "decode_n": 45,
-   "decode_tps": 14.6
+   "decode_tps": 10.4
   },
   {
-   "wall_s": 3.12,
+   "wall_s": 4.23,
    "prompt_n": 1,
-   "prompt_tps": 14.0,
+   "prompt_tps": 10.3,
    "decode_n": 45,
-   "decode_tps": 14.5
+   "decode_tps": 10.7
   },
   {
-   "wall_s": 3.11,
+   "wall_s": 4.22,
    "prompt_n": 1,
-   "prompt_tps": 14.4,
+   "prompt_tps": 10.9,
    "decode_n": 45,
-   "decode_tps": 14.5
+   "decode_tps": 10.7
   },
   {
-   "wall_s": 3.08,
+   "wall_s": 4.29,
    "prompt_n": 1,
-   "prompt_tps": 15.0,
+   "prompt_tps": 10.9,
    "decode_n": 45,
-   "decode_tps": 14.7
+   "decode_tps": 10.5
   }
  ],
  "overflow": {
