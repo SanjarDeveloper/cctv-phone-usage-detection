@@ -15,7 +15,7 @@ Environment=GGML_CUDA_DISABLE=1
 # non-thinking: the runtime's own switch (--reasoning off) plus a zero thinking budget
 ExecStart=/media/egox/42/NUMENOR_LLM/llama-server --model /media/egox/42/NUMENOR_LLM/models/${MODEL_FILE} \
   --host 127.0.0.1 --port 8766 --api-key-file /media/egox/42/NUMENOR_LLM/run/api_key \
-  --n-gpu-layers 0 --device none --threads 3 --threads-batch 3 \
+  --n-gpu-layers 0 --device none --threads 5 --threads-batch 5 \
   --ctx-size 4096 --parallel 1 --batch-size 512 --ubatch-size 256 \
   --jinja --reasoning off --reasoning-budget 0 \
   --cache-ram 256 --no-webui --metrics --no-slots --timeout 60
@@ -24,7 +24,8 @@ MemoryHigh=5500M
 MemoryMax=6000M
 # 6000M: Qwen3.5-4B Q4_K_M measured 4.2-4.7 GB RSS with 4K ctx on the laptop; the 2B uses ~2.5 GB of it
 MemorySwapMax=0
-CPUQuota=300%
+CPUQuota=500%
+# 5 threads (egox 2026-09-25, 979-token prompt, detection running): prompt 43.7 -> 65.2 tok/s, 6t 69.0; generation ~14 tok/s at any count (memory bound)
 CPUWeight=20
 Nice=10
 IOWeight=20
