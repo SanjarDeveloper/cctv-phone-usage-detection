@@ -1,0 +1,52 @@
+{
+ "set": "regression",
+ "label": "known-cases",
+ "provider": "local",
+ "model": "qwen3-1.7b",
+ "model_revision": "Qwen/Qwen3-1.7B-GGUF@90862c4b sha256:061b54da",
+ "runtime": "llama.cpp b11160 70c4e158 CPU",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "b495788",
+ "seconds": 75.4,
+ "by_lang": {
+  "en": {
+   "turns": 12,
+   "C_ok": 10,
+   "B_ok": 11,
+   "A_n": 11,
+   "A_ok": 0,
+   "silent": 0,
+   "ms": 64287,
+   "rules_override": 2,
+   "model_error": 0,
+   "clarified_instead_of_answer": 2
+  },
+  "all": {
+   "turns": 15,
+   "C_ok": 13,
+   "B_ok": 14,
+   "A_n": 14,
+   "A_ok": 0,
+   "silent": 0,
+   "ms": 74808,
+   "rules_override": 3,
+   "model_error": 0,
+   "clarified_instead_of_answer": 2
+  },
+  "uz": {
+   "turns": 3,
+   "C_ok": 3,
+   "B_ok": 3,
+   "A_n": 3,
+   "A_ok": 0,
+   "silent": 0,
+   "ms": 10521,
+   "rules_override": 1,
+   "model_error": 0
+  }
+ },
+ "rule_overrides": {
+  "context_follow_up": 2,
+  "mixed_unrelated_part": 1
+ }
+}

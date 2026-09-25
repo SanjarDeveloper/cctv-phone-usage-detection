@@ -1,0 +1,69 @@
+{
+ "props": {
+  "build": "b11160-70c4e1582",
+  "model_path": "/home/user/numenor_llm_eval/Qwen3.5-2B-Q8_0.gguf",
+  "n_ctx": 4096,
+  "chat_template_sha256": "7f0e529032c25183bcd66c7f238da2d377f43be754a94e2725a58c4e16d2ed67",
+  "template_mentions_thinking": true,
+  "modalities": {
+   "vision": false,
+   "video": false,
+   "audio": false
+  }
+ },
+ "no_key_status": 401,
+ "thinking": {
+  "reasoning_content": false,
+  "think_tag": false,
+  "completion_tokens": 2
+ },
+ "grammar_output": "{\"intent\":\"answer\",\"requests\":[{\"report\":\"usage_summary\",\"cameras\":[\"office2\"],\"order\":\"longest\",\"bucket\":\"hour\",\"focus\":\"time\"},{\"report\":\"usage_summary\",\"cameras\":[\"office2\"],\"order\":\"longest\",\"bucket\":\"hour\",\"focus\":\"time\"}]}",
+ "cold_first_call": {
+  "wall_s": 13.17,
+  "prompt_n": 846,
+  "prompt_tps": 104.8,
+  "decode_n": 57,
+  "decode_tps": 11.1
+ },
+ "warm": [
+  {
+   "wall_s": 7.05,
+   "prompt_n": 4,
+   "prompt_tps": 25.2,
+   "decode_n": 57,
+   "decode_tps": 8.1
+  },
+  {
+   "wall_s": 5.96,
+   "prompt_n": 4,
+   "prompt_tps": 26.6,
+   "decode_n": 57,
+   "decode_tps": 9.7
+  },
+  {
+   "wall_s": 5.95,
+   "prompt_n": 4,
+   "prompt_tps": 26.8,
+   "decode_n": 57,
+   "decode_tps": 9.7
+  },
+  {
+   "wall_s": 5.51,
+   "prompt_n": 4,
+   "prompt_tps": 35.8,
+   "decode_n": 57,
+   "decode_tps": 10.4
+  },
+  {
+   "wall_s": 5.02,
+   "prompt_n": 4,
+   "prompt_tps": 27.1,
+   "decode_n": 57,
+   "decode_tps": 11.5
+  }
+ ],
+ "overflow": {
+  "status": 400,
+  "error": "exceed_context_size_error"
+ }
+}

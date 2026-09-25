@@ -138,13 +138,18 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
             notes.append("dropped_invented_period")
         for key in ("cameras", "exclude_cameras"):
             if req.get(key):
-                keep = [x for x in req[key] if x in c.cameras + c.exclude_cameras or uses_context]
+                allowed = c.exclude_cameras if key == "exclude_cameras" else c.cameras + c.exclude_cameras
+                keep = [x for x in req[key] if x in allowed or uses_context]
                 if len(keep) != len(req[key]):
                     notes.append("dropped_invented_camera")
                 req[key] = keep or None
         for key in ("employees", "exclude_employees"):
             if req.get(key):
                 keep = _mentioned_names(question, req[key]) or (req[key] if uses_context else [])
+                if key == "exclude_employees" and not uses_context:
+                    # an exclusion is a restriction only the parser may confirm ("except"/"кроме"/"dan tashqari")
+                    cue = {_fold(x) for x in c.exclude_employees}
+                    keep = [n for n in keep if _fold(n) in cue]
                 if len(keep) != len(req[key]):
                     notes.append("dropped_invented_employee")
                 req[key] = keep or None
@@ -379,6 +384,14 @@ def arbitrate(model: TurnPlan, rules: TurnPlan, *, has_context: bool, clauses: i
         return rules, "rules", "judgement_request"
     if clauses > 1 and rules.intent == "answer" and len(rules.requests) == clauses and len(model.requests) != clauses:
         return rules, "rules", "multi_clause_scope"        # each clause needs its own request and scope
+    if {model.intent, rules.intent} <= {"greeting", "capabilities"} and model.intent != rules.intent:
+        return rules, "rules", "greeting_vs_capabilities"  # exact patterns decide
+    if model.intent == "out_of_scope" and model.out_of_scope_reason != "judgement" \
+            and rules.intent in ("answer", "clarify", "metric_help"):
+        return rules, "rules", "model_declined_domain_question"
+    if clauses == 1 and model.intent == "answer" and rules.intent == "answer" \
+            and len(model.requests) > max(1, len(rules.requests)):
+        return rules, "rules", "extra_requests"            # duplicated / unrequested reports are never executed
     if has_context and rules.uses_context and rules.intent == "answer":
         return rules, "rules", "context_follow_up"         # "and yesterday?", "only office2", "that", "more than ..."
     if model.intent in ("greeting", "capabilities") and rules.intent == "out_of_scope":

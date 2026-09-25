@@ -332,7 +332,7 @@ const D = {
   'Retrieving reports…': ['Получаю отчёты…', 'Hisobotlar olinmoqda…'],
   'Preparing the answer…': ['Готовлю ответ…', 'Javob tayyorlanmoqda…'],
   'The conversational reply could not be verified against the report, so the standard report is shown.': ['Разговорный ответ не удалось сверить с отчётом, поэтому показан стандартный отчёт.', "Suhbat javobini hisobot bilan tekshirib bo'lmadi, shuning uchun standart hisobot ko'rsatildi."],
-  'Excluded': ['Исключено', 'Chiqarilgan'], 'Person': ['Сотрудник', 'Xodim'],
+  'Excluded': ['Исключено', 'Chiqarilgan'], 'Person': ['Сотрудник', 'Xodim'], 'Excluded person': ['Исключённый сотрудник', 'Chiqarilgan xodim'],
   'Interrupted': ['Прерван', 'Uzilgan'], 'The service restarted before this incident ended': ['Служба перезапустилась до окончания этого инцидента', 'Bu hodisa tugashidan oldin xizmat qayta ishga tushdi'],
   'Suggested questions': ['Предложенные вопросы', 'Taklif etilgan savollar'],
   'Assistant': ['Ассистент', 'Yordamchi'], 'Conversations': ['Диалоги', 'Suhbatlar'], 'New': ['Новый', 'Yangi'],

@@ -285,6 +285,7 @@ function answerCard(a) {
   for (const i of a.interpreted || []) {
     for (const x of i.excluded || []) extra.push(`${t('Excluded')}: ${x}`);
     for (const x of i.employees || []) extra.push(`${t('Person')}: ${x}`);
+    for (const x of i.exclude_employees || []) extra.push(`${t('Excluded person')}: ${x}`);
   }
   const chips = [...(a.chips || []), ...extra.filter((x, k) => extra.indexOf(x) === k)];
   if (chips.length) card.append(el('div', {class: 'asst-chips'}, chips.map(c => el('span', {class: 'pill', text: c}))));

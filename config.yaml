@@ -157,7 +157,7 @@ assistant:
   report_timeout_s: 30          # longer -> explicit 'incomplete' answer, never a partial total
   report_capacity: 4            # report jobs admitted at once (a timed-out job keeps its slot until it ends)
   turn_deadline_s: 60           # whole turn: understanding + reports + narration
-  narrate: true                 # with the local model: grounded conversational reply (verified, else fallback)
+  narrate: false                # generated narration OFF - see REPORTING.md §11.6 (reports only)
   report_workers: 2
 
 analytics:

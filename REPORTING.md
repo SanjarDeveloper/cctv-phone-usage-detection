@@ -256,3 +256,51 @@ question + authorised conversation state
 `tests/conv_holdout.py` was committed (25f8bec) BEFORE the model prompt existed. Scored end to end through
 the real service on a temporary synthetic DB: interpretation + tool choice, silent scope changes,
 clarifications, narration verified/fallback, per language.
+
+### 11.4 Scope rules (release 2026-09-25)
+* **Relative weekdays** are resolved on the server in the reporting time zone (Asia/Tashkent):
+  "last / previous / past <weekday>", "в прошлый <день>", "o'tgan <kun>" = the most recent occurrence
+  STRICTLY before today; a bare "<weekday>" / "on <weekday>" = the most recent occurrence, today included;
+  "N days ago" = today − N. "next / coming <weekday>" is in the future -> clarification. A model date for a
+  weekday that differs from the server's date -> clarification (never silently replaced).
+* **Unresolved time words** (a weekday, "week", "month", "ago", "yesterday"... that no period could be built
+  from) -> "which period?"; the default "today" is used ONLY when the question names no time at all.
+* **Employee exclusion** ("everyone except Alice", "кроме Alice", "Alice'dan tashqari") = time ASSIGNED by a
+  reviewer to OTHER people. Unassigned time is shown separately and is never attributed to anyone, because it
+  may include the excluded person. Needs the employee-report permission (exactly like an inclusion filter);
+  a capitalised name next to an exclusion word is treated as a person even when the directory is not loaded.
+* **Conversation scope** is separate from the report type: period, cameras, camera exclusions, people and
+  review filters of the last single-request answer carry into later turns until the user states another
+  value for that dimension or resets it ("all cameras", "everyone"). Carried filters are disclosed in a note.
+  Not carried: cameras into a "which camera" ranking, people into a "who" ranking, the period into an
+  incident lookup. An inherited person filter without the permission NOW -> refused (never dropped).
+* **Multi-part questions**: "office2 today and office3 yesterday" is split only when EVERY part names its own
+  period; each part becomes its own request with its own cameras and period ("office2 and office3 today"
+  stays one request). A model plan that merges parts is overridden (reason `multi_clause_scope`).
+
+### 11.5 Execution records and deadlines
+Every executed request is an explicit record `{request_id, plan, status: ok|busy|timeout|too_large, result,
+error}`; the answer, evidence, `interpreted` metadata and the next turn's state are built from the records
+(a failed first request can no longer shift a later result onto its scope). One absolute deadline
+(`turn_deadline_s`) bounds queue waiting, interpretation, reports and narration; no work starts after it.
+A timed-out report keeps its capacity slot until the worker really finishes. Queue waits and generation
+stop on cancel. A failed/invalid/truncated model output -> Basic matching answers, with a visible note.
+The local URL must parse to scheme http and host exactly 127.0.0.1, localhost or ::1.
+
+### 11.6 Generated narration is OFF (`assistant.narrate: false`)
+The placeholder validator checks tokens, not meaning. Reported in review on 2026-09-25: it accepted a 28 s
+elapsed-anyone value narrated as the 41 s person-time total, seconds described as minutes, Alice/Carol
+durations swapped, and today's result narrated as "last Tuesday". A different model does not fix this.
+Narration stays off until typed claims (subject, metric, period, camera scope, value, unit) are validated as
+whole relationships, factual clauses are rendered server-side from localized templates, and comparisons,
+rankings, ties, missing data and limitations are validated - without relying on another LLM as the judge.
+The deterministic report cards are the answer; the model only interprets the question.
+
+### 11.7 Release evaluation (`python scripts/eval_release.py --set acceptance|regression|holdout`)
+Sets: `tests/conv_acceptance.py` (frozen before the fixes and before any model run on it, commit e0e2e20),
+`tests/conv_regression.py` (the confirmed failures - known cases, not held-out), `tests/conv_holdout.py`.
+Levels scored separately: **A** raw model plan (before any safeguard), **B** validated plans, **C** executed
+scope + displayed numbers. A correct rule override counts for B/C only; every override is recorded with its
+reason. One JSON line per turn in `results/` with question, reference time, context, expectation, raw
+interpretation, validated plan, executed scope, answer, reasons, latency, model/runtime/prompt/commit.
+Runs after results informed a change are labelled "tuned".

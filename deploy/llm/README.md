@@ -56,3 +56,34 @@ by the chat process. Do not infer chat speed from Moondream latency.
 `systemctl --user stop numenor-llm && systemctl --user disable numenor-llm`, set `assistant.provider.name: rules`
 (or `enabled: false`) and restart the console. Nothing else depends on the model; files live only under
 `/media/egox/42/NUMENOR_LLM`.
+
+## Qwen3.5-2B candidate (release prepared 2026-09-25, NOT activated)
+| | |
+|---|---|
+| file | `unsloth/Qwen3.5-2B-GGUF` @ `f6d5376be1edb4d416d56da11e5397a961aca8ae`, `Qwen3.5-2B-Q8_0.gguf`, 2,012,012,800 B, sha256 `1b04acba…21f2c1` (verified on egox and laptop) |
+| base / licence | `Qwen/Qwen3.5-2B` @ `15852e8c…`, Apache-2.0; the GGUF is a **community** quantisation (Qwen ships no official GGUF) |
+| runtime | llama.cpp b11160 `70c4e158` CPU build (unchanged) |
+| chat template | GGUF-embedded, sha256 `7f0e5290…d2ed67`; thinking only if `enable_thinking` is true |
+| non-thinking | `--reasoning off --reasoning-budget 0` (the per-template kwarg flag is deprecated in b11160); probe: no reasoning_content, no `<think>` |
+| text only | no `--mmproj`; `/props` modalities vision=false; `install_qwen35.sh` refuses a projector in models/ |
+| limits | unchanged: 3 threads, 4K context, 1 slot, 127.0.0.1 + key, MemoryHigh 2600M / Max 3000M, no swap, CPUQuota 300 % |
+| grammar | the TurnPlan schema converts completely (HH:MM pattern without `\d` / inner anchors); server re-validates |
+| overflow | a prompt above 4K -> HTTP 400 `exceed_context_size_error` -> Basic matching answers (note shown) |
+
+The unit now takes the model from `model.env` (`MODEL_FILE=`): `model.env.qwen35-2b` or `model.env.qwen3-1.7b`.
+
+### Deploy (each step needs approval)
+```
+bash deploy/release/build_release.sh <commit>          # laptop: release.tar + MANIFEST + CHECKSUMS
+scp -r release_out/numenor_<commit> egox:/media/egox/42/DS_TEST/
+bash deploy/llm/install_qwen35.sh                        # egox: verify the model file (no service change)
+bash /media/egox/42/DS_TEST/numenor_<commit>/…/apply_release.sh <release_dir>        # dry run
+bash …/apply_release.sh <release_dir> --go               # backup, stale files -> backup, extract, config patch
+systemctl --user daemon-reload && systemctl --user restart numenor-llm   # LLM -> Qwen3.5-2B
+docker restart phonewatch-ds                             # new application code (detection restarts ~30 s)
+```
+### Rollback
+* Model only (keeps the fixes): `cp deploy/model.env.qwen3-1.7b deploy/model.env && systemctl --user restart numenor-llm`
+  and in config.yaml `model: "qwen3-1.7b-q8_0"` (label only).
+* Assistant to Basic matching: `assistant.provider.name: rules` + `docker restart phonewatch-ds`.
+* Whole release: `bash deploy/release/rollback.sh <backup_dir> [--go]` then restart both.

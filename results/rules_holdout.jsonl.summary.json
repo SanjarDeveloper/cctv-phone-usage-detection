@@ -1,0 +1,54 @@
+{
+ "set": "holdout",
+ "label": "tuned",
+ "provider": "rules",
+ "model": "rules",
+ "model_revision": "",
+ "runtime": "",
+ "prompt_version": "-",
+ "app_commit": "b495788+dirty",
+ "seconds": 2.4,
+ "by_lang": {
+  "en": {
+   "turns": 33,
+   "C_ok": 32,
+   "B_ok": 33,
+   "silent": 0,
+   "ms": 457,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "all": {
+   "turns": 57,
+   "C_ok": 56,
+   "B_ok": 57,
+   "silent": 0,
+   "ms": 744,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 3
+  },
+  "ru": {
+   "turns": 13,
+   "C_ok": 13,
+   "B_ok": 13,
+   "silent": 0,
+   "ms": 154,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "uz": {
+   "turns": 11,
+   "C_ok": 11,
+   "B_ok": 11,
+   "silent": 0,
+   "ms": 133,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  }
+ },
+ "rule_overrides": {}
+}

@@ -241,3 +241,30 @@ def test_narration_is_off_unless_enabled(tmp_path):
     a, _ = make(tmp_path, provider=m)
     r = ask(a, conv(a), "How much phone usage today?")
     assert r["kind"] == "report" and "reply" not in r and not any("narrate" in c for c in m.calls)
+
+
+# ---------------------------------------------------------------- tuned after the first model runs (2026-09-25)
+def test_model_cannot_turn_an_included_person_into_an_exclusion(tmp_path):
+    # measured: Qwen3-1.7B put "Carol" into exclude_employees for "... for Carol?" -> 0 s displayed instead of 6 s
+    bad = json.dumps({"intent": "answer", "requests": [{"report": "usage_summary", "exclude_employees": ["Carol"],
+                                                        "period": {"kind": "today"}}]})
+    a, _ = make(tmp_path, provider=MockTurnProvider([bad]))
+    r = ask(a, conv(a), "How much phone usage today for Carol?")
+    it = r["interpreted"][0]
+    assert it["employees"] == ["Carol"] and not it.get("exclude_employees") and it["values"]["supported_s"] == 6.0
+
+
+def test_duplicated_model_requests_are_not_executed(tmp_path):
+    dup = json.dumps({"intent": "answer", "requests": [{"report": "find_incidents"}] * 3})
+    a, _ = make(tmp_path, provider=MockTurnProvider([dup]))
+    r = ask(a, conv(a), "How many incidents were there on Monday?")
+    assert len(r["interpreted"]) == 1 and a.last_trace["override_reason"] == "extra_requests"
+    assert r["interpreted"][0]["period_spec"] == {"kind": "date", "date": "2026-09-21"}
+
+
+def test_model_declining_a_usage_question_is_overridden(tmp_path):
+    no = json.dumps({"intent": "out_of_scope", "out_of_scope_reason": "unrelated"})
+    a, _ = make(tmp_path, provider=MockTurnProvider([no, no]))
+    r = ask(a, conv(a), "Сколько использования было в прошлый вторник?", lang="ru")
+    assert r["kind"] == "report" and a.last_trace["override_reason"] == "model_declined_domain_question"
+    assert ask(a, conv(a), "How much phone usage next Friday?")["kind"] == "clarify"

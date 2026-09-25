@@ -95,7 +95,7 @@ def check_req(level: str, exp: dict, got: dict) -> list:
     return bad
 
 
-SCOPE_KEYS = ("period", "compare_to", "cameras", "employees", "exclude_employees", "values")
+SCOPE_KEYS = ("period", "compare_to", "cameras", "employees", "exclude_employees", "values", "value")
 
 
 def check_turn(exp: dict, ans: dict, trace: dict, last_model_spec: dict | None):
