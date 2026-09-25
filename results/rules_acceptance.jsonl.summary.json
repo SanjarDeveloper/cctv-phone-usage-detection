@@ -6,15 +6,15 @@
  "model_revision": "",
  "runtime": "",
  "prompt_version": "-",
- "app_commit": "243c97a+dirty",
- "seconds": 2.4,
+ "app_commit": "d14e3cc+dirty",
+ "seconds": 2.3,
  "by_lang": {
   "en": {
    "turns": 23,
    "C_ok": 23,
    "B_ok": 23,
    "silent": 0,
-   "ms": 464,
+   "ms": 401,
    "rules_override": 0,
    "model_error": 0
   },
@@ -23,7 +23,7 @@
    "C_ok": 41,
    "B_ok": 41,
    "silent": 0,
-   "ms": 787,
+   "ms": 698,
    "rules_override": 0,
    "model_error": 0
   },
@@ -32,7 +32,7 @@
    "C_ok": 10,
    "B_ok": 10,
    "silent": 0,
-   "ms": 176,
+   "ms": 161,
    "rules_override": 0,
    "model_error": 0
   },
@@ -41,7 +41,7 @@
    "C_ok": 8,
    "B_ok": 8,
    "silent": 0,
-   "ms": 147,
+   "ms": 136,
    "rules_override": 0,
    "model_error": 0
   }

@@ -1,0 +1,74 @@
+{
+ "set": "acceptance",
+ "label": "arrange-constrained-first-run",
+ "provider": "local",
+ "model": "qwen35-2b",
+ "model_revision": "unsloth/Qwen3.5-2B-GGUF@f6d5376b sha256:1b04acba",
+ "runtime": "llama.cpp b11160 70c4e158 CPU",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "d14e3cc",
+ "seconds": 382.6,
+ "by_lang": {
+  "en": {
+   "turns": 23,
+   "C_ok": 23,
+   "B_ok": 23,
+   "A_n": 22,
+   "A_ok": 3,
+   "silent": 0,
+   "ms": 138267,
+   "rules_override": 9,
+   "model_error": 0,
+   "reply_model": 15,
+   "reply_template": 1,
+   "clarified_instead_of_answer": 1
+  },
+  "all": {
+   "turns": 41,
+   "C_ok": 41,
+   "B_ok": 41,
+   "A_n": 40,
+   "A_ok": 4,
+   "silent": 0,
+   "ms": 380974,
+   "rules_override": 15,
+   "model_error": 0,
+   "reply_model": 24,
+   "reply_template": 8,
+   "clarified_instead_of_answer": 1
+  },
+  "ru": {
+   "turns": 10,
+   "C_ok": 10,
+   "B_ok": 10,
+   "A_n": 10,
+   "A_ok": 1,
+   "silent": 0,
+   "ms": 125333,
+   "rules_override": 4,
+   "model_error": 0,
+   "reply_model": 3,
+   "reply_template": 6
+  },
+  "uz": {
+   "turns": 8,
+   "C_ok": 8,
+   "B_ok": 8,
+   "A_n": 8,
+   "A_ok": 0,
+   "silent": 0,
+   "ms": 117374,
+   "rules_override": 2,
+   "model_error": 0,
+   "reply_model": 6,
+   "reply_template": 1
+  }
+ },
+ "rule_overrides": {
+  "extra_requests": 3,
+  "model_declined_domain_question": 3,
+  "context_follow_up": 6,
+  "judgement_request": 2,
+  "mixed_unrelated_part": 1
+ }
+}

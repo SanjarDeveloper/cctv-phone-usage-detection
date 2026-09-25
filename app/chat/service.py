@@ -712,6 +712,7 @@ class Assistant:
         except (ProviderError, ValueError) as e:
             trace["reply_reason"] = getattr(e, "code", "bad_output")
             return
+        text = CL.normalize_arrangement(text, lang)
         reason = CL.validate(text, claims, forbidden)
         if reason == "required_claim_missing":
             text, trace["reply_repaired"] = CL.repair_required(text, claims), True

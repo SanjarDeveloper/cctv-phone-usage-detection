@@ -123,6 +123,9 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
                     add("top_camera", S["top_camera"][lang].format(cam=top[0], v=R.fmt_dur(top[1]["supported_s"], lang)),
                         **base, camera=top[0], metric="supported_s", value=top[1]["supported_s"], unit="s")
                 parts = ", ".join(f"{c} {R.fmt_dur(v['supported_s'], lang)}" for c, v in per.items())
+                if len(tie) == 1 and len(per) == 2:
+                    parts = None                          # "most of it on X" already says everything for 2 cameras
+            if len(per) > 1 and len(nz) > 1 and parts:
                 add("camera_split", S["camera_split"][lang].format(parts=parts), **base, metric="supported_s",
                     value={c: v["supported_s"] for c, v in per.items()}, unit="s")
             if res.get("unassigned") is not None and not res.get("excluded"):   # the exclusion headline says it
@@ -214,6 +217,25 @@ def parts_to_text(parts: list, lang: str) -> str:
         else:
             return "<invalid part>"
     return " ".join(out)
+
+
+def normalize_arrangement(text: str, lang: str) -> str:
+    """Deterministic tidy-up of a grammar-constrained arrangement: a repeated claim keeps its first place,
+    connectors after the last claim are dropped. Never adds or changes a fact."""
+    seen, out = set(), []
+    for tok in re.split(r"(\{C\d{1,2}\})", text):
+        m = PH.fullmatch(tok.strip()) if tok.strip() else None
+        if m:
+            if m.group(1) in seen:
+                continue
+            seen.add(m.group(1))
+        out.append(tok)
+    s = "".join(out)
+    last = max((m.end() for m in PH.finditer(s)), default=0)
+    tail = s[last:].strip()
+    if tail and tail in CONNECTORS[lang] or all(x.strip() in CONNECTORS[lang] for x in re.split(r"(?<=[.,:])\s+", tail) if x.strip()):
+        s = s[:last]
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def repair_required(text: str, claims: list[Claim]) -> str:

@@ -109,7 +109,6 @@ SUMMARY = '{"intent":"answer","requests":[{"report":"usage_summary","period":{"k
     (lambda cl: _req(cl, "Only this."), "quantity_outside_claim"),
     (lambda cl: _req(cl, "It was not much."), "negation_outside_claim"),
     (lambda cl: _req(cl, "{C99}"), "unknown_claim"),
-    (lambda cl: _req(cl, "{C1}"), "repeated_claim"),
     (lambda cl: "<b>" + _req(cl) + "</b>", "markup_or_length"),
 ])
 def test_invalid_arrangement_falls_back_to_the_server_reply(env, arr, reason):

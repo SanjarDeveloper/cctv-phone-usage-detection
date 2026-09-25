@@ -304,3 +304,20 @@ scope + displayed numbers. A correct rule override counts for B/C only; every ov
 reason. One JSON line per turn in `results/` with question, reference time, context, expectation, raw
 interpretation, validated plan, executed scope, answer, reasons, latency, model/runtime/prompt/commit.
 Runs after results informed a change are labelled "tuned".
+
+### 11.8 Natural replies from typed claims (`assistant.narrate: false | "template" | "model"`)
+Replaces the placeholder narration of §11.6. The SERVER writes every fact as a complete localized sentence
+("claim") from the executed report: the direct answer (card headline, prefixed with its period and any
+restricted camera/person scope), supporting facts (top camera when >1 camera recorded use, runner-up of a
+ranking unless tied, unassigned time, comparison direction + size computed in code) and ONE caveat sentence
+for every material limitation (live incidents, incidents without an exact duration, interrupted incidents,
+unknown/low detection uptime - all of which can only make the real figure higher). Claims carry their typed
+binding (report, period, cameras, people, metric, value, unit) in the evaluation trace.
+* `template`: the server composes answer + up to two supporting facts + the caveat. Always correct, no model.
+* `model`: the local model receives the claim sentences and returns `{"text"}` made ONLY of `{C<n>}`
+  placeholders and at most 24 connecting words. A deterministic validator rejects: unknown/repeated claims,
+  a missing REQUIRED claim (answer, caveat), and outside the placeholders any digit, directory/camera name,
+  time/period word, unit, comparison/ranking word, quantity word, negation, cause or judgement, markup.
+  Rejected, failed or late -> the `template` reply (never an error, never unverified text).
+The four failures of §11.6 cannot be expressed: values, units, people and periods exist only inside server
+sentences. What remains the model's: which optional claims to include, their order, and neutral connectors.

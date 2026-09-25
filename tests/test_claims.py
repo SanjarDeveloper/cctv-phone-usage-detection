@@ -128,3 +128,12 @@ def test_missing_required_claim_is_added_by_the_server():
     fixed = CL.repair_required("Here is what I found.", cl)
     assert CL.validate(fixed, cl, set()) is None and fixed.startswith("{C1} Here is what I found.")
     assert CL.render("Also, {C1}", cl).startswith("Also, today:")
+
+
+
+def test_arrangement_tidy_up_never_changes_facts():
+    assert CL.normalize_arrangement("{C1} {C2} {C1} Mana natijalar.", "uz") == "{C1} {C2}"
+    assert CL.normalize_arrangement("Here is what I found. {C1} Also, {C2}", "en") == "Here is what I found. {C1} Also, {C2}"
+    per = {"office2": {"supported_s": 36.0, "incidents": 7}, "office3": {"supported_s": 5.0, "incidents": 1}}
+    kinds = [c.kind for c in CL.build_claims([_rec({"supported_s": 41.0, "incidents": 8, "per_camera": per})], "en")]
+    assert "top_camera" in kinds and "camera_split" not in kinds          # two cameras: no redundant split
