@@ -54,14 +54,57 @@ class Core:
                 "cameras": cams}
 
 
+def reid_demo():
+    """SYNTHETIC re-identification state (no camera, no person): one overlap link and one possible match, with
+    generated placeholder thumbnails - only for checking the review page."""
+    import time as _t
+    import numpy as np
+    from app.reid.engine import ReidConfig
+    from app.reid.runtime import ReidRuntime
+    from app.reid.worker import CropJob
+    rt = ReidRuntime({"engine": {}}, 2304, 1296)
+    rt.engine.geometry_ok = lambda cam: True
+    t0 = _t.time() - 600
+    walk = lambda t: (2 + 0.5 * (t - t0), 3.0)                                      # noqa: E731
+    for i in range(40):
+        t = t0 + i / 10
+        rt.engine.observe("office1", "demo", 7, 1, t, (100, 100, 300, 700), walk(t), now_wall=t)
+        rt.engine.observe("office2", "demo", 3, 1, t, (900, 300, 1000, 600), walk(t), now_wall=t)
+        if i % 5 == 0:
+            rt.engine.step(t)
+    base = np.random.default_rng(1).normal(size=512)
+    for tid in list(rt.engine.tracklets):                  # embeddings arrive while the tracks are live
+        for k in range(3):
+            rt.engine.add_embedding(tid, base + 0.2 * np.random.default_rng(k).normal(size=512), 0.8, "full", t0 + 1)
+    rt.engine.step(t0 + 20)
+    t1 = t0 + 120
+    for i in range(40):
+        t = t1 + i / 10
+        rt.engine.observe("office2", "demo", 11, 1, t, (1500, 300, 1600, 620), None, now_wall=t)
+        if i % 5 == 0:
+            rt.engine.step(t)
+    new = next(k for k in rt.engine.tracklets if "|11|" in k)
+    for k in range(3):
+        rt.engine.add_embedding(new, base + 0.25 * np.random.default_rng(10 + k).normal(size=512), 0.8, "upper", t1 + 1)
+    rt.engine.step(t1 + 4.2)                      # decide while the new tracklet is still open
+    for n, tid in enumerate(rt.engine.tracklets):
+        img = np.zeros((256, 128, 4), np.uint8)
+        img[..., n % 3] = 120 + 40 * n                                              # a flat coloured placeholder
+        rt._keep_thumb(CropJob(tid, "demo", t0, img, 0.9, "full"))
+    return rt
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8031)
     ap.add_argument("--as-of", choices=("fixture", "now"), default="fixture")
+    ap.add_argument("--reid-demo", action="store_true", help="synthetic re-identification state for the review UI")
     a = ap.parse_args()
     data = Path(tempfile.gettempdir()) / "numenor_assistant_dev"
     data.mkdir(parents=True, exist_ok=True)
     server._core = Core(data)
+    if a.reid_demo:
+        server._core.reid = reid_demo()
     server._auth = Auth(str(data / "auth.db"))
     pw = {}
     for user, role, env in (("root", "superadmin", "DEV_ROOT_PW"), ("ops", "admin", "DEV_OPS_PW"),

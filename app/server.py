@@ -193,6 +193,17 @@ def index(req: Request):
     return _page("app.html")
 
 
+@app.get("/identities", response_class=HTMLResponse)
+def identities_page(req: Request):
+    """Same-day anonymous identity review (docs/REID.md §7): super administrators only."""
+    s = _session(req)
+    if not s:
+        return RedirectResponse("/login", 303)
+    if s.role != "superadmin":
+        raise HTTPException(403, "administrator role required")
+    return _page("reid.html")
+
+
 @app.get("/tools", response_class=HTMLResponse)
 def tools_page(req: Request):
     s = _session(req)
@@ -675,6 +686,8 @@ def _identity_obj():
     return _identity
 
 
+from app.reid.routes import build_router as build_reid_router  # noqa: E402
+app.include_router(build_reid_router(viewer=viewer, admin=admin, get_runtime=lambda: getattr(_core, "reid", None)))
 from app.chat.routes import build_router  # noqa: E402
 app.include_router(build_router(viewer=viewer, writer=writer, get_assistant=_assistant_obj,
                                 get_identity=_identity_obj))
