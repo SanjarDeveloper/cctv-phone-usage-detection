@@ -208,3 +208,26 @@ def test_permission_refusal_ends_the_agent_turn(tmp_path):
     r = ask(a, "How much did Alice use the phone today?", role="admin")
     assert a.last_trace["agent_fallback"] == "denied" and len(a._provider.seen) == 1
     assert r["kind"] == "denied" and "Alice" not in json.dumps(r)
+
+
+def test_all_cameras_means_the_phone_scope_not_view_only(tmp_path):
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office3"]}),
+                        ("call", "get_report", {"report": "summary", "period": "today"})])
+    a.get_cams = lambda: CAMS + [{"name": "office1", "alerts": False, "vlm": False}]
+    conv = a.create_conversation("u")["id"]
+    _conv_ask(a, conv, "How much phone usage on office3 today?")
+    r = _conv_ask(a, conv, "Now across all cameras.")
+    assert sorted(r["interpreted"][0]["cameras"]) == ["office2", "office3"]
+
+
+def test_how_much_is_not_answered_with_an_incident_list(tmp_path):
+    a = make(tmp_path, [("call", "get_report", {"report": "incidents", "period": "today", "people": ["Alice"]})])
+    r = ask(a, "How much phone usage today for Alice?")
+    assert a.last_trace["agent_fallback"] == "report_conflict"
+    assert r["interpreted"][0]["report"] == "usage_summary" and r["interpreted"][0]["values"]["supported_s"] == 10.0
+
+
+def test_unrelated_part_is_declined_explicitly(tmp_path):
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today"})])
+    r = ask(a, "How much usage today and who won the football?")
+    assert r["kind"] == "report" and any("unrelated part" in n for n in r["notes"])

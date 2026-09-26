@@ -66,6 +66,9 @@ REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": 
 
 
 NAME_OF = {v: k for k, v in REPORT_OF.items()}
+LIST_CUE = re.compile(r"\b(?:list|show|which|longest|latest|last|incidents?|events?|details?|покажи|какие|самы\w*|"
+                      r"последн\w*|инцидент\w*|список|ko{0}rsat\w*|qaysi|eng\s+uzun|so{0}nggi|hodisa\w*|ro{0}yxat\w*|"
+                      r"кўрсат\w*|қайси|ҳодиса\w*)\b".format("[\u0027\u02bb\u2018\u2019]"), re.I)
 COMPARE_CUE = re.compile(r"\b(?:compar\w*|vs\.?|versus|than|difference|change[ds]?|сравн\w*|чем|разниц\w*|изменил\w*|"
                          r"solishtir\w*|taqqosla\w*|nisbatan|farq\w*|солиштир\w*|нисбатан|фарқ\w*)\b", re.I)
 
@@ -86,6 +89,7 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
         if "cameras" in c.resets and not c.cameras:
             # "Now across all cameras." states a camera scope: every permitted camera (measured on egox 2026-09-25:
             # dropping it silently kept the previous office3 scope)
+            # = the DEFAULT phone scope (permitted cameras with verification on), never view-only cameras
             a["cameras"], a["exclude_cameras"] = list(cameras or []) or None, None
         for key in ("people", "exclude_people"):
             if isinstance(a.get(key), list):
@@ -93,6 +97,9 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
     rep = REPORT_OF.get(a.get("report"))
     if rep == "compare_usage" and rules_rep != rep and not COMPARE_CUE.search(question or ""):
         # "А вчера?" after today is a period switch, not a comparison (measured on the 4B, 2026-09-26)
+        raise AgentFallback("report_conflict")
+    if rep == "find_incidents" and rules_rep not in (None, rep) and not LIST_CUE.search(question or ""):
+        # "How much did Alice use today?" answered with her longest incident: a true number for another question
         raise AgentFallback("report_conflict")
     if rep in ("monitoring_coverage", "notification_summary") and rules_rep != rep:
         # the model's report does not match what the question asks for: never substitute another report here -
@@ -301,6 +308,8 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
     answer, new_state, outcome, rep, okr = asst._compose(records, tr, lang, access, keep, False)
     claims = CL.build_claims(okr, lang)
     answer["reply"], answer["reply_state"] = CL.compose(claims), "server"
+    if rules_tp.declined_unrelated:                 # "... and who won the football?": say what was not answered
+        answer.setdefault("notes", []).append(R.t(R.MSG, "declined_part", lang))
     answer["primary"] = "reply"
     return answer, new_state, outcome, rep, okr
 
@@ -310,7 +319,8 @@ async def _exec(asst, name, args, *, question, lang, access, state, c, people, a
     """Validate one tool call like an interpreted request, run it, return server sentences + values (JSON)."""
     if not isinstance(args, dict):
         return json.dumps({"error": "invalid_arguments"})
-    args = scope_guard(args, c, question, rules_rep, uses_ctx, list(access.cameras))
+    phone_cams = [x["name"] for x in (asst.get_cams() or []) if x.get("vlm", True) and x["name"] in access.cameras]
+    args = scope_guard(args, c, question, rules_rep, uses_ctx, phone_cams)
     if name == "explain_metric":
         term = args.get("term") or "supported_use"
         return json.dumps({"definition": R.t(R.HELP, term, lang, ttl=rule.get("pos_ttl_s", 1.2),
