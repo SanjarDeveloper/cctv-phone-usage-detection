@@ -65,6 +65,8 @@ REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": 
 
 
 NAME_OF = {v: k for k, v in REPORT_OF.items()}
+COMPARE_CUE = re.compile(r"\b(?:compar\w*|vs\.?|versus|than|difference|change[ds]?|сравн\w*|чем|разниц\w*|изменил\w*|"
+                         r"solishtir\w*|taqqosla\w*|nisbatan|farq\w*|солиштир\w*|нисбатан|фарқ\w*)\b", re.I)
 
 
 def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: bool = False,
@@ -87,8 +89,11 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
         for key in ("people", "exclude_people"):
             if isinstance(a.get(key), list):
                 a[key] = T._mentioned_names(question, [str(x) for x in a[key]]) or None
-    if REPORT_OF.get(a.get("report")) in ("monitoring_coverage", "notification_summary") \
-            and rules_rep != REPORT_OF[a["report"]]:
+    rep = REPORT_OF.get(a.get("report"))
+    if rep == "compare_usage" and rules_rep != rep and not COMPARE_CUE.search(question or ""):
+        # "А вчера?" after today is a period switch, not a comparison (measured on the 4B, 2026-09-26)
+        raise AgentFallback("report_conflict")
+    if rep in ("monitoring_coverage", "notification_summary") and rules_rep != rep:
         # the model's report does not match what the question asks for: never substitute another report here -
         # the standard pipeline re-reads the question (rules + arbitration) or asks the user
         raise AgentFallback("report_conflict")
@@ -135,8 +140,10 @@ several tools in ONE turn when the question has several parts. The system writes
 If the request is unclear, ask one short question in the user's language.
 Never judge people (productivity, laziness, discipline) and never guess why someone used a phone.
 For questions unrelated to Numenor phone-usage data follow the GENERAL rule in the message."""
-GENERAL = {True: "GENERAL: you may answer briefly from general knowledge without tools.",
-           False: "GENERAL: reply with the single word DECLINE."}
+# The decline policy is enforced by the SERVER. Measured 2026-09-26 (4B, laptop): an instruction to answer
+# "DECLINE" for unrelated questions made the model decline 14 of 50 plain DATA questions - it is not offered.
+GENERAL = {True: "GENERAL: for a question unrelated to Numenor you may answer briefly from general knowledge.",
+           False: "GENERAL: nearly every question here is about Numenor data - call a tool."}
 
 EVALUATIVE = re.compile(r"\b(?:better|worse|best|worst|good|bad|лучше|хуже|лучш\w*|худш\w*|хорош\w*|плох\w*|"
                         r"yaxshiroq|yomonroq|yaxshi|yomon)\b", re.I)

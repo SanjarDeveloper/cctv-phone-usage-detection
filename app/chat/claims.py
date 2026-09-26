@@ -148,7 +148,7 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
             d = res.get("delta_supported_s", 0.0)
             b = R.period_label(r["compare_period"], lang, tz)
             key = "cmp_more" if d > 0 else "cmp_less" if d < 0 else "cmp_same"
-            add("comparison", S[key][lang].format(d=R.fmt_dur(abs(d), lang), b=b if lang != "en" else _lower_first(b)),
+            add("comparison", S[key][lang].format(d=R.fmt_dur(abs(d), lang), b=_lower_first(b)),
                 **base, metric="supported_s", value=d, unit="s", direction=key[4:], other_period=b)
         elif rep == "usage_ranking":
             rows = r.get("rows") or []

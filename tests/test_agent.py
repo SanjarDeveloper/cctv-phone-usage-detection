@@ -189,3 +189,14 @@ def test_follow_up_all_cameras_widens_the_scope(tmp_path):
     _conv_ask(a, conv, "How much phone usage on office3 today?")
     r = _conv_ask(a, conv, "Now across all cameras.")
     assert sorted(r["interpreted"][0]["cameras"]) == ["office2", "office3"]
+
+
+def test_period_switch_is_not_turned_into_a_comparison(tmp_path):
+    # measured on the 4B (2026-09-26): "А вчера?" after a today question ran compare(yesterday, today)
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today"}),
+                        ("call", "get_report", {"report": "compare", "period": "yesterday", "compare_to": "today"})])
+    conv = a.create_conversation("u")["id"]
+    _conv_ask(a, conv, "How much phone usage today?")
+    r = _conv_ask(a, conv, "А вчера?")
+    assert a.last_trace["agent_fallback"] == "report_conflict"
+    assert r["interpreted"][0]["report"] == "usage_summary" and r["interpreted"][0]["period_spec"]["kind"] == "yesterday"
