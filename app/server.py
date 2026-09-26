@@ -504,6 +504,53 @@ def event_image(eid: int, p: Principal = Depends(viewer)):
     return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
+# ---------------------------------------------------------------- EXPERIMENTAL possible sleeping posture (dashboard only)
+def _posture():
+    ps = getattr(_core, "posture", None)
+    if ps is None:
+        raise HTTPException(404, "sleep posture analysis is not available")
+    return ps
+
+
+@app.get("/api/posture")
+def posture_status(p: Principal = Depends(viewer)):
+    ps = _posture()
+    return {"health": ps.health(), "live": ps.view(), "events": ps.store.list(20)}
+
+
+@app.get("/api/posture/events")
+def posture_events(limit: int = 50, p: Principal = Depends(viewer)):
+    return _posture().store.list(min(limit, 200))
+
+
+@app.get("/api/posture/events/{eid}")
+def posture_event(eid: int, p: Principal = Depends(viewer)):
+    ev = _posture().store.get(eid)
+    if not ev:
+        raise HTTPException(404)
+    ev["has_image"] = bool(ev.pop("image_path", None))
+    return ev
+
+
+@app.get("/api/posture/events/{eid}/image")
+def posture_image(eid: int, p: Principal = Depends(viewer)):
+    path = _posture().store.image_path(eid)
+    if not path or not Path(path).exists():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.post("/api/posture/events/{eid}/review")
+def posture_review(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    try:
+        ok = _posture().store.review(eid, str(body.get("review", "")), p.name)
+    except ValueError:
+        raise HTTPException(400, "review must be possible_resting, not_resting or unclear")
+    if not ok:
+        raise HTTPException(404)
+    return {"ok": True}
+
+
 @app.get("/api/events")
 def events(limit: int = 50, judge: str | None = None, p: Principal = Depends(reader)):
     rows = _core.store.recent(min(limit, 200), judge=judge)

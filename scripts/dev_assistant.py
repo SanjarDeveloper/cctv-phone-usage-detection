@@ -54,10 +54,51 @@ class Core:
                 "cameras": cams}
 
 
+def posture_demo(core, data: Path):
+    """Synthetic office2 person: 4 s upright, 16 s head down and still, 6 s upright, repeating. Publishes the same
+    `tracks` + `posture` messages the pipeline does, through the REAL PostureService (own thread, own tables)."""
+    import threading
+    import time
+    import numpy as np
+    from app.posture.service import PostureService
+    from app.posture.store import PostureStore
+    ps = PostureService({"enabled": True, "cameras": ["office2"], "store_image": False},
+                        PostureStore(str(data / "fixture.db"), str(data / "posture")), publish=server.hub.publish)
+    core.posture = ps
+    W, H, box = 2304, 1296, (900.0, 300.0, 1200.0, 1000.0)
+    rng = np.random.default_rng(1)
+
+    def kpts(head_dy):
+        k = np.zeros((17, 3), np.float32)
+        hx, hy = 1050, 450 + head_dy
+        pts = {0: (hx, hy), 1: (hx - 10, hy - 6), 2: (hx + 10, hy - 6), 3: (hx - 20, hy), 4: (hx + 20, hy),
+               5: (990, 450), 6: (1110, 450), 9: (990, 650), 10: (1110, 650), 11: (1005, 700), 12: (1095, 700)}
+        for i, (x, y) in pts.items():
+            k[i] = (x + rng.normal(0, 0.3), y + rng.normal(0, 0.3), 0.9)
+        return k
+
+    def run():
+        t0 = time.monotonic()
+        while True:
+            now = time.monotonic()
+            ph = (now - t0) % 26
+            down = 4 <= ph < 20
+            server.hub.publish({"type": "tracks", "camera": "office2", "fps": 10.0, "people": 1, "phones": 0,
+                                "t": time.time(), "frame_ts": None, "frame": 0, "phone_boxes": [],
+                                "tracks": [{"id": 3, "state": "idle", "ep": None, "credit": 0.0, "use": 0.0,
+                                            "box": [box[0] / W, box[1] / H, box[2] / W, box[3] / H],
+                                            "evidence": "none", "vlm": None, "vlm_age": None}]})
+            ps.offer("office2", now, {3: box}, {3: kpts(10 if down else -90)}, set(), True)
+            time.sleep(0.1)
+    threading.Thread(target=run, daemon=True, name="posture-demo").start()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8031)
     ap.add_argument("--as-of", choices=("fixture", "now"), default="fixture")
+    ap.add_argument("--posture-demo", action="store_true",
+                    help="EXPERIMENTAL sleep-posture UI demo: one SYNTHETIC person on office2 (keypoints, no video)")
     a = ap.parse_args()
     data = Path(tempfile.gettempdir()) / "numenor_assistant_dev"
     data.mkdir(parents=True, exist_ok=True)
@@ -83,6 +124,8 @@ def main():
         return resp
     if a.as_of == "fixture":
         server._assistant_obj().clock = lambda: AS_OF
+    if a.posture_demo:
+        posture_demo(server._core, data)
     print(f"Assistant DEV server (synthetic fixture) on http://127.0.0.1:{a.port}")
     uvicorn.run(server.app, host="127.0.0.1", port=a.port, log_level="warning", ws="websockets")
 

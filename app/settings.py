@@ -62,6 +62,11 @@ SCHEMA = [
      {"min": 0, "max": 0.1, "step": 0.001}, True, ""),
     ("Episode rule", "rules.max_wrist_dist_sw", "Phone 'in hand' within N shoulder-widths of a wrist", "float",
      {"min": 0.2, "max": 5, "step": 0.1}, True, "supporting evidence / detector rule"),
+    # ---- EXPERIMENTAL possible sleeping posture (dashboard only, never Telegram)
+    ("Possible sleeping posture (experimental)", "sleep_posture.enabled", "Analyse posture on office2 (dashboard only)",
+     "bool", {}, True, "off = no posture analysis at all; person tracking and phone detection are not affected"),
+    ("Possible sleeping posture (experimental)", "sleep_posture.episode.threshold_s", "Show after supported evidence of (s)",
+     "float", {"min": 3, "max": 120, "step": 1}, True, "experimental heuristic, not a sleep measurement"),
     # ---- alerts
     ("Alerts", "alerting.telegram_enabled", "Send Telegram alerts", "bool", {}, True, "off = still logged + shown in the UI"),
     ("Alerts", "alerting.send_end_message", "Send 'resolved' message", "bool", {}, True, ""),

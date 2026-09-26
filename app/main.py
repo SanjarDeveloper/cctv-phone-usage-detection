@@ -54,6 +54,8 @@ from app.settings import Settings  # noqa: E402
 from app.bench import Bench  # noqa: E402
 from app.samples import SampleStore, should_keep  # noqa: E402
 from app import server  # noqa: E402
+from app.posture.service import PostureService  # noqa: E402
+from app.posture.store import PostureStore  # noqa: E402
 
 log = logging.getLogger("phonewatch")
 
@@ -122,6 +124,16 @@ class App:
         self.counts = {"stale_results": 0, "failed_results": 0, "event_queue_full": 0, "worker_errors": 0,
                        "held_alerts": 0, "unverified_alerts": 0}
         self._ep_db: dict[str, dict] = {}            # episode id -> {"db": event id, "sent": bool, ...}
+        # EXPERIMENTAL possible-sleeping-posture analysis (dashboard only): own thread, own tables, no Telegram.
+        # Any failure here leaves it disabled - it can never stop detection from starting.
+        self.posture = None
+        try:
+            self.posture = PostureService(self.cfg.get("sleep_posture", {}),
+                                          PostureStore(st["db"], self.cfg.get("sleep_posture", {}).get("image_dir",
+                                                                                                     "data/posture")),
+                                          publish=server.hub.publish)
+        except Exception:
+            log.exception("sleep_posture disabled: configuration or storage error")
         self.apply_live()
         # alert snapshots, DB writes and Telegram hand-off run here, never on the video thread
         self._jobs: queue.Queue = queue.Queue(maxsize=500)
@@ -140,6 +152,11 @@ class App:
         self.fpi.cfg = episode_cfg(e, **self.cfg.get("detector_rule", {}))
         self.verifier.apply(self.cfg["judge"])
         self.tg.max_per_hour = int(self.cfg["alerting"]["max_alerts_per_hour"])
+        if self.posture is not None:
+            try:
+                self.posture.configure(self.cfg.get("sleep_posture", {}))
+            except Exception as e:
+                log.error("sleep_posture settings rejected: %s", e)
 
     def update_settings(self, changes: dict) -> dict:
         clean, restart = self.settings.update(changes)
@@ -336,6 +353,8 @@ class App:
                 kp[tid] = kpts[j] if j >= 0 else None
         dets = [PhoneDet(b, float(om.confidence), self._parent_id(om)) for om, b in phone_objs]
         ev = associate(judged, kp, dets, self.cfg["pose"]["kp_conf"], rules["max_wrist_dist_sw"])
+        if self.posture is not None and self.posture.enabled:
+            self._posture_offer(buf, fm, cam, mono, judged, kp, ev, pose is not None)
 
         # ---- detector rule (authoritative in judge.mode "yolo", otherwise shadow)
         for tid, e in ev.items():
@@ -400,6 +419,21 @@ class App:
         server.hub.publish({"type": "tracks", "camera": cam.name, "fps": round(cam.fps, 1),
                             "people": cam.people, "phones": cam.phones, "t": wall, "frame_ts": frame_ts,
                             "frame": cam.frames, "tracks": view, "phone_boxes": phones_view[:40]})
+
+    def _posture_offer(self, buf, fm, cam, mono, judged, kp, ev, pose_ran):
+        """Hand the pose observations to the posture worker (dict/array copies only; never blocks, never raises)."""
+        try:
+            self.posture.offer(cam.name, mono, judged, kp, {t for t, e in ev.items() if e.level == NEAR}, pose_ran)
+            want = self.posture.crop_wanted(cam.name)
+            if want:                                  # one evidence image per QUALIFIED event, encoded off-thread
+                surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)
+                for tid in list(want):
+                    if tid in judged:
+                        x1, y1, x2, y2 = (int(v) for v in judged[tid])
+                        roi = np.array(surf[max(0, y1):min(self.H, y2), max(0, x1):min(self.W, x2)], copy=True, order="C")
+                        self.posture.give_crop(cam.name, tid, roi, judged[tid])
+        except Exception:
+            self.counts["posture_hook_errors"] = self.counts.get("posture_hook_errors", 0) + 1
 
     def _schedule(self, buf, fm, cam, judged, keys, ev, mono, wall, frame_ts):
         surf = None
@@ -781,10 +815,29 @@ class App:
                          "decide_ms": self.lat["decide_ms"].summary(), "persist_ms": self.lat["persist_ms"].summary(),
                          "enqueue_ms": self.lat["enqueue_ms"].summary()},
             "telegram": {"ok": tg_ok, **tg, "ack_ms": self.lat["telegram_ack_ms"].summary()},
+            # EXPERIMENTAL, never part of the overall status: its failure must not mark detection degraded
+            "sleep_posture": (self.posture.health() if self.posture is not None else {"state": "unavailable"}),
             # kept for older clients
             "cameras": cams,
             "judge": {"mode": self.judge_mode, "active": ver_state},
         }
+
+    def _log_stats(self):
+        """One compact line per minute: the numbers used to compare posture analysis off vs on (no names, no ids)."""
+        try:
+            vs = self.verifier.stats()
+            line = {"fps": {c.name: round(c.fps, 1) for c in self.cams},
+                    "frame_age_ms": self.lat["frame_age_ms"].summary(), "probe_ms": self.lat["probe_ms"].summary(),
+                    "result_age_ms": self.lat["result_age_ms"].summary(),
+                    "verifier": {k: vs.get(k) for k in ("rtt_ms", "vlm_ms", "wait_ms", "breaker") if k in vs},
+                    "decide_ms": self.lat["decide_ms"].summary(), "posture_hook_errors": self.counts.get("posture_hook_errors", 0),
+                    "posture": ({k: v for k, v in self.posture.health().items()
+                                 if k in ("state", "counts", "stale_drop_rate", "process_ms_p50", "process_ms_max")}
+                                if self.posture is not None else None)}
+            log.info("pipeline.stats %s", __import__("json").dumps(line, sort_keys=True, default=str))
+        except Exception:
+            log.exception("stats line failed")
+        return True
 
     def run(self):
         self.build()
@@ -794,6 +847,7 @@ class App:
         self.tg.start()
         GLib.timeout_add_seconds(3600, self._purge)
         GLib.timeout_add_seconds(5, self._watchdog)
+        GLib.timeout_add_seconds(60, self._log_stats)
         GLib.timeout_add(250, self._tick)
         self._start_analytics()
         self._purge()

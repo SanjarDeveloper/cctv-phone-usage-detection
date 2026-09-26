@@ -185,6 +185,10 @@ export async function mount(el) {
           <div id="now"></div></div>
         <div class="panel"><div class="panel-h"><h2>Recent incidents</h2><div class="spacer"></div><a href="#/incidents" style="font-size:12px">View all</a></div>
           <div id="recent"><div class="panel-b"><div class="skeleton" style="height:40px"></div></div></div></div>
+        <div class="panel posture-panel" id="posture-panel" hidden><div class="panel-h"><h2>Possible sleeping posture</h2>
+          <span class="pill" title="Heuristic from body pose only. It does not show that anyone is asleep.">Experimental</span>
+          <div class="spacer"></div><span class="faint" id="posture-health" style="font-size:12px"></span></div>
+          <div id="posture-now"></div><div id="posture-events"></div></div>
       </aside>
     </div>`;
   const grid = $('#grid', el);
@@ -223,7 +227,8 @@ export async function mount(el) {
   document.addEventListener('visibilitychange', onVisibility);
 
   unsub.push(live.on(onMsg), health.on(onHealth));
-  timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000));
+  timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000), setInterval(loadPosture, 15000));
+  loadPosture();
   document.addEventListener('keydown', onKey);
   loadRecent();
 }
@@ -385,6 +390,10 @@ function onMsg(d) {
     c.el.querySelector('[data-k=people]').textContent = d.people;
     const ver = d.tracks.filter(t => t.state === 'candidate').length;
     c.el.querySelector('[data-k=verifying]').innerHTML = ver ? `<span style="color:var(--warn)">${ver} being checked</span>` : '';
+  } else if (d.type === 'posture') {
+    const c = cams.get(d.camera); if (c) c.posture = d;
+    postureHealth = d.health;
+    renderPostureNow();
   } else if (d.type === 'event' || d.type === 'event_end') {
     loadRecent();
   } else if (d.type === 'socket') {
@@ -392,7 +401,7 @@ function onMsg(d) {
   }
 }
 
-const COL = {active: '#ff4d4f', candidate: '#ffb020', idle: '#e8e8e8', phone: '#5cc8ff'};
+const COL = {active: '#ff4d4f', candidate: '#ffb020', idle: '#e8e8e8', phone: '#5cc8ff', posture: '#9b6bff'};
 
 function label(g, text, x, y, bg, fg, maxX) {
   g.font = '600 12px Barlow, system-ui, sans-serif';
@@ -445,6 +454,17 @@ function renderOverlays() {
       else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
                  p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
     }
+    // EXPERIMENTAL possible sleeping posture: its own colour (violet), dotted inset outline, label at the BOTTOM of
+    // the box - independent of the phone state drawn above (a person can have both)
+    const pm = c.posture, pmFresh = pm && now - pm.t <= 2.5;
+    if (pmFresh) for (const q of pm.tracks) {
+      if (!POSTURE_SHOWN.has(q.state)) continue;
+      const p = tracks.find(x => x.id === q.id); if (!p) continue;
+      const [X, Y, W, H] = map(p.box);
+      g.save(); g.lineWidth = 2; g.strokeStyle = COL.posture; g.setLineDash([2, 4]);
+      g.strokeRect(X + 3, Y + 3, Math.max(0, W - 6), Math.max(0, H - 6)); g.restore();
+      label(g, postureLabel(q, pm.threshold_s), X, Y + H + 18, COL.posture, '#fff', box.width);
+    }
   });
   renderNow(rows);
 }
@@ -481,4 +501,71 @@ async function loadRecent() {
   } catch (e) {
     el.innerHTML = `<div class="empty" style="padding:22px 16px">${icon('alert')}<span>${esc(e.message)}</span></div>`;
   }
+}
+
+
+// ------------------------------------------------------------------ EXPERIMENTAL possible sleeping posture
+const POSTURE_SHOWN = new Set(['candidate', 'possible_sleeping_posture', 'recovering']);
+const CATEGORY = {head_down: 'Head down', head_resting_candidate: 'Head resting', reclined_or_lying_candidate: 'Reclined / lying',
+  upright: 'Upright', moving: 'Moving', insufficient_visibility: 'Low visibility', confounded_phone_in_hand: 'Phone in hand (not counted)',
+  frozen_frame: 'Video frozen (not counted)'};
+const HEALTH_TXT = {ok: 'Running', starting: 'Starting', degraded: 'Degraded - posture unknown', disabled: 'Off', unavailable: 'Unavailable'};
+let postureHealth = null, postureData = null;
+
+function postureLabel(q, thr) {
+  if (q.state === 'possible_sleeping_posture') return `Possible sleeping posture${q.event_s != null ? ` · ${fmtDur(q.event_s)}` : ''}`;
+  if (q.state === 'recovering') return 'Possible sleeping posture · ending';
+  return `Posture check ${Math.floor(q.supported_s)} / ${thr} s`;
+}
+
+async function loadPosture() {
+  const panel = $('#posture-panel', root); if (!panel) return;
+  try {
+    postureData = await api('/api/posture');
+  } catch (e) { panel.hidden = true; return; }
+  panel.hidden = false;
+  postureHealth = postureData.health.state;
+  for (const m of postureData.live || []) { const c = cams.get(m.camera); if (c && !c.posture) c.posture = m; }
+  renderPostureNow();
+  renderPostureEvents();
+}
+
+function renderPostureNow() {
+  const el = $('#posture-now', root), h = $('#posture-health', root); if (!el || !h) return;
+  h.textContent = HEALTH_TXT[postureHealth] || '';
+  h.style.color = postureHealth === 'degraded' ? 'var(--warn)' : '';
+  if (postureHealth === 'disabled') { el.innerHTML = `<div class="empty" style="padding:14px 16px">${icon('eye-off')}<span>Posture analysis is off (Settings).</span></div>`; return; }
+  const rows = [];
+  cams.forEach(c => { const m = c.posture; if (m && Date.now() / 1000 + (window.__skew || 0) - m.t <= 3) for (const q of m.tracks) rows.push({cam: c.name, thr: m.threshold_s, ...q}); });
+  const shown = rows.filter(r => POSTURE_SHOWN.has(r.state)).sort((a, b) => b.supported_s - a.supported_s);
+  const low = rows.filter(r => r.evidence === 'unknown').length;
+  el.innerHTML = (shown.length ? shown.map(r => `
+    <div class="now-row posture">
+      ${icon('person', 'sm')}
+      <div style="min-width:0"><div><b>Person ${r.id}</b> <span class="faint">· ${esc(r.cam)}</span></div>
+        <div class="faint" style="font-size:12px">${esc(postureLabel(r, r.thr))} · ${esc(CATEGORY[r.category] || r.category)}</div>
+        ${r.reason ? `<div class="faint" style="font-size:12px">${esc(r.reason)}${r.last_evidence_age_s != null ? ` · last evidence ${r.last_evidence_age_s} s ago` : ''}</div>` : ''}</div>
+      <div class="meter" aria-hidden="true"><i style="background:${COL.posture};width:${Math.min(100, r.state === 'candidate' ? r.supported_s / r.thr * 100 : 100)}%"></i></div>
+    </div>`).join('')
+    : `<div class="empty" style="padding:14px 16px">${icon('shield-check')}<span>No possible sleeping posture right now.</span></div>`)
+    + (rows.length ? `<div class="faint" style="font-size:12px;padding:4px 16px 10px">${rows.length} ${rows.length === 1 ? 'person' : 'people'} observed on office2${low ? ` · ${low} with too little visibility (unknown)` : ''}. Eye closure is not measured.</div>` : '');
+}
+
+function renderPostureEvents() {
+  const el = $('#posture-events', root); if (!el || !postureData) return;
+  const REV = [['possible_resting', 'Looks like resting'], ['not_resting', 'Not resting'], ['unclear', 'Unclear']];
+  el.innerHTML = (postureData.events || []).slice(0, 5).map(ev => `
+    <div class="inc-mini" style="align-items:flex-start">
+      ${ev.has_image ? `<img class="thumb" loading="lazy" alt="" src="/api/posture/events/${ev.id}/image">` : `<span class="thumb none">${icon('image-off', 'sm')}</span>`}
+      <div style="min-width:0;flex:1"><div class="t1">Person ${ev.track_id} · ${esc(ev.camera)} · ${esc(CATEGORY[ev.category] || ev.category)}</div>
+        <div class="t2">${ago(ev.qualified_at)} · ${fmtDur(ev.supported_s)} supported${ev.ended_at ? '' : ' · ongoing'}</div>
+        <div class="seg" role="group" aria-label="Review" style="margin-top:4px">${REV.map(([k, l]) =>
+          `<button class="btn sm" data-prev="${ev.id}" data-val="${k}" aria-pressed="${ev.review === k}">${l}</button>`).join('')}</div></div>
+    </div>`).join('');
+  el.querySelectorAll('[data-prev]').forEach(b => b.addEventListener('click', async () => {
+    try {
+      await api(`/api/posture/events/${b.dataset.prev}/review`, {method: 'POST', body: {review: b.dataset.val}});
+      toast('Review saved (a human annotation, not proof of sleep).'); loadPosture();
+    } catch (e) { toast(e.message); }
+  }));
 }
