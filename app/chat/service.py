@@ -7,13 +7,16 @@ failure here returns a friendly error answer and an audit row, nothing else.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import re
 import secrets
 import sqlite3
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 from app.analytics.periods import local_day
 from app.analytics.queries import Access, Reports, Snapshot, TooLarge
@@ -26,6 +29,8 @@ from app.chat.schemas import Interpretation, ReportSpec, TurnPlan, to_turn
 from app.chat import turn as T
 from app.chat import narrate as N
 from app.chat import claims as CL
+from app.chat import dialogue as DLG
+from app.chat import language as LANG
 from app.analytics.schema import migrate_assistant
 
 log = logging.getLogger("phonewatch.assistant")
@@ -33,6 +38,8 @@ log = logging.getLogger("phonewatch.assistant")
 MAX_QUESTION = 500
 MAX_MESSAGES = 200            # per conversation (oldest pruned)
 MAX_CONVERSATIONS = 50        # per user (oldest pruned)
+RESULTS_MAX_BYTES = 60_000    # last executed results kept for re-rendering (repeat / translate / other unit)
+HISTORY_TURNS = 2             # recent user messages the model sees (read from the messages table, never stored in state)
 
 SUGGESTED_SPECS = {
     "usage_today": {"report": "usage_summary", "period": {"kind": "today"}, "focus": "time"},
@@ -423,9 +430,47 @@ class Assistant:
         trace["routing"] = routing
         agent_done = False
         mixed_help, dq = False, question
+        ld, pres, act, unit_token, offer_new, people = None, {"unit": None, "short": False}, None, None, None, None
+        dash_lang = lang
         try:
             stage("understanding")
             people = self._people(access)
+            # ---- per-message response language + dialogue act (REPORTING.md §11.11); no model call
+            dlg = state.get("dlg") or {}
+            ld = LANG.resolve(question, previous=dlg.get("lang"), previous_script=dlg.get("script"),
+                              dashboard=dash_lang, protected=self._protected(people))
+            lang = ld.response
+            if ld.explicit:
+                question = ld.task                   # the instruction is presentation; the rest is the task
+                dq = question
+            if ld.message == "uz" and ld.message_script == "cyrl":
+                question = dq = LANG.to_latin(question)   # interpretation reads Latin; the reply keeps Cyrillic
+            pres = DLG.presentation(question)
+            unit_token = responses.UNIT.set(pres["unit"])
+            trace["language"] = ld.meta()
+            act = None if suggestion else DLG.act(question, instruction_only=ld.explicit)
+            offer = dlg.get("offer")
+            offer_yes = bool(offer) and not suggestion and not act and bool(DLG.YES.match(question or ""))
+            routing.update(language=ld.response, language_reason=ld.reason, act=act or ("offer_yes" if offer_yes else None))
+            if act in ("thanks", "reset"):
+                keep_all = {**state, "pending": state.get("pending")}
+                answer = simple(act, t(MSG, act, lang))
+                new_state = keep_all if act == "thanks" else {"v": 3, "scope": {}, "last": [], "pending": None}
+                outcome, interpreter = "ok", "rules"
+                raise _AgentAnswered()
+            if act == "rerender":
+                rr = await self._rerender(state, access, lang, question, people, cancel, deadline, trace)
+                if rr:
+                    answer, new_state, outcome, rep_name, results = rr
+                    interpreter = "rerender"
+                elif ld.explicit and not question:
+                    answer, new_state, outcome = simple("language", t(MSG, "lang_only", lang)), dict(state), "ok"
+                else:
+                    answer = simple("clarify", t(MSG, "nothing_to_repeat", lang), code="nothing_to_repeat")
+                    new_state, outcome = dict(state), "clarify"
+                raise _AgentAnswered()
+            if not question and not suggestion:
+                raise ValueError("empty question")
             today = local_day(as_of, tz)
             from datetime import date as _d
             from app.chat.constraints import Constraints, extract
@@ -435,7 +480,12 @@ class Assistant:
             c = extract(question, list(access.cameras), _d.fromisoformat(today), names) if question else Constraints()
             parts = clauses(question) if question else [question]
             cc = [extract(x, list(access.cameras), _d.fromisoformat(today), names) for x in parts] if len(parts) > 1 else None
-            if suggestion:
+            if offer_yes:                             # "yes" to the follow-up this assistant offered last turn
+                tp = TurnPlan(intent="answer", requests=[ReportSpec(**{k: v for k, v in offer.items()
+                                                                        if k in ReportSpec.model_fields})])
+                interpreter = "followup"
+                c = Constraints()
+            elif suggestion:
                 if suggestion == "what_supported":
                     tp = TurnPlan(intent="metric_help", term="supported_use")
                 else:
@@ -463,6 +513,11 @@ class Assistant:
                                                                           if k in ReportSpec.model_fields}) for r in filled])
                     interpreter = p.name
                     routing.update(selected="pending_fill")
+                elif self._name_only(dq, c, names, state):
+                    # "Carol" after a person report: the same report for the named person (re-authorised below)
+                    tp, interpreter = TurnPlan(intent="answer", requests=[ReportSpec(employees=list(c.employees))],
+                                               uses_context=True), "rules"
+                    routing.update(selected="name_follow_up", reason="directory_name_only")
                 elif rt_.intent in ("greeting", "capabilities"):
                     tp, interpreter = TurnPlan(intent=rt_.intent), "rules"          # no model call, no report
                     routing.update(selected=rt_.intent, reason="router_confident")
@@ -477,7 +532,9 @@ class Assistant:
                         answer, new_state, outcome, rep_name, results = await AG.run(
                             self, question=dq, lang=lang, access=access, state=state, c=c, people=people, as_of=as_of,
                             tz=tz, today=today, cancel=cancel, deadline=deadline, trace=trace,
-                            general=bool(self.cfg.get("general_answers", True)))
+                            general=bool(self.cfg.get("general_answers", False)),
+                            history=self._recent_questions(access.username, conv_id,
+                                                            since=(state.get("dlg") or {}).get("since")))
                         interpreter, from_model = p.name, True
                         routing.update(selected="agent", reason="tool_calling")
                         agent_done = True
@@ -568,8 +625,14 @@ class Assistant:
         finally:
             self._cancels.pop(key, None)
             self._progress.pop(key, None)
-        if trace.get("model_error") and answer.get("kind") not in ("error",):
-            answer.setdefault("notes", []).insert(0, t(MSG, "note_model_fallback", lang))
+        try:
+            if trace.get("model_error") and answer.get("kind") not in ("error",):
+                answer.setdefault("notes", []).insert(0, t(MSG, "note_model_fallback", lang))
+            new_state, offer_new = self._finish(answer, state, new_state, results, question, suggestion, ld, pres, act,
+                                                dash_lang, access, people)
+        finally:
+            if unit_token is not None:
+                responses.UNIT.reset(unit_token)
         routing.update(model_intent=(trace.get("raw_model") or {}).get("intent"),
                        rules_intent=(trace.get("rules") or {}).get("intent"), answer_kind=answer.get("kind"),
                        reports_executed=len([x for x in answer.get("interpreted") or [] if x.get("status") == "ok"]),
@@ -587,12 +650,133 @@ class Assistant:
         ms = int((time.perf_counter() - t0) * 1000)
         answer["audit_id"] = self._audit(
             **audit, interpreter=interpreter, intent=answer.get("kind"), report=rep_name,
-            spec=json.dumps(new_state)[:2000] if new_state else None, outcome=outcome, latency_ms=ms,
+            spec=json.dumps({k: new_state.get(k) for k in ("v", "scope", "last", "pending")})[:2000]
+            if new_state else None, outcome=outcome, latency_ms=ms,
             provider_ms=usage.ms if usage else None, tokens_in=usage.tokens_in if usage else None,
             tokens_out=usage.tokens_out if usage else None)
         scope = answer.pop("_scope", None) or {"employee": False, "cameras": []}
         await asyncio.to_thread(self._save, access.username, conv_id, shown_q, answer, new_state, scope)
         return answer
+
+    # ------------------------------------------------------------ language / dialogue (REPORTING.md §11.11)
+    def _protected(self, people) -> list:
+        """Strings that never decide the language and are never transliterated: cameras and directory names."""
+        cams = [c["name"] for c in self.get_cams() or []]
+        return cams + [n for p in people or [] for n in [p["display_name"]] + p["display_name"].split() if len(n) >= 2]
+
+    @staticmethod
+    def _name_only(q: str, c, names: list, state: dict) -> bool:
+        """The message is ONLY a directory name (+ filler words) and a previous report exists to apply it to."""
+        if not (state.get("last") and c.employees) or c.periods or c.cameras or c.unknown_cameras:
+            return False
+        from app.chat.provider import FOLLOW_FILLER
+        rest = q.lower()
+        for n in sorted(names, key=len, reverse=True):
+            rest = re.sub(rf"(?<!\w){re.escape(n.lower())}(?!\w)", " ", rest)
+        return all(w in FOLLOW_FILLER or w in ("chi", "-chi", "for", "а") for w in re.findall(r"[^\W\d_]+(?:-chi)?", rest))
+
+    def _recent_questions(self, owner: str, conv_id: str, since: float | None = None) -> list[str]:
+        """The last user messages of THIS conversation (owner-checked), oldest first, after an explicit reset."""
+        db = self._adb()
+        try:
+            if not self._conv(db, conv_id, owner):
+                return []
+            rows = db.execute("SELECT text FROM messages WHERE conversation=? AND role='user' AND created_at>? "
+                              "ORDER BY id DESC LIMIT ?", (conv_id, float(since or 0), HISTORY_TURNS)).fetchall()
+            return [r["text"] for r in reversed(rows) if r["text"]]
+        finally:
+            db.close()
+
+    def _pack_results(self, records) -> list | None:
+        """The executed results of a report turn, kept so "repeat that in Russian" / "in hours" re-renders the
+        SAME result (original as-of) instead of re-querying. Bounded; not kept when too large."""
+        packed = [{"spec": dict(r["plan"].spec), "out": r["result"]} for r in records
+                  if r.get("status") == "ok" and r.get("result") is not None]
+        try:
+            return packed if packed and len(json.dumps(packed, default=str)) <= RESULTS_MAX_BYTES else None
+        except (TypeError, ValueError):
+            return None
+
+    async def _rerender(self, state, access, lang, question, people, cancel, deadline, trace):
+        """Render the last authorised result again (other language / unit / style). Re-authorised NOW: a result
+        outside the current cameras or person permission is never shown again (-> None, normal handling)."""
+        stored = state.get("results") or []
+        if not stored:
+            return None
+        for s in stored:
+            spec, out = s.get("spec") or {}, s.get("out") or {}
+            if not set((out.get("cameras") or {}).get("included") or []) <= set(access.cameras):
+                return None
+            if (spec.get("employees") or spec.get("exclude_employees") or spec.get("group_by") == "employee") \
+                    and not access.employee_reports:
+                return None
+        rule = self.get_cfg().get("episode", {})
+        records = []
+        for i, s in enumerate(stored):
+            out = copy.deepcopy(s["out"])
+            plan = SimpleNamespace(spec=s["spec"], declined_unrelated=False)
+            records.append({"request_id": i, "plan": plan, "status": "ok", "result": out, "error": None,
+                            "answer": render(out, lang, rule), "notes": []})
+        keep = {"v": 3, "scope": state.get("scope") or {}, "last": state.get("last") or [], "pending": None}
+        tr = T.TurnResult("answer", plans=[r["plan"] for r in records])
+        answer, new_state, outcome, rep, okr = self._compose(records, tr, lang, access, keep, False)
+        await self._reply(answer, okr, question, lang, access, people, cancel, deadline, False, trace)
+        out0 = records[0]["result"]
+        if out0.get("as_of") and out0.get("timezone"):
+            answer["notes"].insert(0, t(MSG, "rerendered_as_of", lang, t=responses.fmt_hm(out0["as_of"], out0["timezone"])))
+        answer["rerendered"] = True
+        trace["rerendered"] = True
+        return answer, new_state, outcome, rep, okr
+
+    def _offer(self, answer, records, pres, prev_dlg) -> tuple | None:
+        """One optional, SUPPORTED follow-up (never on every turn): -> (message key, executable spec)."""
+        if pres.get("short") or answer.get("kind") != "report" or len(records) != 1 or answer.get("rerendered"):
+            return None
+        spec, out = records[0]["plan"].spec, records[0]["result"] or {}
+        res = out.get("result") or {}
+        base = {k: copy.deepcopy(spec[k]) for k in ("period", "cameras", "exclude_cameras", "employees",
+                                                   "exclude_employees", "review") if spec.get(k)}
+        cams = (out.get("cameras") or {}).get("included") or []
+        if spec.get("report") == "usage_summary" and len(cams) > 1 and res.get("incidents") \
+                and not spec.get("employees") and res.get("unassigned") is None:
+            key, new = "fu_by_camera", {**base, "report": "usage_ranking", "group_by": "camera"}
+        elif spec.get("report") in ("usage_summary", "usage_ranking") and res.get("incidents"):
+            key, new = "fu_incidents", {**base, "report": "find_incidents"}
+        else:
+            return None
+        if prev_dlg.get("last_offer") == key:
+            return None
+        return key, new
+
+    def _finish(self, answer, state, new_state, records, question, suggestion, ld, pres, act, dash_lang, access, people):
+        """Language metadata, presentation, one optional follow-up, Uzbek script, dialogue state. -> (state, offer)."""
+        prev = state.get("dlg") or {}
+        lang = ld.response if ld else (dash_lang if dash_lang in responses.LANGS else "en")
+        script = ld.script if ld else "native"
+        answer["lang"] = ld.meta() if ld else {"response": lang, "script": script, "reason": "dashboard_fallback"}
+        answer["presentation"] = pres
+        offer = self._offer(answer, records, pres, prev) if records else None
+        if offer:
+            txt = t(MSG, offer[0], lang)
+            answer["followup"] = {"key": offer[0], "text": txt}
+            if answer.get("reply"):
+                answer["reply"] = answer["reply"].rstrip() + " " + txt
+        if script == "cyrl":
+            localized = LANG.localize_answer(answer, "cyrl", self._protected(people))
+            answer.clear()
+            answer.update(localized)
+        st = dict(new_state) if new_state is not None else dict(state)
+        if act == "reset":
+            st = {"v": 3, "scope": {}, "last": [], "pending": None}
+        packed = self._pack_results(records) if answer.get("kind") == "report" and records else None
+        st["results"] = packed if packed else (None if act == "reset" or answer.get("kind") == "report"
+                                               else state.get("results"))
+        # no message text is stored in the state (the query audit records the state): recent user messages are read
+        # from the owner-checked messages table when the model needs them (_recent_questions)
+        st["dlg"] = {"lang": lang, "script": script if lang == "uz" else None, "since": time.time() if act == "reset"
+                     else prev.get("since"), "offer": offer[1] if offer else None,
+                     "last_offer": offer[0] if offer else prev.get("last_offer")}
+        return st, offer
 
     @staticmethod
     def _judgement(q: str) -> bool:
@@ -697,6 +881,8 @@ class Assistant:
         if any(r["status"] != "ok" for r in records) and any(r["status"] == "ok" for r in records):
             answer["partial_parts"] = True
         answer["interpreted"] = [self._interpreted(r["plan"], r["result"] or {}, access, r["status"]) for r in records]
+        # machine-readable as-of (data contract): the SAME value when a result is re-rendered, never re-queried
+        answer["as_of_ts"] = next((r["result"].get("as_of") for r in records if r.get("result")), None)
         # short scope titles (period + cameras) - used as headings when the reply is the primary answer
         def _title(r):
             out = r["result"] or {}

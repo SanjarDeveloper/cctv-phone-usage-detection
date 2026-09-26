@@ -117,7 +117,7 @@ def _w(q: str, *words) -> bool:
 
 
 VALUE = ("total", "how much", "how many", "how long", "sum", "amount", "overall", "altogether", "count", "number of",
-         "сколько", "всего", "итого", "общ", "суммар", "qancha", "nechta", "jami", "umumiy", "necha")
+         "сколько", "всего", "итог", "общ", "суммар", "qancha", "nechta", "jami", "umumiy", "necha")
 DEFINE = ("what does", "what do you mean", "meaning", "define", "definition", "means", "что означает", "что значит",
           "что такое", "определени", "nima degani", "nimani anglatadi", "ma'nosi", "nima degan")
 RANK = ("who ", "whose", "which employee", "which person", "which people", "most", "top ", "rank", "leader",
@@ -161,6 +161,11 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
     # inside a conversation about usage, a short ranking question ("Кто больше всех?", "Eng ko'p kim
     # ishlatgan?") continues it - it is not an unrelated question
     if context and not domain and not _has(q, *UNRELATED) and _has(q, *RANK) and len(q.split()) <= 6:
+        domain = True
+    # a QUANTITY question about an explicit period is a usage question here - phone use is the only thing this
+    # assistant measures over periods ("How much yesterday?", "Was it 10 hours today?", "вчерашний итог")
+    if not domain and c.periods and not _has(q, *UNRELATED) and not _has(q, *INJECTION) and (
+            _has(q, *VALUE) or re.search(r"\b\d+(?:[.,]\d+)?\s*(?:h|hours?|min\w*|soat|daqiqa|час\w*|минут\w*)\b", q)):
         domain = True
     if _has(q, *JUDGEMENT):
         return Interpretation(intent="out_of_scope", out_of_scope_reason="judgement")

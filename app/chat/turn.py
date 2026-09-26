@@ -55,12 +55,19 @@ def scope_of(spec: dict) -> dict:
 
 
 def load_state(ctx: dict | None) -> dict:
+    """Report scope (scope/last/pending), dialogue state (`dlg`: response language + script, recent user messages,
+    the one offered follow-up) and the last executed results (`results`, for re-rendering) are kept separately."""
     if not ctx:
         return {"v": 3, "scope": {}, "last": [], "pending": None}
     if ctx.get("v") in (2, 3):
         last = list(ctx.get("last") or [])
         scope = ctx.get("scope") if ctx.get("v") == 3 else (scope_of(last[0]) if len(last) == 1 else {})
-        return {"v": 3, "scope": dict(scope or {}), "last": last, "pending": ctx.get("pending")}
+        out = {"v": 3, "scope": dict(scope or {}), "last": last, "pending": ctx.get("pending")}
+        if isinstance(ctx.get("dlg"), dict):
+            out["dlg"] = ctx["dlg"]
+        if isinstance(ctx.get("results"), list):
+            out["results"] = ctx["results"]
+        return out
     last = [ctx] if ctx.get("report") else []                               # single-spec legacy context
     return {"v": 3, "scope": scope_of(ctx) if last else {}, "last": last, "pending": None}
 
