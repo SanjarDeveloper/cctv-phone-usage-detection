@@ -14,7 +14,7 @@ ROOT=$(git rev-parse --show-toplevel); cd "$ROOT"
 C=$(git rev-parse --short "$COMMIT")
 [ -z "$(git status --porcelain app scripts tests ui deploy)" ] || { echo "working tree not clean - commit first"; exit 1; }
 D="$OUTDIR/numenor_$C"; rm -rf "$D"; mkdir -p "$D/x"
-MANAGED="app scripts tests ui deploy REPORTING.md DEPLOY.md requirements.txt Dockerfile"
+MANAGED="app scripts tests ui deploy reid docs REPORTING.md DEPLOY.md README.md requirements.txt Dockerfile"
 paths=""; for p in $MANAGED; do git cat-file -e "$COMMIT:$p" 2>/dev/null && paths="$paths $p"; done
 git archive --format=tar "$COMMIT" $paths | tar -x -C "$D/x"
 ( cd "$D/x" && find . -type f | sed 's#^\./##' | sort | xargs -d '\n' sha256sum ) > "$D/MANIFEST.sha256"
