@@ -29,7 +29,7 @@ if [ -n "$changed" ]; then
     echo "ABORT: detection files differ: $changed (allowed: ${ALLOW_DETECTION_CHANGE:-none})"; exit 1
   fi
   echo "DETECTION FILES CHANGED (explicitly allowed): $changed"
-  for f in $changed; do diff -u "$PROJ/$f" "$T/$f" | head -400 > "$T/$(basename $f).diff"; echo "  $f: $(grep -c '^[+-][^+-]' "$T/$(basename $f).diff") changed lines"; done
+  for f in $changed; do { diff -u "$PROJ/$f" "$T/$f" || true; } > "$T/$(basename $f).diff"; echo "  $f: $(grep -cE '^[+-][^+-]' "$T/$(basename $f).diff" || true) changed lines"; done
 else
   echo "detection files identical to production"
 fi
