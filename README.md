@@ -55,6 +55,10 @@ flowchart LR
     EV --> OB[("outbox<br/>per recipient")] --> TG["📲 Telegram"]
     PROBE -->|"boxes + state, every frame"| UI["🖥️ :8020"]
     G2R -->|raw video| UI
+    EV --> DB[("SQLite<br/>incidents · coverage")]
+    UI <-->|chat| AS["💬 Numenor Assistant<br/>app/chat"]
+    AS -->|"read-only reports<br/>(worker processes)"| DB
+    AS -->|"plan tool calls<br/>127.0.0.1:8766"| LLM["🧠 numenor-llm<br/>Qwen3.5-4B Q4_K_M · llama.cpp · CPU only"]
 ```
 
 ### From a person to an alert
@@ -92,6 +96,48 @@ notice per hour.
 
 **Restart:** episode state is in memory. Someone still using a phone across a restart starts a new 3 s window and
 can receive **one** new alert (accepted for the pilot).
+
+## 💬 Numenor Assistant (dashboard chat)
+
+Ask about recorded phone use in **English, Russian or Uzbek (Latin or Cyrillic)**: totals, cameras, people (where
+reviewed assignments exist and the role allows it), comparisons, incidents, alerts and detection coverage. Runs
+fully locally; no question, name or incident leaves the machine.
+
+```mermaid
+flowchart LR
+    Q["message + conversation state"] --> L["language resolver<br/>(per message, no model call)"]
+    L --> D["dialogue acts<br/>greeting · thanks · reset · help<br/>repeat / translate / in hours"]
+    D --> R["intent router + rules parser<br/>(confident constraints)"]
+    R --> A["local LLM PLANS tool calls<br/>get_report · explain_metric"]
+    A --> V["server validation<br/>scope · periods · permissions"]
+    V --> X["deterministic reports<br/>(isolated workers)"]
+    X --> C["typed claims → natural reply<br/>+ 1 material caveat + 1 optional follow-up"]
+    A -.->|"model fails / conflicts"| R2["standard rules pipeline"] --> V
+```
+
+- **Language (per message).** Explicit instruction ("answer in Russian") › language of the message › the
+  conversation's previous language for short input ("office2", a name, a date) › dashboard language. Cyrillic is
+  not assumed to be Russian. Changing language never resets the scope. Details:
+  [docs/LANGUAGE_POLICY.md](docs/LANGUAGE_POLICY.md).
+- **The model plans, the server answers.** Qwen3.5-4B (CPU, 5 threads, 6 GB cap, low priority) only chooses the
+  reports and their arguments. Every number, period, unit conversion and sentence of a data answer comes from the
+  server's reports and typed claims. Numbers typed by the user are never treated as facts.
+- **Guards.** Unnamed cameras or people in a follow-up are dropped. A report the question did not ask for
+  (comparison, coverage, alerts) hands the question to the rules pipeline instead of being substituted.
+  Multi-part questions ("office2 today and office3 yesterday") get one correctly scoped request each. Judgements
+  about people are declined, and unrelated requests get a short decline (`general_answers: false`).
+- **Conversation.**
+  - Scope (period, cameras, people, filters) carries into follow-ups until changed. "Start over" resets it.
+  - "Repeat that in Russian" or "show that in hours" re-renders the same result with its original as-of time
+    (re-authorised).
+  - A "yes" runs the one follow-up the assistant offered.
+- **Bounded.** One turn deadline, a bounded model queue, at most 3 model rounds / 3 reports, cancellation, and no
+  SQL / shell / file tools. Greetings, help and thanks never call the model.
+
+Frozen acceptance set (`tests/conv_v2_acceptance.py`, 50 turns, synthetic data): the previous release got 13/50
+(4 wrong facts, 2 silent scope changes). This release with the 4B model gets 49/50, with 0 wrong language, 0
+wrong facts and 0 silent scope changes; the rules path alone gets 50/50. That is a tuned result. Architecture and
+data contract: [REPORTING.md §11](REPORTING.md).
 
 ## 📊 Measured (RTX 5060 8 GB; 2026-09-24, isolated test container running NEXT TO the old production pipeline)
 
@@ -156,10 +202,23 @@ app/
   store.py        SQLite events + outbox
   logic.py        pose decoding, pose<->person matching
   settings.py · bench.py · samples.py · server.py
-ui/index.html · ui/settings.html
+  analytics/      read-only reports (periods, coverage, identity), run in worker processes
+  chat/           Numenor Assistant
+    service.py    one turn: language → dialogue act → routing → agent / rules → reports → reply
+    language.py   per-message language + Uzbek Latin/Cyrillic transliteration
+    dialogue.py   reset / thanks / re-render / presentation (units)
+    intent.py     greeting · capabilities · vague · mixed · data router
+    agent.py      tool-calling planner, scope guard, grounding checks
+    turn.py · constraints.py · policy.py   scope carry, confident constraints, authorisation
+    claims.py · responses.py              typed claims, localized texts, server-side formatting
+    provider.py   local llama.cpp client (localhost only) + rules interpreter
+ui/index.html · ui/settings.html · ui/static/js/assistant.js
+deploy/llm/       numenor-llm systemd unit (llama.cpp CPU), model.env per model
+deploy/release/   build_release.sh · apply_release.sh (dry run by default) · rollback.sh · config_patch.py
+scripts/eval_v2.py · eval_release.py   frozen conversation evaluations (synthetic data)
 scripts/test_container.sh   isolated test instance (port 8021, mock Telegram)
 scripts/mock_telegram.py    local Bot API stand-in with fault injection
-tests/                      89 unit tests
+tests/                      398 tests
 ```
 
 ## 🧪 Tests
@@ -168,7 +227,9 @@ tests/                      89 unit tests
 pip install numpy pytest httpx pyyaml opencv-python-headless && python -m pytest -q tests
 ```
 
-89 tests, including regressions for: wrong-person phone assignment, duplicate detections from overlapping crops,
+398 tests. The assistant tests cover language precedence, Uzbek Cyrillic, re-render re-authorisation, scope
+carry and reset, permissions, user-suggested numbers, report conflicts, the audit holding no question text, and
+the assistant-only config patch. The detection tests include regressions for: wrong-person phone assignment, duplicate detections from overlapping crops,
 missing pose, co-visible and ambiguous handovers, intermittent yes/no evidence, a single stale *yes*, stale-generation
 and out-of-order answers, verifier failure / circuit breaker, verifier outage policy, bounded pending work and stale
 crops, bench never pre-empting production, Telegram per-recipient state, `retry_after`, bounded retries, permanent
@@ -211,6 +272,20 @@ bash scripts/run.sh
 Dashboard `http://<host>:8020` · Configurator `/settings` · Health `/health` (per-stage status + latency percentiles)
 
 Upgrading a running installation: see [DEPLOY.md](DEPLOY.md) (backup, deploy, verify, rollback).
+
+**Assistant releases** (assistant code + assistant config section only; detection files are verified
+byte-identical before anything changes):
+
+```bash
+bash deploy/release/build_release.sh HEAD out/          # on the dev machine: artifact + manifest + checksums
+MODEL=qwen35-4b MODE=agent NARRATE=template GENERAL=false bash apply_release.sh out/numenor_<commit>          # dry run
+MODEL=qwen35-4b MODE=agent NARRATE=template GENERAL=false bash apply_release.sh out/numenor_<commit> --go     # backup + apply
+docker restart phonewatch-ds
+bash deploy/release/rollback.sh /media/egox/42/DS_TEST/backup_release_<ts> --go && docker restart phonewatch-ds
+```
+
+Local chat model: `deploy/llm/` (`numenor-llm` user unit, llama.cpp b11160 CPU build, `127.0.0.1:8766`, API key
+file, 5 threads, `MemoryMax=6000M`, `Nice=10`, no swap, no GPU).
 
 ## 🗺️ Roadmap
 
