@@ -29,12 +29,12 @@ class ToolMock:
         return {"content": step[1], "tool_calls": []}, Usage(self.name, 1)
 
 
-def make(tmp, script, role_emp=("superadmin",)):
+def make(tmp, script, role_emp=("superadmin",), general=True):
     db = str(tmp / "ev.db")
     build(db)
     cfg = {"reporting": {"timezone": "Asia/Tashkent"}, "episode": {"usage_s": 3.0, "pos_ttl_s": 1.2, "end_s": 6.0},
            "assistant": {"roles": ["admin", "superadmin"], "employee_report_roles": list(role_emp), "rate_per_minute": 10_000,
-                         "provider": {"name": "mock"}, "mode": "agent", "general_answers": True}}
+                         "provider": {"name": "mock"}, "mode": "agent", "general_answers": general}}
     a = Assistant(lambda: cfg, db, str(tmp / "a.db"), session_id=lambda: "s1", get_cams=lambda: CAMS)
     a.clock = lambda: AS_OF
     a._provider, a._provider_cfg = ToolMock(script), json.dumps(cfg["assistant"]["provider"], sort_keys=True)
@@ -48,21 +48,36 @@ def ask(a, q, role="superadmin", lang="en"):
 TODAY = {"kind": "today"}
 
 
-def test_grounded_free_text_answer(tmp_path):
+def test_model_prose_is_never_the_factual_answer(tmp_path):
+    # v2 contract: the model plans; once the planned tools ran, the SERVER composes the answer from typed claims -
+    # no second model round, no model-written numbers (even correct ones)
     a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today"}),
-                        ("say", "Today employees used their phones for 41 s in total, across 8 incidents; most of it on office2 (36 s).")])
+                        ("say", "Today employees used their phones for 41 s in total.")])
     r = ask(a, "How much did people use their phones today?")
-    assert r["kind"] == "report" and r["reply_state"] == "agent" and r["primary"] == "reply"
-    assert r["reply"].startswith("Today employees used their phones for 41 s") and "Please note:" in r["reply"]   # caveat added
+    assert r["kind"] == "report" and r["reply_state"] == "server" and r["primary"] == "reply"
+    assert "Numenor has recorded 41 s" in r["reply"] and "Please note:" in r["reply"]
+    assert "employees used their phones" not in r["reply"] and len(a._provider.seen) == 1
     assert r["interpreted"][0]["values"]["supported_s"] == 41.0 and r["interpreter"]["name"] == "local:mock-agent"
-    assert a.last_trace["agent_ground"] is None and a._provider.seen[1][-1] == "tool"
 
 
-def test_invented_number_falls_back_to_server_sentences(tmp_path):
+def test_invented_number_is_never_shown(tmp_path):
     a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today"}), ("say", "Today it was about 45 s.")])
     r = ask(a, "How much phone usage today?")
-    assert r["reply_state"] == "template" and "45" not in r["reply"] and "41 s" in r["reply"]
-    assert a.last_trace["agent_ground"].startswith("unsupported_number")
+    assert "45" not in json.dumps(r) and "41 s" in r["reply"] and r["reply_state"] == "server"
+
+
+def test_general_answers_off_declines_unrelated_questions(tmp_path):
+    a = make(tmp_path, [("say", "Paris is the capital of France.")], general=False)
+    r = ask(a, "What is the capital of France?")
+    assert r["kind"] == "out_of_scope" and "Paris" not in json.dumps(r)
+
+
+def test_report_conflict_is_not_silently_substituted(tmp_path):
+    # the model asks for coverage, the question is about usage: the agent hands over, it never swaps the report
+    a = make(tmp_path, [("call", "get_report", {"report": "coverage", "period": "today"})])
+    r = ask(a, "How much phone usage today?")
+    assert a.last_trace["agent_fallback"] == "report_conflict"
+    assert r["kind"] == "report" and r["interpreted"][0]["report"] == "usage_summary"
 
 
 def test_data_answer_without_tools_is_not_trusted(tmp_path):
@@ -73,7 +88,7 @@ def test_data_answer_without_tools_is_not_trusted(tmp_path):
     assert a.last_trace["agent_fallback"]
 
 
-def test_general_question_is_answered_and_labelled(tmp_path):
+def test_general_question_is_answered_and_labelled_when_enabled(tmp_path):
     a = make(tmp_path, [("say", "Paris is the capital of France.")])
     r = ask(a, "What is the capital of France?")
     assert r["kind"] == "general" and "Paris" in r["headline"] and any("not based on Numenor data" in n for n in r["notes"])
@@ -81,8 +96,7 @@ def test_general_question_is_answered_and_labelled(tmp_path):
 
 def test_tool_calls_are_validated_like_requests(tmp_path):
     # an invented camera in the tool call is dropped; the answer can only use what ran
-    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office3"]}),
-                        ("say", "Today 41 s were recorded in 8 incidents.")])
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office3"]})])
     r = ask(a, "How much phone usage today?")
     assert r["interpreted"][0]["cameras"] == ["office2", "office3"] and any("was ignored" in n for n in r["notes"])
 
@@ -112,6 +126,8 @@ def test_ground_check_unit():
     assert ground_check("Alice used 41 s.", ev, "q", {"Alice"}, set()) == "unsupported_name"
     assert ground_check("41 s, she is lazy", ev, "q", set(), set()) == "judgement"
     assert ground_check("41,0 s", ev, "q", set(), set()) is None
+    # a number the USER typed is not evidence
+    assert ground_check("It was 10 hours.", ev, "Was it 10 hours today?", set(), set()).startswith("unsupported_number")
 
 
 def test_compact_period_parsing_and_tool_size():
@@ -141,9 +157,7 @@ def _conv_ask(a, conv, q, role="superadmin"):
 def test_follow_up_keeps_previous_cameras_when_model_widens_them(tmp_path):
     # measured on the 2B: "who used it most?" after an office2 question ran over every camera
     a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office2"]}),
-                        ("say", "Today office2 recorded 36 s."),
-                        ("call", "get_report", {"report": "ranking", "period": "today", "cameras": ["office2", "office3"]}),
-                        ("say", "Ranking done.")])
+                        ("call", "get_report", {"report": "ranking", "period": "today", "cameras": ["office2", "office3"]})])
     conv = a.create_conversation("u")["id"]
     _conv_ask(a, conv, "How much phone usage on office2 today?")
     r = _conv_ask(a, conv, "Which camera had the most?")
@@ -153,13 +167,12 @@ def test_follow_up_keeps_previous_cameras_when_model_widens_them(tmp_path):
 def test_follow_up_camera_switch_keeps_the_report(tmp_path):
     # measured on the 2B: "What about office3?" after an incident list became a monitoring-coverage report
     a = make(tmp_path, [("call", "get_report", {"report": "incidents", "period": "today", "cameras": ["office2"]}),
-                        ("say", "Listed."),
-                        ("call", "get_report", {"report": "coverage", "period": "today", "cameras": ["office3"]}),
-                        ("say", "Listed.")])
+                        ("call", "get_report", {"report": "coverage", "period": "today", "cameras": ["office3"]})])
     conv = a.create_conversation("u")["id"]
     _conv_ask(a, conv, "Show incidents on office2 today")
     r = _conv_ask(a, conv, "What about office3?")
     assert r["interpreted"][0]["report"] != "monitoring_coverage" and r["interpreted"][0]["cameras"] == ["office3"]
+    assert a.last_trace["agent_fallback"] == "report_conflict"
 
 
 def test_multi_clause_scope_goes_to_the_standard_pipeline(tmp_path):
@@ -171,9 +184,7 @@ def test_multi_clause_scope_goes_to_the_standard_pipeline(tmp_path):
 def test_follow_up_all_cameras_widens_the_scope(tmp_path):
     # measured on egox: "Now across all cameras." after an office3 question stayed on office3
     a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "cameras": ["office3"]}),
-                        ("say", "Listed."),
-                        ("call", "get_report", {"report": "summary", "period": "today"}),
-                        ("say", "Listed.")])
+                        ("call", "get_report", {"report": "summary", "period": "today"})])
     conv = a.create_conversation("u")["id"]
     _conv_ask(a, conv, "How much phone usage on office3 today?")
     r = _conv_ask(a, conv, "Now across all cameras.")

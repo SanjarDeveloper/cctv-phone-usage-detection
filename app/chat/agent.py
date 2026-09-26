@@ -89,7 +89,9 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
                 a[key] = T._mentioned_names(question, [str(x) for x in a[key]]) or None
     if REPORT_OF.get(a.get("report")) in ("monitoring_coverage", "notification_summary") \
             and rules_rep != REPORT_OF[a["report"]]:
-        a["report"] = NAME_OF.get(rules_rep) if rules_rep in NAME_OF else "summary"
+        # the model's report does not match what the question asks for: never substitute another report here -
+        # the standard pipeline re-reads the question (rules + arbitration) or asks the user
+        raise AgentFallback("report_conflict")
     return a
 
 
@@ -124,17 +126,17 @@ def parse_period(text) -> dict | None:
 
 # The system prompt is IDENTICAL for every question (with the tools it is the long, cached prefix: llama.cpp
 # reuses its KV cache); everything that changes (date, cameras, scope, language) is in the user message.
-SYSTEM = """You are Numenor's office phone-usage assistant. Answer briefly and naturally in the language given.
+SYSTEM = """You plan the reports for Numenor's office phone-usage assistant.
 
-Facts about recorded phone use MUST come from the tools: call the tool(s) you need, then answer using ONLY the
-numbers, periods, cameras and names the tools returned. Never invent or estimate a number. To compare periods use
-report "compare". If a tool returns an error, explain it or ask a short question.
-Do NOT describe limitations or data gaps - the system adds them after your answer.
-Never judge people or periods as good/bad/better/worse, never judge productivity or discipline, and never guess
-why someone used a phone.
-For questions unrelated to phone usage: follow the GENERAL rule in the message."""
+For a question about recorded phone use, incidents, alerts or detection: call the tool(s) that answer it, with
+periods, cameras and people exactly as the user stated them (or as in the previous scope for a follow-up). Call
+several tools in ONE turn when the question has several parts. The system writes the answer from the tool results
+- do not write numbers yourself. If a tool returns an error, fix the arguments once or ask one short question.
+If the request is unclear, ask one short question in the user's language.
+Never judge people (productivity, laziness, discipline) and never guess why someone used a phone.
+For questions unrelated to Numenor phone-usage data follow the GENERAL rule in the message."""
 GENERAL = {True: "GENERAL: you may answer briefly from general knowledge without tools.",
-           False: "GENERAL: politely decline; you only answer about Numenor phone-usage data."}
+           False: "GENERAL: reply with the single word DECLINE."}
 
 EVALUATIVE = re.compile(r"\b(?:better|worse|best|worst|good|bad|лучше|хуже|лучш\w*|худш\w*|хорош\w*|плох\w*|"
                         r"yaxshiroq|yomonroq|yaxshi|yomon)\b", re.I)
@@ -170,7 +172,8 @@ def ground_check(text: str, evidence: str, question: str, forbidden_names: set, 
         return "evaluative_wording"
     if COMPARATIVE.search(text) and '"compare_usage"' not in evidence and "compare_usage" not in evidence:
         return "comparison_without_compare_report"
-    extra = _nums(text) - _nums(evidence) - _nums(question)
+    # numbers the USER typed are not evidence ("Was it 10 hours?" does not establish 10 hours)
+    extra = _nums(text) - _nums(evidence)
     if extra:
         return "unsupported_number:" + ",".join(sorted(extra))[:40]
     low = text.lower()
@@ -180,14 +183,35 @@ def ground_check(text: str, evidence: str, question: str, forbidden_names: set, 
     return None
 
 
-async def run(asst, *, question, lang, access, state, c, people, as_of, tz, today, cancel, deadline, trace, general):
-    """-> (answer, new_state, outcome, report names, ok records). Raises AgentFallback."""
+HISTORY_CHARS = 360          # recent user messages given to the model (context budget: tools+prompt ~2.3K tokens)
+
+
+def history_for_model(history: list, access, people) -> str:
+    """The last user messages of this conversation, re-authorised NOW: directory names are redacted when the role
+    may not see person reports. Structured scope is given separately and always wins."""
+    names = sorted({n for p in people or [] for n in [p["display_name"]] + p["display_name"].split() if len(n) >= 3},
+                   key=len, reverse=True)
+    out = []
+    for h in (history or [])[-2:]:
+        t = str(h)[:160]
+        if not access.employee_reports:
+            for n in names:
+                t = re.sub(rf"(?<!\w){re.escape(n)}(?!\w)", "[person]", t, flags=re.I)
+        out.append(t)
+    return json.dumps(out, ensure_ascii=False)[:HISTORY_CHARS]
+
+
+async def run(asst, *, question, lang, access, state, c, people, as_of, tz, today, cancel, deadline, trace, general,
+              history=None):
+    """-> (answer, new_state, outcome, report names, ok records). Raises AgentFallback.
+    The model PLANS (tool calls) or asks one short question; it never writes the facts of a data answer - those are
+    server sentences (typed claims), composed after the tools ran (no extra model round)."""
     p = asst.provider
     rc = asst.rcfg
     scope_txt = json.dumps(T.state_for_model(state, access).get("previous_requests") or [], ensure_ascii=False)[:600]
     ctx = (f"[language: {CL.LANG_NAME[lang]}; today: {today} ({tz}); cameras: {', '.join(access.cameras) or 'none'}; "
            f"person reports: {'allowed' if access.employee_reports else 'NOT allowed'}; previous scope: {scope_txt}; "
-           f"{GENERAL[bool(general)]}]")
+           f"recent user messages: {history_for_model(history, access, people)}; {GENERAL[bool(general)]}]")
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ctx + "\n" + question}]
     records, evidence, calls, steps = [], [], 0, []
     has_ctx = bool(state.get("last"))
@@ -216,6 +240,8 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
             text = (msg.get("content") or "").strip()
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": tcs})
+        before = len(records)
+        failed = False
         for tc in tcs:
             calls += 1
             name = tc["function"]["name"]
@@ -228,37 +254,40 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
                                  uses_ctx=uses_ctx, records=records, rules_rep=rules_rep)
             evidence.append(result)
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": result})
+            failed = failed or '"error"' in result
+        # every planned report ran: the SERVER composes the answer now (no model round for prose)
+        if any(r["status"] == "ok" for r in records[before:]) and not failed:
+            break
     trace.update(agent_steps=steps, agent_calls=calls, agent_text=text[:600])
     ok = [r for r in records if r["status"] == "ok"]
     names = {x["display_name"] for x in people or []} | set(access.cameras)
     ev_text = "\n".join(evidence)
     allowed = {n for n in names if n.lower() in (ev_text + " " + question).lower()}
-    reason = ground_check(text, ev_text, question, names, allowed)
     data_q = bool(ok) or trace.get("routing", {}).get("router") in ("data", "mixed")
-    if data_q and not calls:
-        reason = reason or "data_question_without_tools"
-    trace["agent_ground"] = reason
     if not ok:
+        reason = ground_check(text, ev_text, question, names, allowed) if text else "no_answer"
+        if data_q and not calls:
+            reason = reason or "data_question_without_tools"
+        trace["agent_ground"] = reason
+        if data_q or (calls and not text):
+            raise AgentFallback(reason or "no_answer")
+        if not general and (not text or not text.rstrip().endswith("?") or reason or "DECLINE" in text.upper()):
+            # explicit scope policy (general_answers: false): unrelated requests get the server's short decline
+            return (R.simple("out_of_scope", R.t(R.MSG, "out_of_scope", lang)), {**state}, "out_of_scope", None, [])
         if reason or not text:
             raise AgentFallback(reason or "no_answer")
-        general_answer = not calls
+        general_answer = not calls and not text.rstrip().endswith("?")
         a = R.simple("general" if general_answer else "clarify", text, code=None if general_answer else "agent")
         if general_answer:
             a["notes"].append(R.t(R.MSG, "note_general_answer", lang))
         return a, {**state, "pending": None}, "ok", None, []
-    # compose the report answer from the executed records (cards, scope, state) and put the model text on top
+    trace["agent_ground"] = None
+    # the answer is composed from the executed records only (cards, scope, state, typed claims)
     tr = T.TurnResult("answer", plans=[r["plan"] for r in records], notes=[])
     keep = {"v": 3, "scope": state.get("scope") or {}, "last": state.get("last") or [], "pending": None}
     answer, new_state, outcome, rep, okr = asst._compose(records, tr, lang, access, keep, False)
     claims = CL.build_claims(okr, lang)
-    caveat = " ".join(cl.text for cl in claims if cl.kind == "caveat")
-    if reason:
-        answer["reply"], answer["reply_state"] = CL.compose(claims), "template"
-        trace["reply_reason"] = "agent_ungrounded:" + reason
-    else:
-        text = CAVEAT_SENT.sub(" ", text)          # the model's own limitation wording is replaced by the server caveat
-        answer["reply"] = CL.tidy(text + (" " + caveat if caveat else ""))
-        answer["reply_state"] = "agent"
+    answer["reply"], answer["reply_state"] = CL.compose(claims), "server"
     answer["primary"] = "reply"
     return answer, new_state, outcome, rep, okr
 
