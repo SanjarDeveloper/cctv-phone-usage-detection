@@ -20,8 +20,19 @@ app/telegram.py app/analytics/recorder.py app/server.py app/settings.py app/auth
 
 cd "$R"; sha256sum -c CHECKSUMS >/dev/null && echo "checksums ok"
 T=$(mktemp -d); tar -C "$T" -xf release.tar; ( cd "$T" && sha256sum -c --quiet "$R/MANIFEST.sha256" ) && echo "manifest ok"
-for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { echo "ABORT: detection file differs: $f"; exit 1; }; done
-echo "detection files identical to production"
+# A release that changes detection files needs an EXPLICIT, separately approved list of exactly those files:
+#   ALLOW_DETECTION_CHANGE="app/main.py app/server.py" bash apply_release.sh <dir> [--go]
+changed=""; for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || changed="$changed $f"; done
+changed=$(echo $changed)
+if [ -n "$changed" ]; then
+  if [ "$changed" != "$(echo ${ALLOW_DETECTION_CHANGE:-})" ]; then
+    echo "ABORT: detection files differ: $changed (allowed: ${ALLOW_DETECTION_CHANGE:-none})"; exit 1
+  fi
+  echo "DETECTION FILES CHANGED (explicitly allowed): $changed"
+  for f in $changed; do diff -u "$PROJ/$f" "$T/$f" | head -400 > "$T/$(basename $f).diff"; echo "  $f: $(grep -c '^[+-][^+-]' "$T/$(basename $f).diff") changed lines"; done
+else
+  echo "detection files identical to production"
+fi
 stale=$(cd "$PROJ" && for d in app tests scripts deploy; do [ -d $d ] && find $d -type f ! -path '*/__pycache__/*'; done | sort | \
         comm -23 - <(cut -c67- "$R/MANIFEST.sha256" | sort))
 echo "stale files (moved to backup): ${stale:-none}"
@@ -46,7 +57,7 @@ python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $
 mkdir -p "$LLM/deploy/rel_$TS" && cp "$T/deploy/llm/numenor-llm.service" "$T/deploy/llm/model.env."* "$LLM/deploy/rel_$TS/"
 cp "$LLM/deploy/rel_$TS/model.env.$MODEL" "$LLM/deploy/model.env"
 cp "$LLM/deploy/rel_$TS/numenor-llm.service" "$LLM/deploy/numenor-llm.service"
-for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { echo "!! detection file changed: $f"; exit 1; }; done
+for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { case " $changed " in *" $f "*) ;; *) echo "!! detection file changed: $f"; exit 1;; esac; }; done
 echo "$BK" > "$BK/ROLLBACK_FROM_HERE"; rm -rf "$T"
 echo "applied. backup: $BK"
 echo "NEXT (each needs approval):  systemctl --user daemon-reload && systemctl --user restart numenor-llm"

@@ -151,3 +151,26 @@ def test_review_api_is_admin_only_and_never_returns_embeddings():
     tid = r["tracklets"][0]["tid"]
     assert c.post(f"/api/reid/tracklets/{tid}/split", headers={"x-role": "superadmin"}).json()["ok"]
     assert c.get("/api/reid/audit", headers={"x-role": "superadmin"}).json()["audit"][0]["actor"] == "root"
+
+
+def test_eval_scorer_counts_false_merges_and_missed(tmp_path):
+    import subprocess
+    import sys
+    review = {"tracklets": [{"tid": "a", "identity": "P001", "first_t": 0, "last_t": 10},
+                            {"tid": "b", "identity": "P001", "first_t": 2, "last_t": 9},      # V1 across cameras: correct
+                            {"tid": "c", "identity": "P001", "first_t": 50, "last_t": 60},    # V2 merged in: FALSE MERGE
+                            {"tid": "d", "identity": "P004", "first_t": 200, "last_t": 210}], # V1 again: missed
+              "edges": [{"tracklet": "d", "label": "P001", "state": "possible", "superseded": False, "kind": "reappear", "t": 205},
+                        {"tracklet": "b", "label": "P001", "state": "system", "superseded": False, "kind": "overlap", "t": 4}]}
+    truth = {"people": 2, "duration_min": 4, "tracklets": {"a": {"person": "V1", "posture": "walking"},
+             "b": {"person": "V1", "posture": "walking"}, "c": {"person": "V2", "posture": "seated"},
+             "d": {"person": "V1", "posture": "walking"}}}
+    (tmp_path / "r.json").write_text(json.dumps(review))
+    (tmp_path / "t.json").write_text(json.dumps(truth))
+    out = subprocess.run([sys.executable, "scripts/reid_eval.py", "--review", str(tmp_path / "r.json"), "--truth",
+                          str(tmp_path / "t.json"), "--out", str(tmp_path / "o.json")], capture_output=True, text=True)
+    rep = json.loads((tmp_path / "o.json").read_text())
+    a = rep["pairs"]["all"]
+    assert a["correct_links"] == 1 and a["false_merges"] == 2 and a["missed_possible"] >= 1
+    assert rep["fragmentation"]["identities_per_person"]["V1"] == 2 and rep["time_to_overlap_link_s"] == [2]
+    assert "FALSE MERGES: 2" in out.stdout
