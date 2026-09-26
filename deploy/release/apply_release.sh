@@ -20,8 +20,17 @@ app/telegram.py app/analytics/recorder.py app/server.py app/settings.py app/auth
 
 cd "$R"; sha256sum -c CHECKSUMS >/dev/null && echo "checksums ok"
 T=$(mktemp -d); tar -C "$T" -xf release.tar; ( cd "$T" && sha256sum -c --quiet "$R/MANIFEST.sha256" ) && echo "manifest ok"
-for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { echo "ABORT: detection file differs: $f"; exit 1; }; done
-echo "detection files identical to production"
+# ALLOW_DETECTION_CHANGE="app/main.py ..." = the detection files THIS release is approved to change (each is listed);
+# every other detection file must stay byte-identical
+ALLOW=" ${ALLOW_DETECTION_CHANGE:-} "
+for f in $DETECTION; do
+  if ! cmp -s "$T/$f" "$PROJ/$f"; then
+    case "$ALLOW" in *" $f "*) echo "approved detection change: $f ($(diff "$PROJ/$f" "$T/$f" | grep -c "^[<>]" || true) lines)";;
+                     *) echo "ABORT: detection file differs: $f (not in ALLOW_DETECTION_CHANGE)"; exit 1;; esac
+  fi
+done
+echo "all other detection files identical to production"
+[ -n "${POSTURE:-}" ] && python3 "$T/deploy/release/posture_config.py" "$PROJ/config.yaml" --enabled "$POSTURE" --check
 stale=$(cd "$PROJ" && for d in app tests scripts deploy; do [ -d $d ] && find $d -type f ! -path '*/__pycache__/*'; done | sort | \
         comm -23 - <(cut -c67- "$R/MANIFEST.sha256" | sort))
 echo "stale files (moved to backup): ${stale:-none}"
@@ -46,7 +55,9 @@ python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $
 mkdir -p "$LLM/deploy/rel_$TS" && cp "$T/deploy/llm/numenor-llm.service" "$T/deploy/llm/model.env."* "$LLM/deploy/rel_$TS/"
 cp "$LLM/deploy/rel_$TS/model.env.$MODEL" "$LLM/deploy/model.env"
 cp "$LLM/deploy/rel_$TS/numenor-llm.service" "$LLM/deploy/numenor-llm.service"
-for f in $DETECTION; do cmp -s "$T/$f" "$PROJ/$f" || { echo "!! detection file changed: $f"; exit 1; }; done
+for f in $DETECTION; do case "$ALLOW" in *" $f "*) continue;; esac
+  cmp -s "$T/$f" "$PROJ/$f" || { echo "!! detection file changed: $f"; exit 1; }; done
+[ -n "${POSTURE:-}" ] && python3 "$T/deploy/release/posture_config.py" "$PROJ/config.yaml" --enabled "$POSTURE"
 echo "$BK" > "$BK/ROLLBACK_FROM_HERE"; rm -rf "$T"
 echo "applied. backup: $BK"
 echo "NEXT (each needs approval):  systemctl --user daemon-reload && systemctl --user restart numenor-llm"

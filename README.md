@@ -31,6 +31,7 @@ timing against your own labelled examples. Everything runs locally on one GPU.
 | 🪪 **No wrong-person carry-over** | Tracks are (camera, session, tracker id, generation); late answers for expired / reused ids are rejected; a timer moves to a new tracker id only if the two were never visible together and the match is unique |
 | 🚦 **Fair, bounded verification** | One scheduler for all cameras: candidates close to confirmation first, a reserved share for new candidates and periodic discovery; newest crop replaces older ones; stale work dropped; circuit breaker on failures |
 | 📨 **Reliable Telegram** | SQLite outbox, delivery state per recipient, alerts before "resolved", backoff + `retry_after`, survives restarts, overload is explicit (never silently dropped). At-least-once, not exactly-once |
+| 🛋️ **Possible sleeping posture (experimental)** | office2 only, dashboard only, no Telegram: pose-based head-down / head-resting / reclined posture with little movement for 10 s of supported evidence. Not a sleep detector; eye closure is not measured. See [docs/POSTURE.md](docs/POSTURE.md) |
 | 🖥️ **Live dashboard** | Raw go2rtc video + boxes at the tracking rate (~10/s), stale boxes expire, separate health for video / detection / verification / episodes / Telegram |
 
 ## 🏗️ Architecture
