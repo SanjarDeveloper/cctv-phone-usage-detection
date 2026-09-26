@@ -26,6 +26,7 @@ from app.chat import turn as T
 from app.chat.schemas import PeriodSpec, ReportSpec, TurnPlan
 
 MAX_ROUNDS = 3
+PLAN_MAX_TOKENS = 160        # tool calls (~40-80 tokens) or one short question
 MAX_CALLS = 3
 
 # COMPACT tool schema: the whole tool list must fit a 4K context next to the prompt (measured: nine tools with a
@@ -239,7 +240,10 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
         if time.monotonic() > deadline - 1:
             raise AgentFallback("deadline")
         tools = TOOLS if calls < MAX_CALLS and rnd < MAX_ROUNDS else None
-        msg, usage = await p.chat_tools(messages, tools, cancel=cancel, deadline=deadline)
+        # with general answers off the model only emits tool calls or one short question: a small output cap keeps
+        # an unwanted long answer from costing ~20 s of CPU (measured on the laptop, 2026-09-26)
+        msg, usage = await p.chat_tools(messages, tools, cancel=cancel, deadline=deadline,
+                                        max_tokens=None if general else PLAN_MAX_TOKENS)
         steps.append({"round": rnd, "tool_calls": [tc["function"]["name"] for tc in msg.get("tool_calls") or []],
                       "ms": usage.ms, "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out})
         tcs = (msg.get("tool_calls") or [])[: max(0, MAX_CALLS - calls)]
@@ -262,6 +266,8 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
             evidence.append(result)
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": result})
             failed = failed or '"error"' in result
+            if '"error": "employee_filter"' in result or '"error": "denied"' in result:
+                raise AgentFallback("denied")          # a permission refusal is final: the standard pipeline says so
         # every planned report ran: the SERVER composes the answer now (no model round for prose)
         if any(r["status"] == "ok" for r in records[before:]) and not failed:
             break

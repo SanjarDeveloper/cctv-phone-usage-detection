@@ -200,3 +200,11 @@ def test_period_switch_is_not_turned_into_a_comparison(tmp_path):
     r = _conv_ask(a, conv, "А вчера?")
     assert a.last_trace["agent_fallback"] == "report_conflict"
     assert r["interpreted"][0]["report"] == "usage_summary" and r["interpreted"][0]["period_spec"]["kind"] == "yesterday"
+
+
+def test_permission_refusal_ends_the_agent_turn(tmp_path):
+    a = make(tmp_path, [("call", "get_report", {"report": "summary", "period": "today", "people": ["Alice"]}),
+                        ("say", "should never be asked")])
+    r = ask(a, "How much did Alice use the phone today?", role="admin")
+    assert a.last_trace["agent_fallback"] == "denied" and len(a._provider.seen) == 1
+    assert r["kind"] == "denied" and "Alice" not in json.dumps(r)
