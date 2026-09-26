@@ -52,6 +52,14 @@ S = {  # extra fact sentences; every value is formatted by the card formatters
                "ru": "Обратите внимание: {items}, поэтому реальная цифра может быть выше.",
                "uz": "E'tibor bering: {items}, shuning uchun haqiqiy ko'rsatkich yuqoriroq bo'lishi mumkin."},
     "and": {"en": " and ", "ru": " и ", "uz": " va "},
+    "more_lims": {"en": " ({n} more in the details)", "ru": " (ещё {n} — в подробностях)", "uz": " (yana {n} tasi tafsilotlarda)"},
+    # natural direct answer for a plain usage total (no person filter / exclusion / zero case)
+    "sum_nat": {"en": "{lead}, Numenor has recorded {d} of supported phone use {where}, in {inc}.",
+                "ru": "{lead} Numenor зафиксировал {d} подтверждённого использования телефона {where} ({inc}).",
+                "uz": "{lead} Numenor {where} {n} ta hodisada {d} tasdiqlangan telefon foydalanishini qayd etdi."},
+    "so_far_today": {"en": "So far today ({w})", "ru": "Сегодня на данный момент ({w})", "uz": "Bugun hozirgacha ({w})"},
+    "where_all": {"en": "across the monitored cameras", "ru": "по всем отслеживаемым камерам", "uz": "kuzatilayotgan kameralarda"},
+    "where_cams": {"en": "on {c}", "ru": "на камере {c}", "uz": "{c} kamerasida"},
     "on_cams": {"en": "on {c}", "ru": "камера {c}", "uz": "{c} kamerasi"},
     "for_people": {"en": "for {p}", "ru": "сотрудник {p}", "uz": "{p} uchun"},
 }
@@ -97,8 +105,13 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
         base = {"report": rep, "period": period, "cameras": cams,
                 "employees": (r.get("filters") or {}).get("employees"),
                 "exclude_employees": (r.get("filters") or {}).get("exclude_employees")}
-        # 1. the direct answer = the card headline (same text the card shows)
-        if card.get("headline"):
+        # 1. the direct answer = the card headline (same text the card shows), or - for a plain usage total -
+        #    the same numbers in a natural sentence ("So far today, Numenor has recorded ...")
+        nat = _natural_summary(r, rec, lang, cams)
+        if nat:
+            add("headline", nat, True, **base, metric="supported_s", value=res.get("supported_s"), unit="s",
+                incidents=res.get("incidents"))
+        elif card.get("headline"):
             head = card["headline"]
             if period and rep != "compare_usage":
                 # every direct answer states its own period AND any restricted scope (cameras / person), so a
@@ -166,14 +179,38 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
         zero_unmonitored = res.get("incidents") == 0 and cov and cov.get("monitored_share", 0) == 0
         if cov and not zero_unmonitored:                   # that headline already says detection did not run
             if cov.get("unknown_share", 0) > 0.05:
-                items.append(_caveat_item("cov_unknown", lang, p=R.pct(cov["unknown_share"], lang)))
+                items.insert(0, _caveat_item("cov_unknown", lang, p=R.pct(cov["unknown_share"], lang)))
             elif cov.get("monitored_share", 1) < 0.95:
-                items.append(_caveat_item("cov_low", lang, p=R.pct(cov["monitored_share"], lang)))
+                items.insert(0, _caveat_item("cov_low", lang, p=R.pct(cov["monitored_share"], lang)))
         if items:
-            joined = ", ".join(items[:-1]) + S["and"][lang] + items[-1] if len(items) > 1 else items[0]
-            add("caveat", S["caveat"][lang].format(items=joined), True, **base,
-                codes=sorted(lim & set(MATERIAL)), coverage=bool(cov))
+            # the reply states ONE material limitation (the first above: coverage outranks the others because it
+            # is the largest possible understatement); the card keeps the complete list
+            text = S["caveat"][lang].format(items=items[0])
+            if len(items) > 1:
+                text = text.rstrip(".") + S["more_lims"][lang].format(n=len(items) - 1) + "."
+            add("caveat", text, True, **base, codes=sorted(lim & set(MATERIAL)), coverage=bool(cov), listed=len(items))
     return out
+
+
+def _natural_summary(r: dict, rec: dict, lang: str, cams: list) -> str | None:
+    res = r.get("result") or {}
+    if r.get("report") != "usage_summary" or not res.get("incidents") or r.get("_focus") == "incidents":
+        return None
+    if res.get("unassigned") is not None or (r.get("filters") or {}).get("employees"):
+        return None                                             # person scope keeps the card's precise wording
+    p, tz = r.get("period") or {}, r.get("timezone", "")
+    spec = (rec.get("plan").spec if rec.get("plan") is not None else {}) or {}
+    if p.get("kind") == "today" and p.get("partial") and p.get("windows") and not p.get("part"):
+        a, b = p["windows"][0][0], p["windows"][-1][1]
+        lead = S["so_far_today"][lang].format(w=f"{R.fmt_hm(a, tz)}–{R.fmt_hm(b, tz)}")
+    else:
+        lead = R.period_label(p, lang, tz)
+        lead = lead + ("," if lang in ("ru", "uz") else "")
+    where = S["where_cams"][lang].format(c=", ".join(cams)) if spec.get("cameras") or spec.get("exclude_cameras") \
+        else S["where_all"][lang]
+    n = res["incidents"]
+    inc = R.n_inc(n, lang) if lang != "uz" else ""
+    return S["sum_nat"][lang].format(lead=lead, d=R.fmt_dur(res["supported_s"], lang), where=where, inc=inc, n=n)
 
 
 def compose(claims: list[Claim], max_optional: int = 2) -> str:

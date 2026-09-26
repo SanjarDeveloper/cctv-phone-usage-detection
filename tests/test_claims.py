@@ -44,7 +44,8 @@ def test_every_answer_states_its_own_period(tmp_path):
     r = ask(make(tmp_path / "a"), "How much phone usage yesterday?")
     assert r["reply"].startswith("Yesterday (")
     r = ask(make(tmp_path / "b"), "Show phone usage on office2 today and office3 yesterday.")
-    assert r["reply"].startswith("Today (00:00–11:40), on office2: 36 s") and " Yesterday (23 Sep 2026) (00:00–24:00), on office3:" in r["reply"]
+    assert r["reply"].startswith("So far today (00:00–11:40), Numenor has recorded 36 s of supported phone use on office2")
+    assert " Yesterday (23 Sep 2026) (00:00–24:00), on office3:" in r["reply"]
 
 
 def test_carried_scope_is_stated_in_the_reply(tmp_path):
@@ -127,7 +128,7 @@ def test_missing_required_claim_is_added_by_the_server():
                                limitations=["live_in_progress"])], "en")
     fixed = CL.repair_required("Here is what I found.", cl)
     assert CL.validate(fixed, cl, set()) is None and fixed.startswith("{C1} Here is what I found.")
-    assert CL.render("Also, {C1}", cl).startswith("Also, today:")
+    assert CL.render("Also, {C1}", cl).startswith("Also, today,")
 
 
 

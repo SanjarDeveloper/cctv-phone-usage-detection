@@ -34,11 +34,36 @@ def n_inc(n: int, lang: str, case: str = "nom") -> str:
     return f"{n} incident" + ("" if n == 1 else "s")
 
 
+import contextvars
+
+# requested presentation unit for THIS answer ("in hours", "hours and minutes", "in minutes"); set by the
+# service around rendering. Conversion and rounding stay here, server-side - never in a model.
+UNIT = contextvars.ContextVar("numenor_duration_unit", default=None)
+
+
+def _dec(v: float, nd: int, lang: str) -> str:
+    s = f"{v:.{nd}f}"
+    return s.replace(".", ",") if lang in ("ru", "uz") else s
+
+
 def fmt_dur(s, lang: str) -> str:
     if s is None:
         return {"en": "unavailable", "ru": "нет данных", "uz": "ma'lumot yo'q"}[lang]
     s = float(s)
     u = {"en": ("s", "min", "h"), "ru": ("с", "мин", "ч"), "uz": ("soniya", "daqiqa", "soat")}[lang]
+    unit = UNIT.get()
+    if unit == "h":
+        h = s / 3600
+        if 0 < h < 0.005:                                  # never show a real, non-zero time as "0.00 h"
+            return f"< {_dec(0.01, 2, lang)} {u[2]}"
+        return f"{_dec(h, 2, lang)} {u[2]}"
+    if unit == "hm":
+        t = int(round(s / 60))
+        if s > 0 and t == 0:
+            return f"< 1 {u[1]}"
+        return f"{t // 60} {u[2]} {t % 60} {u[1]}"
+    if unit == "min":
+        return f"{_dec(s / 60, 1, lang)} {u[1]}"
     if s < 60:
         v = round(s, 1)
         v = int(v) if v == int(v) else v
@@ -221,9 +246,34 @@ MSG = {
         "ru": "Ассистент сейчас занят. Попробуйте ещё раз через минуту.",
         "uz": "Yordamchi hozir band. Birozdan keyin qaytadan urinib ko'ring."},
     "greeting": {
-        "en": "Hello! I can report recorded phone-use incidents, compare periods and cameras, and check notifications and monitoring. What would you like to know?",
-        "ru": "Здравствуйте! Я могу показать зафиксированные инциденты использования телефона, сравнить периоды и камеры, проверить уведомления и работу мониторинга. Что вас интересует?",
-        "uz": "Assalomu alaykum! Men qayd etilgan telefon foydalanish hodisalarini ko'rsatib, davrlar va kameralarni solishtirib, bildirishnomalar va kuzatuv ishini tekshira olaman. Nimani bilmoqchisiz?"},
+        "en": "Hello! I’m Numenor Assistant. How can I help you with phone-usage reports today?",
+        "ru": "Здравствуйте! Я ассистент Numenor. Чем помочь с отчётами об использовании телефонов?",
+        "uz": "Assalomu alaykum! Men Numenor yordamchisiman. Telefon foydalanish hisobotlari bo'yicha qanday yordam bera olaman?"},
+    "thanks": {
+        "en": "You’re welcome! Ask me any time about phone-usage reports.",
+        "ru": "Пожалуйста! Обращайтесь с вопросами об отчётах по использованию телефонов.",
+        "uz": "Arzimaydi! Telefon foydalanish hisobotlari bo'yicha istalgan vaqtda so'rang."},
+    "reset": {
+        "en": "Okay, starting over - earlier filters are cleared. What would you like to see?",
+        "ru": "Хорошо, начнём сначала - прежние фильтры сброшены. Что показать?",
+        "uz": "Mayli, boshidan boshlaymiz - oldingi filtrlar tozalandi. Nimani ko'rsatay?"},
+    "lang_only": {
+        "en": "Okay, I’ll answer in English.", "ru": "Хорошо, буду отвечать по-русски.",
+        "uz": "Mayli, o'zbek tilida javob beraman."},
+    "nothing_to_repeat": {
+        "en": "There is no earlier report in this conversation to show again. What would you like to see?",
+        "ru": "В этом разговоре ещё нет отчёта, который можно показать снова. Что показать?",
+        "uz": "Bu suhbatda qayta ko'rsatiladigan hisobot hali yo'q. Nimani ko'rsatay?"},
+    "rerendered_as_of": {
+        "en": "Same result as before (as of {t}); ask again to refresh it.",
+        "ru": "Тот же результат, что и раньше (на {t}); спросите снова, чтобы обновить.",
+        "uz": "Avvalgi natija ({t} holatiga ko'ra); yangilash uchun qaytadan so'rang."},
+    "fu_by_camera": {"en": "Would you like a breakdown by camera?", "ru": "Показать разбивку по камерам?",
+                     "uz": "Kameralar bo'yicha taqsimotini ko'rsataymi?"},
+    "fu_incidents": {"en": "Would you like to see the incidents?", "ru": "Показать сами инциденты?",
+                     "uz": "Hodisalarning o'zini ko'rsataymi?"},
+    "fu_compare_yesterday": {"en": "Would you like to compare it with yesterday?", "ru": "Сравнить со вчерашним днём?",
+                             "uz": "Kechagi kun bilan solishtiraymi?"},
     "capabilities": {
         "en": "I answer questions about Numenor's recorded data: supported phone-use time and incidents for a period, rankings by camera (and by person where reviewed assignments exist and your role allows it), comparisons, the longest or latest incidents, Telegram delivery, and whether detection was running. Every number comes from Numenor's reports, with its period, cameras and limitations. I can't answer unrelated questions or judge people.",
         "ru": "Я отвечаю на вопросы о данных Numenor: подтверждённое время использования телефона и инциденты за период, рейтинги по камерам (и по сотрудникам, если есть проверенные назначения и это разрешено вашей роли), сравнения, самые длинные или последние инциденты, доставка в Telegram и работа обнаружения. Все числа берутся из отчётов Numenor с указанием периода, камер и ограничений. На посторонние вопросы я не отвечаю и людей не оцениваю.",

@@ -213,7 +213,8 @@ def test_one_primary_answer_no_repeated_headline(tmp_path, ex):
     heads = [b for b in r["blocks"] if b["type"] == "heading"]
     assert heads and all(b["section"] and b["section"] not in (b["text"],) for b in heads)
     assert heads[0]["section"].endswith("office3")                      # a scope label, not the repeated headline
-    assert r["headline"] in r["reply"] or r["headline"].rstrip(".") in r["reply"]   # the headline lives in the reply
+    # v2: the reply states the headline's facts in a natural sentence (same server numbers), never both texts
+    assert "36 s of supported phone use" in r["reply"] and "7 incidents" in r["reply"]   # the headline lives in the reply
 
 
 

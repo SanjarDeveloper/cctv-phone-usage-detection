@@ -84,7 +84,7 @@ def test_model_turn_with_two_requests_and_verified_narration(env):
     a = ask(c, conv(c), "How much phone usage today, and which camera had the most?")
     assert a["kind"] == "report" and [x["report"] for x in a["interpreted"]] == ["usage_summary", "usage_ranking"]
     assert a["interpreter"]["local"] is True and a["reply_state"] == "model"
-    assert a["reply"].startswith("Here is what I found. Today (00:00–11:40): 41 s of supported phone use recorded in 8 incidents.")
+    assert a["reply"].startswith("Here is what I found. So far today (00:00–11:40), Numenor has recorded 41 s of supported phone use across the monitored cameras, in 8 incidents.")
     assert "office2 recorded the most supported phone use: 36 s." in a["reply"]
     assert any(b.get("type") == "heading" for b in a["blocks"])            # second report's deterministic card
     sent = p.calls[-1]["claims"]
@@ -117,7 +117,7 @@ def test_invalid_arrangement_falls_back_to_the_server_reply(env, arr, reason):
     a = ask(c, conv(c), "How much phone usage today?")
     tr = server._assistant_obj().last_trace
     assert a["kind"] == "report" and a["reply_state"] == "template" and tr["reply_reason"] == reason
-    assert a["reply"].startswith("Today (00:00–11:40): 41 s of supported phone use recorded in 8 incidents.")
+    assert a["reply"].startswith("So far today (00:00–11:40), Numenor has recorded 41 s of supported phone use across the monitored cameras, in 8 incidents.")
     assert a["headline"] == "41 s of supported phone use recorded in 8 incidents."
 
 
@@ -127,15 +127,20 @@ def test_missing_required_claims_are_added_by_the_server(env):
     a = ask(c, conv(c), "How much phone usage today?")
     tr = server._assistant_obj().last_trace
     assert a["reply_state"] == "model" and tr["reply_repaired"] is True
-    assert a["reply"].startswith("Today (00:00–11:40): 41 s") and "still in progress" in a["reply"]
+    # v2: ONE material limitation in the reply (coverage first), the complete list stays in the card
+    assert a["reply"].startswith("So far today (00:00–11:40), Numenor has recorded 41 s")
+    assert "detection uptime unknown" in a["reply"] and "3 more in the details" in a["reply"]
+    assert any("still in progress" in x for x in a["limitations"])
 
 
 def test_valid_arrangement_is_shown_and_keeps_required_limitations(env):
     use(env, [SUMMARY], [lambda cl: "Here is what I found. " + _req(cl)])
     c = login()
     a = ask(c, conv(c), "How much phone usage today?")
-    assert a["reply_state"] == "model" and a["reply"].startswith("Here is what I found. Today (00:00–11:40): 41 s of supported")
-    assert "still in progress" in a["reply"] and "without an exact duration" in a["reply"]   # material limitations
+    assert a["reply_state"] == "model" and a["reply"].startswith("Here is what I found. So far today (00:00–11:40), Numenor has recorded 41 s of supported")
+    # v2: the reply keeps ONE material limitation (+ how many more); the card lists all of them
+    assert "Please note: detection uptime unknown" in a["reply"] and "more in the details" in a["reply"]
+    assert any("still in progress" in x for x in a["limitations"])
 
 
 def test_arrangement_provider_failure_is_not_an_error(env):
