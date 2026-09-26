@@ -58,7 +58,7 @@ EN = set("""the a an how much many what which who whom whose when where why is a
 show list give tell me my our your you can could would please today yesterday tomorrow total hours hour minutes
 minute seconds usage phone phones camera cameras incident incidents compare with than and or but only now same
 period week month last this that these those of for on in at by to from all everyone every most least longest
-hi hello hey thanks thank yes no start over again repeat detection running alerts alert notifications
+hi hello hey thanks thank start over again repeat detection running alerts alert notifications
 false alarms mean means meaning does report reports employees employee people person did use used using help
 about more less spent time long anyone somebody any other except excluding between morning afternoon evening""".split())
 UZ_LAT = set("""bugun kecha ertaga qancha necha nechta nima nimani qaysi kim kimning qachon qayerda nega uchun bilan va
@@ -214,7 +214,8 @@ def to_cyrillic(text: str, protected=()) -> str:
     t = text
     for p in sorted((x for x in protected if x), key=len, reverse=True):
         t = re.sub(rf"(?<!\w){re.escape(p)}(?!\w)", hold, t)
-    t = re.sub(r"https?://\S+|\b[\w.-]*\d[\w.-]*\b|Numenor|Telegram|AI\b|v\d[\d.]*", hold, t)
+    # URLs, anything with a digit, product names, IANA timezone ids ("Asia/Tashkent") stay as they are
+    t = re.sub(r"https?://\S+|\b[A-Z][A-Za-z_]+/[A-Za-z_/]+\b|\b[\w.-]*\d[\w.-]*\b|Numenor|Telegram|AI\b|v\d[\d.]*", hold, t)
     t = t.replace("ʻ", "'").replace("‘", "'").replace("’", "'")
 
     def word(m):

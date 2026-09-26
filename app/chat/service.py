@@ -644,7 +644,7 @@ class Assistant:
                      answer_code=answer.get("code"), state_out=new_state)
         self.last_trace = trace
         info = self.interpreter_info()
-        answer["interpreter"] = {"name": interpreter, "ai": interpreter not in ("rules", "suggested", "-")
+        answer["interpreter"] = {"name": interpreter, "ai": interpreter not in ("rules", "suggested", "-", "rerender", "followup")
                                  and info["ai"], "suggested": interpreter == "suggested",
                                  "local": interpreter.startswith("local:")}
         ms = int((time.perf_counter() - t0) * 1000)

@@ -56,6 +56,7 @@ def test_transliteration_keeps_identifiers():
     assert "office2" in s and "Alice" in s and "2026-09-24" in s and "41" in s and "#12" in s
     assert "Бугун" in s and "камерасида" in s and "ЎЗБЕК" in s
     assert L.to_latin("Кеча қанча бўлган?") == "Kecha qancha bo'lgan?"
+    assert "(Asia/Tashkent)" in L.to_cyrillic("11:40 holatiga ko'ra (Asia/Tashkent)")        # timezone id kept
 
 
 def test_dialogue_acts():

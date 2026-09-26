@@ -145,6 +145,9 @@ async function open(id) {
   if (my !== view || !root) return;                 // the user moved on while history was loading
   th.replaceChildren();
   for (const m of c.messages) th.append(m.role === 'user' ? userBubble(m.text) : answerCard(m.answer));
+  const offers = [...th.querySelectorAll('.asst-followup')];
+  const lastCard = th.lastElementChild;
+  offers.forEach(x => { if (!lastCard || !lastCard.contains(x)) x.remove(); });   // only the latest offer is live
   if (!c.messages.length) showEmpty();
   th.scrollTop = th.scrollHeight;
   loadList();
@@ -173,17 +176,18 @@ function showEmpty() {
 }
 
 // ------------------------------------------------------------------ asking
-async function send({question, suggestion, text}) {
+async function send({question, suggestion, text, display}) {
   if (busy) return;
   const th = $('#thread', root);
   if (th.querySelector('.asst-empty')) th.replaceChildren();
-  th.append(userBubble(question || text));
+  th.querySelectorAll('.asst-followup').forEach(x => x.remove());   // only the LATEST offer can be answered
+  th.append(userBubble(display || question || text));
   const rid = Math.random().toString(36).slice(2, 12);
   const prog = el('div', {class: 'asst-progress', role: 'status'}, el('span', {class: 'spin'}),
                   el('span', {text: t(suggestion === 'usage_today' ? PROGRESS.usage_today : PROGRESS.report)}));
   th.append(prog);
   th.scrollTop = th.scrollHeight;
-  lastAsk = {question, suggestion, text};
+  lastAsk = {question, suggestion, text, display};
   let my = view;
   busy = {rid, ctrl: new AbortController()};
   const progLabel = prog.lastChild;
@@ -265,8 +269,12 @@ function answerCard(a) {
   if (!a) return el('div');
   const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
                    withheld: 'withheld', incomplete: 'asst-err', busy: 'asst-err', denied: 'withheld',
-                   greeting: 'help', capabilities: 'help', general: 'help'}[a.kind] || '';
-  const card = el('article', {class: `asst-a ${kindCls}`, translate: 'no'});
+                   greeting: 'help', capabilities: 'help', general: 'help', thanks: 'help', reset: 'help',
+                   language: 'help'}[a.kind] || '';
+  // the SERVER decided the response language of this answer (per message); never re-translated by the client
+  const rl = a.lang && a.lang.response;
+  const card = el('article', {class: `asst-a ${kindCls}`, translate: 'no',
+                              lang: rl ? (rl === 'uz' && a.lang.script === 'cyrl' ? 'uz-Cyrl' : rl) : ''});
   const head = el('div', {class: 'asst-a-h'});
   if (a.kind === 'clarify') head.append(ico('info'));
   if (a.kind === 'out_of_scope') head.append(ico('eye-off'));
@@ -291,6 +299,11 @@ function answerCard(a) {
     card.append(head);
   }
   if (a.kind === 'capabilities' && a.suggestions) card.append(suggestionButtons(a));
+  if (a.followup && a.followup.key) {
+    // the ONE supported follow-up the server offered; answering it runs the stored, re-authorised spec
+    card.append(el('div', {class: 'asst-sugg asst-followup'}, el('button', {class: 'asst-chip', type: 'button',
+      onclick: () => send({question: 'yes', display: a.followup.text})}, a.followup.text)));
+  }
   if (a.reply_state === 'fallback') {
     card.append(el('p', {class: 'asst-note', translate: 'yes'}, ico('info'), ' ',
       t('The conversational reply could not be verified against the report, so the standard report is shown.')));
@@ -314,7 +327,8 @@ function answerCard(a) {
   if (a.partial) foot.append(el('span', {class: 'pill warn', title: a.as_of}, ico('clock'), el('span', {translate: 'yes', text: t('Period still running')})));
   if (a.as_of) foot.append(el('span', {class: 'faint', text: a.as_of}));
   if (a.interpreter) foot.append(el('span', {class: 'faint', translate: 'yes',
-    text: a.interpreter.suggested ? t('Suggested report') : a.interpreter.ai ? t('Local AI') : t('Basic matching')}));
+    text: a.interpreter.suggested || a.interpreter.name === 'followup' ? t('Suggested report')
+      : a.interpreter.name === 'rerender' ? t('Previous result') : a.interpreter.ai ? t('Local AI') : t('Basic matching')}));
   const ev = a.evidence || {};
   if (ev.incident_ids && ev.incident_ids.length) {
     foot.append(el('div', {style: 'flex:1'}));

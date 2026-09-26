@@ -347,3 +347,81 @@ reason, reports executed, model error, override, clarification, ms) - no questio
 sent to the browser. UI: when the reply contains the headline claims (`primary: "reply"`), the card shows
 the scope title (period · cameras), the reply once, and further report sections under their scope title.
 Paraphrase set: `tests/intent_paraphrases.py` (frozen before the change); `python scripts/eval_intents.py`.
+
+### 11.10 Tool-calling assistant (`assistant.mode: "agent"`) - v2 contract (2026-09-26)
+The local model **plans**; the server owns every fact and every sentence of a data answer.
+- **Planning:** the model gets the question, the structured previous scope, the last 2 user messages of this
+  conversation (read from the messages table; directory names redacted when the role may not see person
+  reports; about 360 characters) and two compact tools (`get_report`, `explain_metric`).
+- **Validation:** every tool call is checked like an interpreted request (`turn.plan_turn`, policy,
+  permissions). Scope the model may not choose alone is dropped by `scope_guard` (unnamed cameras or people in a
+  follow-up). A coverage or alert report the question does not ask for raises `AgentFallback("report_conflict")`:
+  the standard pipeline re-reads the question. **The agent never substitutes another report.**
+- **Answer:** as soon as the planned reports ran, the answer is composed from typed claims (`claims.compose`),
+  with no further model round and no model prose. The model's own text is used only for a short clarifying
+  question (checked by `ground_check`, where numbers the user typed are **not** evidence) or, when
+  `general_answers: true`, a general answer labelled "not Numenor data".
+- **Policy:** `general_answers` is explicit and defaults to **false**: unrelated requests get the server's short
+  decline. Judgements about people are declined by the router before any model call.
+- **Bounds:** MAX_ROUNDS 3, MAX_CALLS 3, one turn deadline (`turn_deadline_s`), bounded provider queue
+  (`max_concurrency`, `max_waiting`). Cancellation covers queueing, inference and report execution. There is no
+  SQL, shell, file or browser tool.
+
+### 11.11 Conversation, language and presentation (v2, 2026-09-26)
+- **Language:** resolved per message before interpretation (`app/chat/language.py`, `docs/LANGUAGE_POLICY.md`).
+  Uzbek Cyrillic questions are interpreted through a Latin transliteration, and the reply keeps the user's script.
+- **State** (`conversations.context`) is split into:
+  - report scope (`scope`, `last`, `pending`)
+  - dialogue state (`dlg`: response language + script, reset time, the ONE offered follow-up spec)
+  - the last executed results (`results`, ≤ 60 KB)
+
+  No message text is stored in the state. The query audit records only report scope.
+- **Dialogue acts** (`app/chat/dialogue.py`, deterministic):
+  - `reset` ("start over", "начнём заново", "boshidan boshlaymiz") clears scope and results.
+  - `thanks` changes nothing.
+  - `rerender` ("repeat that", "translate it", "show that in hours", a message that is only a language
+    instruction) renders the **same** stored result again, with its original as-of time (`as_of_ts` is
+    identical). It is re-authorised first: cameras must be within the current access, and person scope needs the
+    current employee-report permission; otherwise it is never shown again.
+- **Help keeps context:** greetings, help, definitions, thanks and unrelated turns keep scope, results and a
+  pending clarification. A language switch is never a reset.
+- **Follow-ups:**
+  - A bare directory name after a report re-runs it for that person (permission checked).
+  - At most ONE supported follow-up is offered (camera breakdown, or the incidents), never the same offer twice in
+    a row. It is stored as an executable spec, and "yes" / "да" / "ha" (or the UI chip) runs it through the
+    normal validation.
+- **Presentation:** "in hours", "hours and minutes", "in minutes" and "short answer" set `answer.presentation`.
+  Unit conversion and rounding happen in `responses.fmt_dur` (context variable `UNIT`), never in a model; a real
+  non-zero time is never shown as zero ("< 0.01 h").
+- **Composition:**
+  1. The direct answer. A plain usage total is a natural sentence built from the same server numbers ("So far
+     today (00:00–11:40), Numenor has recorded 41 s of supported phone use across the monitored cameras, in 8
+     incidents.").
+  2. ONE material limitation. Coverage comes first because it is the largest possible understatement, with the
+     count of the rest; the card and "How this was calculated" keep the complete list.
+  3. Optionally one follow-up offer.
+
+  Person filters, exclusions and zero-with-no-monitoring keep the card's precise wording.
+
+#### Data contract additions (answer JSON)
+| Field | Meaning |
+|---|---|
+| `lang` | `{message, message_script, response, script, reason, previous, explicit}` - see LANGUAGE_POLICY.md |
+| `presentation` | `{unit: h\|hm\|min\|null, short: bool}` requested by the user, applied by the server |
+| `as_of_ts` | machine-readable as-of (epoch s) of the first executed result; unchanged on re-render |
+| `followup` | `{key, text}` - the one offered, executable follow-up (absent when none) |
+| `rerendered` | true when the answer re-renders a stored result |
+| `reply_state` | `server` (claims composed by the server) \| `template` \| `model` (constrained arrangement) |
+| `interpreter.name` | adds `rerender` and `followup`; both are labelled non-AI in the UI |
+
+Existing per-request fields (`interpreted[]`: report, resolved period and timezone, effective cameras and
+exclusions, people where permitted, review filter, values) are unchanged. The metric definitions ("supported"
+person-time vs "anyone using" elapsed time vs incident count vs unassigned) are unchanged; the reply names the
+metric ("supported phone use") and never claims that all employees were identified.
+
+#### Configuration / migration
+- New optional keys: `assistant.general_answers` (default `false`). No new required keys.
+- `assistant.narrate: "template"` is recommended with `mode: "agent"`: agent answers are always server-composed,
+  and the standard-pipeline fallback then needs no extra model call.
+- **No schema migration.** The state gains the optional `dlg` / `results` keys; old contexts load unchanged (v2 and
+  v3 states are read as before), and old stored answers without `lang` render as before.
