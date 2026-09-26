@@ -12,6 +12,7 @@
 set -euo pipefail
 R=$(cd "$1" && pwd); GO=${2:-}
 MODEL=${MODEL:-qwen35-2b}; MODE=${MODE:-}      # e.g. MODEL=qwen35-4b MODE=agent
+NARRATE=${NARRATE:-model}; GENERAL=${GENERAL:-}   # e.g. NARRATE=template GENERAL=false
 PROJ=/media/egox/42/PHONEWATCH_DS; LLM=/media/egox/42/NUMENOR_LLM
 TS=$(date +%Y%m%d_%H%M%S); BK=/media/egox/42/DS_TEST/backup_release_$TS
 DETECTION="app/main.py app/episodes.py app/vlm.py app/logic.py app/association.py app/samples.py app/store.py
@@ -24,7 +25,7 @@ echo "detection files identical to production"
 stale=$(cd "$PROJ" && for d in app tests scripts deploy; do [ -d $d ] && find $d -type f ! -path '*/__pycache__/*'; done | sort | \
         comm -23 - <(cut -c67- "$R/MANIFEST.sha256" | sort))
 echo "stale files (moved to backup): ${stale:-none}"
-python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE} --check
+python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE} --narrate $NARRATE ${GENERAL:+--general $GENERAL} --check
 [ "$GO" = "--go" ] || { echo "DRY RUN - nothing changed. Re-run with --go after approval."; rm -rf "$T"; exit 0; }
 
 mkdir -p "$BK/stale"
@@ -41,7 +42,7 @@ PY
 for f in $stale; do mkdir -p "$BK/stale/$(dirname $f)"; mv "$PROJ/$f" "$BK/stale/$f"; done
 cut -c67- "$R/MANIFEST.sha256" > "$BK/release_files.txt"
 tar -C "$PROJ" -xf "$R/release.tar"
-python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE}
+python3 "$R/config_patch.py" "$PROJ/config.yaml" --model $MODEL ${MODE:+--mode $MODE} --narrate $NARRATE ${GENERAL:+--general $GENERAL}
 mkdir -p "$LLM/deploy/rel_$TS" && cp "$T/deploy/llm/numenor-llm.service" "$T/deploy/llm/model.env."* "$LLM/deploy/rel_$TS/"
 cp "$LLM/deploy/rel_$TS/model.env.$MODEL" "$LLM/deploy/model.env"
 cp "$LLM/deploy/rel_$TS/numenor-llm.service" "$LLM/deploy/numenor-llm.service"

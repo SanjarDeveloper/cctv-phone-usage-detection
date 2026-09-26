@@ -42,3 +42,11 @@ def test_standard_patch_is_idempotent_and_reversible():
     back = CP.patch(agent, "qwen35-2b", "model", "standard")
     assert 'mode: "standard"' in back and "    timeout_s: 20" in back and 'model: "qwen3.5-2b-q8_0"' in back
     assert CP.patch(CFG, "qwen35-2b") == CFG
+
+
+def test_general_answers_is_written_explicitly():
+    out = CP.patch(CFG, "qwen35-4b", "template", "agent", "false")
+    assistant = out.split("assistant:", 1)[1].split("analytics:", 1)[0]
+    assert "  general_answers: false" in assistant and 'narrate: "template"' in assistant
+    assert CP.patch(out, "qwen35-4b", "template", "agent", "false") == out          # idempotent
+    assert out.split("assistant:", 1)[0] == CFG.split("assistant:", 1)[0]             # judge section untouched
