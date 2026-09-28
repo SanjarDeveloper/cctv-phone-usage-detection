@@ -640,6 +640,62 @@ def posture_review(eid: int, body: dict = Body(...), p: Principal = Depends(writ
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- danger zones / digital twin
+def _zones():
+    if getattr(_core, "zones", None) is None:
+        raise HTTPException(404, "danger zones are not available")
+    return _core
+
+
+@app.get("/api/zones")
+def zones_get(p: Principal = Depends(viewer)):
+    c = _zones()
+    a = cameras_for(p)
+    tw = c.zones.twin.to_dict()
+    tw["alignments"] = {k: v for k, v in tw["alignments"].items() if a is None or k in a}
+    return {"twin": tw, "health": c.zones.health(), "events": c.zone_store.events(20, cameras=a),
+            "frame": {"width": c.W, "height": c.H},
+            "cameras": [x.name for x in c.cams if _camera_ok(p, x.name)],
+            "can_edit": p.session is not None and p.session.role == "superadmin"}
+
+
+@app.put("/api/zones")
+def zones_put(body: dict = Body(...), p: Principal = Depends(admin)):
+    c = _zones()
+    try:
+        t = c.zone_store.save(body.get("twin") or {}, int(body.get("version", -1)), p.name)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    except (ValueError, TypeError, KeyError) as e:
+        raise HTTPException(400, str(e)[:200])
+    c.zones.set_twin(t)
+    return {"ok": True, "version": t.version, "twin": t.to_dict()}
+
+
+@app.get("/api/zones/events/{eid}/image")
+def zone_event_image(eid: int, p: Principal = Depends(viewer)):
+    ev = _zones().zone_store.event(eid)
+    if not ev or not _camera_ok(p, ev["camera"]) or not ev.get("image_path") or not Path(ev["image_path"]).exists():
+        raise HTTPException(404)
+    return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/zones/frame/{camera}")
+def zone_frame(camera: str, p: Principal = Depends(admin)):
+    """A current still of one camera for the alignment wizard (from go2rtc on localhost)."""
+    cam = next((x for x in _core.cams if x.name == camera), None)
+    if cam is None:
+        raise HTTPException(404, "unknown camera")
+    api = _core.cfg["go2rtc"].get("api", "http://127.0.0.1:1984").rstrip("/")
+    try:
+        r = _g2r.get(f"{api}/api/frame.jpeg", params={"src": cam.stream})
+    except httpx.HTTPError:
+        raise HTTPException(502, "video service unreachable")
+    if r.status_code != 200 or not r.content:
+        raise HTTPException(502, "no frame from the camera right now")
+    return Response(r.content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/events")
 def events(limit: int = 50, judge: str | None = None, p: Principal = Depends(reader)):
     rows = _core.store.recent(min(limit, 200), judge=judge, cameras=cameras_for(p))

@@ -201,6 +201,15 @@ class Telegram:
         self._wake.set()
         return "queued"
 
+    def enqueue_zone(self, zone_event_id: int, caption: str, image_path: str | None) -> str:
+        """Danger-zone alert: its own outbox kind ('zone') - never counted as a phone incident / phone alert limit."""
+        if not self.configured:
+            return "off"
+        self.store.outbox_add(zone_event_id, self.chat_ids, "zone", OUTBOX_ALERT,
+                              {"caption": caption, "photo": image_path or ""})
+        self._wake.set()
+        return "queued"
+
     def enqueue_end(self, event_id, camera, track_id, started_at, ended_at, active_use_s):
         if not self.configured:
             return
@@ -232,18 +241,19 @@ class Telegram:
     def send_row(self, row: dict) -> str:
         """Deliver one outbox row. -> 'sent' | 'retry' | 'failed'"""
         p = row["payload"]
-        if row["kind"] == "alert":
+        if row["kind"] in ("alert", "zone"):
             try:
-                photo = Path(p["photo"]).read_bytes()
+                photo = Path(p["photo"]).read_bytes() if p.get("photo") else None
             except OSError:
                 photo = None
+            kb = {"reply_markup": p["keyboard"]} if p.get("keyboard") else {}
             if photo:
                 res = self._call("sendPhoto", {"chat_id": row["chat_id"], "caption": p["caption"],
-                                               "parse_mode": "HTML", "reply_markup": p["keyboard"]},
+                                               "parse_mode": "HTML", **kb},
                                  files={"photo": ("event.jpg", photo, "image/jpeg")})
             else:
                 res = self._call("sendMessage", {"chat_id": row["chat_id"], "text": p["caption"],
-                                                 "parse_mode": "HTML", "reply_markup": p["keyboard"]})
+                                                 "parse_mode": "HTML", **kb})
         else:
             res = self._call("sendMessage", {"chat_id": row["chat_id"], "text": p["text"], "parse_mode": "HTML"})
         ok, result, status, retry_after, err, ambiguous = res
@@ -288,6 +298,7 @@ class Telegram:
         while True:
             try:
                 self.store.outbox_expire("alert", time.time() - self.alert_expire_s)
+                self.store.outbox_expire("zone", time.time() - self.alert_expire_s)
                 row = self.store.outbox_next(time.time())
                 if row is None:
                     self._wake.wait(0.5)

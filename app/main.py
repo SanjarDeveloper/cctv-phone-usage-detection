@@ -60,6 +60,9 @@ from app import server  # noqa: E402
 from app.posture.service import FrameRef, PostureService  # noqa: E402
 from app.posture.store import PostureStore  # noqa: E402
 from app.streamhealth import epoch_change, fps_in_window, stream_state  # noqa: E402
+from app.zones import alerts as zone_alerts  # noqa: E402
+from app.zones.monitor import ZoneMonitor  # noqa: E402
+from app.zones.store import ZoneStore  # noqa: E402
 
 log = logging.getLogger("phonewatch")
 # compact JSON diagnostics (stats, stream epochs, watchdog) in data/logs/diag.jsonl: the docker log rotates within an
@@ -181,6 +184,14 @@ class App:
         except Exception:
             log.exception("sleep_posture disabled: configuration or storage error")
         self.reid = self._make_reid()                # same-day anonymous re-identification: SHADOW, off by default
+        # danger zones (digital twin): alerts via their own outbox kind; a failure here never stops detection
+        self.zones = None
+        try:
+            zc = self.cfg.get("zones") or {}
+            self.zone_store = ZoneStore(st["db"], zc.get("image_dir", "data/zones"))
+            self.zones = ZoneMonitor(zc, self.zone_store.load())
+        except Exception:
+            log.exception("danger zones disabled: storage or configuration error")
         self.apply_live()
         # alert snapshots, DB writes and Telegram hand-off run here, never on the video thread
         self._jobs: queue.Queue = queue.Queue(maxsize=500)
@@ -204,6 +215,8 @@ class App:
                 self.posture.configure(self.cfg.get("sleep_posture", {}))
             except Exception as e:
                 log.error("sleep_posture settings rejected: %s", e)
+        if getattr(self, "zones", None) is not None:
+            self.zones.configure(self.cfg.get("zones") or {})
         reid = getattr(self, "reid", None)
         if reid is not None:                         # live identity switches (Settings); read by the next step()
             eng = (self.cfg.get("reid") or {}).get("engine") or {}
@@ -427,6 +440,7 @@ class App:
                 j = match_pose(box, pose_boxes)
                 kp[tid] = kpts[j] if j >= 0 else None
         rlabels = self._reid_frame(buf, fm, cam, judged, keys, kp, frame_ts, wall, mono) if self.reid else {}
+        zview = self._zone_frame(buf, fm, cam, judged, keys, kp, mono, wall) if self.zones is not None else {}
         dets = [PhoneDet(b, float(om.confidence), self._parent_id(om)) for om, b in phone_objs]
         ev = associate(judged, kp, dets, self.cfg["pose"]["kp_conf"], rules["max_wrist_dist_sw"])
         if self.posture is not None and self.posture.enabled:
@@ -480,7 +494,7 @@ class App:
                          "evidence": e.level if e else "too_small",
                          "vlm": fresh[0] if fresh else None,
                          "vlm_age": round(mono - fresh[1], 1) if fresh else None,
-                         "person": rlabels.get(tid)})
+                         "person": rlabels.get(tid), "zone": zview.get(tid)})
         used = [e.phone_box for e in ev.values() if e.level == NEAR]
         for om, b in phone_objs:
             self._style_phone(om, any(u == b or u == tuple(float(x) for x in b) for u in used))
@@ -504,12 +518,39 @@ class App:
         cam.epoch_reasons[why] = cam.epoch_reasons.get(why, 0) + 1
         log.info("%s: stream epoch %d (%s)", cam.name, cam.epoch, why)
         diag.info(json.dumps({"event": "stream_epoch", "camera": cam.name, "epoch": cam.epoch, "why": why}))
-        for layer in (self.posture, getattr(self, "reid", None)):
+        for layer in (self.posture, getattr(self, "reid", None), getattr(self, "zones", None)):
             if layer is not None:
                 try:
                     layer.camera_reset(cam.name)
                 except Exception:
                     self.counts["epoch_hook_errors"] = self.counts.get("epoch_hook_errors", 0) + 1
+
+    def _zone_frame(self, buf, fm, cam, judged, keys, kp, mono, wall) -> dict:
+        """Danger zones on the video thread: projection + dwell only; snapshot/DB/Telegram go to the event worker."""
+        try:
+            people = [(tid, keys[tid].gen, box, kp.get(tid)) for tid, box in judged.items()]
+            view, fire = self.zones.frame(cam.name, cam.epoch, mono, people, self.cfg["pose"]["kp_conf"])
+            if fire:
+                surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)
+                rgba = np.array(surf[::2, ::2], copy=True, order="C")          # half size: snapshot only
+                for f in fire:
+                    f["wall"] = wall - (mono - f["t"])
+                try:
+                    self._jobs.put_nowait(("zone", cam, rgba, fire))
+                except queue.Full:
+                    self.counts["event_queue_full"] += 1
+            return view
+        except Exception:
+            self.counts["zone_errors"] = self.counts.get("zone_errors", 0) + 1
+            if self.counts["zone_errors"] in (1, 100, 10000):
+                log.exception("danger-zone hook failed (%d) - detection unaffected", self.counts["zone_errors"])
+            return {}
+
+    def _zone_alert(self, cam, rgba, fire):
+        """Event worker: record every fired visit; snapshot + Telegram for non-duplicates (app/zones/alerts.py)."""
+        zone_alerts.handle(fire, cam.name, rgba, store=self.zone_store, twin=self.zones.twin, tg=self.tg,
+                           cfg=self.cfg.get("zones") or {}, telegram_on=self.cfg["alerting"].get("telegram_enabled", True),
+                           publish=server.hub.publish)
 
     def _posture_offer(self, buf, fm, cam, frame, judged, kp, ev, pose_ran):
         """Hand the pose observations to the posture worker (dict/array copies only; never blocks, never raises)."""
@@ -736,6 +777,10 @@ class App:
             j = self.cfg["judge"]
             self.samples.add(r.job.capture_wall, cam.name, r.job.key.tid, verdict, r.answer, r.ms,
                              j["prompt"], j["crop_margin"], j["crop_max"], r.jpeg, yolo_reason=r.job.hint)
+            return
+        if kind == "zone":
+            _, cam, rgba, fire = job
+            self._zone_alert(cam, rgba, fire)
             return
         if kind == "snapshot":
             _, cam, rgba, boxes = job
@@ -980,6 +1025,7 @@ class App:
             "telegram": {"ok": tg_ok, **tg, "ack_ms": self.lat["telegram_ack_ms"].summary()},
             # EXPERIMENTAL, never part of the overall status: its failure must not mark detection degraded
             "sleep_posture": (self.posture.health() if self.posture is not None else {"state": "unavailable"}),
+            "zones": (self.zones.health() if self.zones is not None else {"enabled": False}),
             # EXPERIMENTAL, never part of the overall status
             "reid": ({**self.reid.health(), "hook_errors": self.counts.get("reid_errors", 0),
                       "copy_ms": self.lat["reid_copy_ms"].summary()} if self.reid else {"enabled": False}),

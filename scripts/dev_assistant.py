@@ -138,6 +138,8 @@ def reid_demo():
             now = _t.time()
             for cam, lst in people.items():
                 labels, _ = rt.frame(cam, "demo", 0, now, now, [(tid, 1, box, None) for tid, _, box in lst])
+                zmon = getattr(server._core, "zones", None)
+                zview = zmon.frame(cam, 0, now, [(tid, 1, box, None) for tid, _, box in lst])[0] if zmon else {}
                 if i % 10 == 0:
                     for tid, who, _ in lst:
                         key = next(k for k, tr in rt.engine.tracklets.items() if tr.camera == cam and k.endswith(f"|{tid}|1") and not tr.closed)
@@ -151,7 +153,7 @@ def reid_demo():
                                     "tracks": [{"id": tid, "state": "idle", "ep": None, "credit": 0.0, "use": 0.0,
                                                 "box": [box[0] / W, box[1] / H, box[2] / W, box[3] / H],
                                                 "evidence": "none", "vlm": None, "vlm_age": None,
-                                                "person": labels.get(tid)} for tid, _, box in lst]})
+                                                "person": labels.get(tid), "zone": zview.get(tid)} for tid, _, box in lst]})
             if i % 5 == 0:
                 rt.engine.step(now)
             i += 1
@@ -171,6 +173,21 @@ def main():
     data = Path(tempfile.gettempdir()) / "numenor_assistant_dev"
     data.mkdir(parents=True, exist_ok=True)
     server._core = Core(data)
+    # danger zones (synthetic): a demo room, a zone, and an approximate alignment for both demo cameras
+    from app.zones.model import Alignment, Twin, Zone
+    from app.zones.monitor import ZoneMonitor
+    from app.zones.store import ZoneStore
+    core = server._core
+    core.W, core.H = 2304, 1296
+    for f in data.glob("zones_demo.db*"):
+        f.unlink()
+    core.zone_store = ZoneStore(str(data / "zones_demo.db"), str(data / "zones"))
+    img = [[0, 1296], [2304, 1296], [1900, 300], [400, 300]]
+    demo = Twin(width_m=12, depth_m=8, zones=[Zone("zdemo", "Press area", [[5, 5], [8, 5], [8, 7.5], [5, 7.5]])])
+    demo.alignments = {"office1": Alignment("office1", img, [[0, 8], [12, 8], [10, 0], [2, 0]]).fit(),
+                       "office2": Alignment("office2", img, [[12, 0], [0, 0], [2, 8], [10, 8]]).fit()}
+    core.zone_store.save(demo.to_dict(), 0, "demo")
+    core.zones = ZoneMonitor({"dwell_s": 2}, core.zone_store.load())
     if a.reid_demo:
         server._core.reid = reid_demo()
     server._auth = Auth(str(data / "auth.db"))

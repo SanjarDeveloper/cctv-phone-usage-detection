@@ -10,7 +10,13 @@ let layout = pref('layout', 'auto'), overlay = pref('overlay', '1') === '1', pan
 // overlay layers, each switchable (per browser): phone use, sleep posture, anonymous IDs (superadmin data only),
 // danger zone (placeholder - the feature is not built yet)
 const LAYERS = [['phone', 'Phone', 'phone'], ['sleep', 'Sleep', 'eye-off'], ['ids', 'IDs', 'person'], ['danger', 'Danger zone', 'warn']];
-const layers = Object.fromEntries(LAYERS.map(([k]) => [k, k !== 'danger' && pref('ov.' + k, '1') === '1']));
+const layers = Object.fromEntries(LAYERS.map(([k]) => [k, pref('ov.' + k, '1') === '1']));
+let zoneTwin = null;                  // danger zones + camera alignments (for drawing zones on the camera views)
+async function loadZones() { try { zoneTwin = (await api('/api/zones')).twin; } catch { zoneTwin = null; } }
+function projectInv(Hinv, [x, y]) {
+  const [a, b, c] = Hinv; const w = c[0] * x + c[1] * y + c[2];
+  return [(a[0] * x + a[1] * y + a[2]) / w, (b[0] * x + b[1] * y + b[2]) / w];
+}
 
 // ------------------------------------------------------------------ WebRTC player (signaling via our authenticated API)
 class Player {
@@ -179,9 +185,7 @@ export async function mount(el) {
           </div>
           <button class="btn sm" id="ov-toggle" aria-pressed="${overlay}" title="Show or hide all overlays">${icon('layers', 'sm')}Overlays</button>
           <div class="seg" role="group" aria-label="Overlay layers">
-            ${LAYERS.map(([k, l, ic]) => k === 'danger'
-              ? `<button data-layer="danger" aria-pressed="false" disabled title="Danger zones - coming soon">${icon(ic, 'sm')}${l} <span class="faint" style="font-size:11px">soon</span></button>`
-              : `<button data-layer="${k}" aria-pressed="${layers[k]}" title="Show ${l.toLowerCase()} overlay">${icon(ic, 'sm')}${l}</button>`).join('')}
+            ${LAYERS.map(([k, l, ic]) => `<button data-layer="${k}" aria-pressed="${layers[k]}" title="Show ${l.toLowerCase()} overlay">${icon(ic, 'sm')}${l}</button>`).join('')}
           </div>
           <div style="flex:1"></div>
           <span class="faint" id="cam-count" style="font-size:12px"></span>
@@ -218,7 +222,7 @@ export async function mount(el) {
     $$('[data-layout]', el).forEach(x => x.setAttribute('aria-pressed', String(x === b))); applyLayout();
   }));
   $$('[data-layer]', el).forEach(b => b.addEventListener('click', () => {
-    const k = b.dataset.layer; if (k === 'danger') return;
+    const k = b.dataset.layer;
     layers[k] = !layers[k]; setPref('ov.' + k, layers[k] ? '1' : '0'); b.setAttribute('aria-pressed', String(layers[k]));
   }));
   $('#ov-toggle', el).addEventListener('click', e => {
@@ -245,8 +249,8 @@ export async function mount(el) {
 
   unsub.push(live.on(onMsg), health.on(onHealth));
   timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000), setInterval(loadPosture, 15000),
-              setInterval(loadIdentities, 5000));
-  loadPosture(); loadIdentities();
+              setInterval(loadIdentities, 5000), setInterval(loadZones, 30000));
+  loadPosture(); loadIdentities(); loadZones();
   document.addEventListener('keydown', onKey);
   loadRecent();
 }
@@ -455,6 +459,20 @@ function renderOverlays() {
     const map = b => [ox + b[0] * vw * s, oy + b[1] * vh * s, (b[2] - b[0]) * vw * s, (b[3] - b[1]) * vh * s];
     g.textBaseline = 'middle';
     const small = box.width < 480;
+    // danger zones (floor polygons projected into this camera through its alignment)
+    const al = layers.danger && zoneTwin && (zoneTwin.alignments || {})[c.name];
+    if (al && al.Hinv) for (const z of zoneTwin.zones) {
+      if (!z.enabled) continue;
+      const pts = z.polygon.map(p => projectInv(al.Hinv, p)).map(([x, y]) => [ox + x / 2304 * vw * s, oy + y / 1296 * vh * s]);
+      g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
+      g.fillStyle = 'rgba(255,77,79,.14)'; g.fill(); g.strokeStyle = 'rgba(255,77,79,.9)'; g.lineWidth = 2; g.stroke();
+      label(g, z.name, pts[0][0], pts[0][1], 'rgba(255,77,79,.9)', '#fff', box.width);
+    }
+    if (layers.danger) for (const p of tracks) if (p.zone && p.zone.zones && p.zone.zones.length) {
+      const [X, Y, W, H] = map(p.box);
+      g.save(); g.lineWidth = 4; g.strokeStyle = '#ff2d2d'; g.strokeRect(X - 3, Y - 3, W + 6, H + 6); g.restore();
+      label(g, `IN DANGER ZONE · ${p.zone.zones.join(', ')}`, X, Y + H + 32, '#ff2d2d', '#fff', box.width);
+    }
     // people: idle = white outline (always visible), checking = dashed amber, confirmed = solid red
     for (const p of [...tracks].sort((a, b) => (a.state === 'idle') - (b.state === 'idle')).reverse()) {
       const [X, Y, W, H] = map(p.box);

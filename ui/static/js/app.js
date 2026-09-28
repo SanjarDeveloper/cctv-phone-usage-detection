@@ -37,6 +37,7 @@ export function summarize(h) {
 const ROUTES = {
   live: {title: 'Live', load: () => import('./live.js')},
   incidents: {title: 'Incidents', load: () => import('./incidents.js')},
+  twin: {title: 'Digital twin', load: () => import('./twin.js')},
   assistant: {title: 'Assistant', load: () => import('./assistant.js')},
   system: {title: 'System', load: () => import('./system.js')},
   settings: {title: 'Settings', load: () => import('./settings.js')},
