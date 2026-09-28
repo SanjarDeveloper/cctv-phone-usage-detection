@@ -21,14 +21,14 @@ def view(base, noise=0.35, seed=None):
 
 
 def eng(**kw):
-    return ReidEngine(ReidConfig(**kw), geometry_ok=lambda cam: True)
+    return ReidEngine(ReidConfig(**{"sync_measured": True, **kw}), geometry_ok=lambda cam: True)
 
 
 def walk(e, cam, tracker_id, xy_fn, t0, secs, fps=10, session="s1", gen=1, offset=0.0, box=(100, 100, 200, 400)):
     tid = None
     for i in range(int(secs * fps)):
         t = t0 + i / fps
-        tid = e.observe(cam, session, tracker_id, gen, t + offset, box, floor_xy=xy_fn(t), now_wall=t + offset)
+        tid = e.observe(cam, session, 0, tracker_id, gen, t + offset, box, floor_xy=xy_fn(t), now_wall=t + offset)
         if i % fps == 0:
             e.step(t)
     return tid
@@ -94,7 +94,7 @@ def test_same_person_across_two_cameras_gets_one_identity():
     b = walk(e, "office2", 3, lambda t: (path(t)[0] + 0.1, path(t)[1] - 0.1), T0, 4)
     e.step(T0 + 4)
     la, lb = e.label_of(a), e.label_of(b)
-    assert la["pid"] == lb["pid"] and lb["state"] == "system" and la["shared"]
+    assert la["pid"] == lb["pid"] and lb["state"] == "confirmed" and la["state"] == "confirmed" and la["shared"]
     assert e.stats["overlap_links"] == 1
 
 
@@ -104,8 +104,8 @@ def test_interleaved_observations_link_after_confirmation():
     ta = tb = None
     for i in range(40):
         t = T0 + i / 10
-        ta = e.observe("office1", "s1", 1, 1, t, (0, 0, 1, 1), path(t), now_wall=t)
-        tb = e.observe("office2", "s1", 9, 1, t + 0.03, (0, 0, 1, 1), path(t), now_wall=t + 0.03)
+        ta = e.observe("office1", "s1", 0, 1, 1, t, (0, 0, 1, 1), path(t), now_wall=t)
+        tb = e.observe("office2", "s1", 0, 9, 1, t + 0.03, (0, 0, 1, 1), path(t), now_wall=t + 0.03)
         if i % 5 == 0:
             e.step(t)
     e.step(T0 + 4)
@@ -118,7 +118,7 @@ def _interleave(e, specs, secs=4.0, fps=10):
     for i in range(int(secs * fps)):
         t = T0 + i / fps
         for cam, k, fn in specs:
-            ids[(cam, k)] = e.observe(cam, "s1", k, 1, t, (0, 0, 1, 1), fn(t), now_wall=t)
+            ids[(cam, k)] = e.observe(cam, "s1", 0, k, 1, t, (0, 0, 1, 1), fn(t), now_wall=t)
         if i % 5 == 0:
             e.step(t)
     e.step(T0 + secs)
@@ -148,8 +148,8 @@ def test_appearance_contradiction_blocks_geometric_link():
     ids = {}
     for i in range(50):
         t = T0 + i / 10
-        ids["a"] = e.observe("office1", "s1", 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
-        ids["b"] = e.observe("office2", "s1", 5, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
+        ids["a"] = e.observe("office1", "s1", 0, 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
+        ids["b"] = e.observe("office2", "s1", 0, 5, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
         if i == 12:                                   # both appearances known BEFORE geometry can confirm
             feed(e, ids["a"], person_vec(1), t=t)
             feed(e, ids["b"], person_vec(2), t=t, seed0=40)
@@ -160,7 +160,7 @@ def test_appearance_contradiction_blocks_geometric_link():
     assert e.stats["contradictions"] >= 1 and e.label_of(ids["b"])["possible"]
 
 def test_no_geometry_means_no_automatic_overlap_link():
-    e = ReidEngine(ReidConfig(), geometry_ok=lambda cam: cam != "office2")   # office2 moved / uncalibrated
+    e = ReidEngine(ReidConfig(sync_measured=True), geometry_ok=lambda cam: cam != "office2")   # office2 moved / uncalibrated
     p = line(1, 1, 0.5, 0, T0)
     ids = _interleave(e, [("office1", 1, p), ("office2", 5, p)])
     assert e.label_of(ids[("office1", 1)])["pid"] != e.label_of(ids[("office2", 5)])["pid"]
@@ -172,8 +172,8 @@ def test_clock_offset_is_applied_before_pairing():
     ids = {}
     for i in range(40):
         t = T0 + i / 10
-        ids["a"] = e.observe("office1", "s1", 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
-        ids["b"] = e.observe("office2", "s1", 5, 1, t + 0.8, (0, 0, 1, 1), p(t), now_wall=t + 0.8)
+        ids["a"] = e.observe("office1", "s1", 0, 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
+        ids["b"] = e.observe("office2", "s1", 0, 5, 1, t + 0.8, (0, 0, 1, 1), p(t), now_wall=t + 0.8)
         if i % 5 == 0:
             e.step(t)
     e.step(T0 + 5)
@@ -182,8 +182,8 @@ def test_clock_offset_is_applied_before_pairing():
     e2 = eng()
     for i in range(40):
         t = T0 + i / 10
-        a = e2.observe("office1", "s1", 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
-        b = e2.observe("office2", "s1", 5, 1, t + 0.8, (0, 0, 1, 1), p(t), now_wall=t + 0.8)
+        a = e2.observe("office1", "s1", 0, 1, 1, t, (0, 0, 1, 1), p(t), now_wall=t)
+        b = e2.observe("office2", "s1", 0, 5, 1, t + 0.8, (0, 0, 1, 1), p(t), now_wall=t + 0.8)
         if i % 5 == 0:
             e2.step(t)
     e2.step(T0 + 5)
@@ -192,9 +192,9 @@ def test_clock_offset_is_applied_before_pairing():
 
 def test_stale_observations_and_clock_jumps():
     e = eng()
-    assert e.observe("office1", "s1", 1, 1, T0, (0, 0, 1, 1), (1, 1), now_wall=T0 + 5) is None
-    e.observe("office1", "s1", 1, 1, T0, (0, 0, 1, 1), (1, 1), now_wall=T0)
-    e.observe("office1", "s1", 1, 1, T0 - 10, (0, 0, 1, 1), (1, 1), now_wall=T0 - 10)
+    assert e.observe("office1", "s1", 0, 1, 1, T0, (0, 0, 1, 1), (1, 1), now_wall=T0 + 5) is None
+    e.observe("office1", "s1", 0, 1, 1, T0, (0, 0, 1, 1), (1, 1), now_wall=T0)
+    e.observe("office1", "s1", 0, 1, 1, T0 - 10, (0, 0, 1, 1), (1, 1), now_wall=T0 - 10)
     assert e.stats["stale_obs"] == 1 and e.stats["clock_jumps"] == 1
 
 
@@ -227,9 +227,9 @@ def test_duplicate_detection_is_not_a_new_identity():
     e = eng()
     for i in range(20):
         t = T0 + i / 10
-        e.observe("office1", "s1", 1, 1, t, (100, 100, 200, 400), None, now_wall=t)
+        e.observe("office1", "s1", 0, 1, 1, t, (100, 100, 200, 400), None, now_wall=t)
         if i >= 5:
-            e.observe("office1", "s1", 2, 1, t, (102, 101, 201, 402), None, now_wall=t)
+            e.observe("office1", "s1", 0, 2, 1, t, (102, 101, 201, 402), None, now_wall=t)
         e.step(t)
     e.step(T0 + 2.5)
     assert e.stats["duplicates"] >= 1 and len(e.identities) == 1
@@ -303,7 +303,7 @@ def test_confirm_then_split_is_reversible_and_audited():
     a, b = _leave_and_return(e, person_vec(1), person_vec(1), 60)
     pe = next(x for x in e.edges if x.tracklet == b and x.state == "possible")
     e.confirm(pe.id, actor="root")
-    assert e.label_of(b)["pid"] == e.label_of(a)["pid"] and e.label_of(b)["state"] == "human_confirmed"
+    assert e.label_of(b)["pid"] == e.label_of(a)["pid"] and e.label_of(b)["state"] == "manually_corrected"
     assert pe.superseded and not e.label_of(b)["possible"]            # the review item is resolved
     e.split(b, actor="root")
     assert e.label_of(b)["pid"] != e.label_of(a)["pid"]
@@ -339,7 +339,7 @@ def test_midnight_starts_a_new_namespace_without_linking():
     days = sorted({t.day for t in e.tracklets.values()})
     assert days == ["2026-09-25", "2026-09-26"]
     labels = {t.day: e.identities[t.identity].label for t in e.tracklets.values() if t.identity}
-    assert labels.get("2026-09-26") == "P001"                          # new daily label space
+    assert labels.get("2026-09-26") == "P-0001"                          # new daily label space
     today = [t for t in e.tracklets.values() if t.day == "2026-09-26"][0]
     ident_old = next(i for i in e.identities.values() if i.day == "2026-09-25")
     assert e.contradiction(today, ident_old) == "different_day"

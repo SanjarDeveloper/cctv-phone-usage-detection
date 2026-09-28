@@ -462,7 +462,8 @@ class App:
                                                (time.perf_counter() - t0) * 1000)
         except Exception:
             self.counts["posture_hook_errors"] = self.counts.get("posture_hook_errors", 0) + 1
-    # ------------------------------------------------------------------ re-identification (SHADOW, docs/REID.md)
+
+    # ------------------------------------------------------------------ global identity (SHADOW / dashboard, docs/REID.md)
     def _make_reid(self):
         r = self.cfg.get("reid") or {}
         if not r.get("enabled"):
@@ -473,10 +474,13 @@ class App:
             from app.reid.store import ReidStore
             store = ReidStore(r.get("db", "data/reid.db"), model=r.get("model", "osnet_x0_25_msmt17"),
                               gallery_grace_h=float(r.get("gallery_grace_h", 2)), keep_days=int(r.get("keep_days", 30)))
+            store.encoder_sha = str(r.get("model_sha256", ""))
             embed = HttpEmbedder(r.get("url", "http://127.0.0.1:8768/embed"), r.get("key_file"))
             rt = ReidRuntime(r, self.W, self.H, embed=embed, store=store)
             self.counts["reid_errors"] = 0
-            log.info("re-identification ENABLED (shadow mode): %s", rt.health().get("calibration"))
+            self.lat["reid_copy_ms"] = Lat()
+            log.info("global identity ENABLED (%s): calibration %s", "dashboard" if rt.dashboard else "shadow",
+                     rt.health().get("calibration"))
             return rt
         except Exception:
             log.exception("re-identification could not start - continuing without it")
@@ -486,20 +490,22 @@ class App:
         """Never raises: re-identification is shadow-only and must not affect detection."""
         try:
             people = [(tid, keys[tid].gen, box, kp.get(tid)) for tid, box in judged.items()]
-            labels, want = self.reid.frame(cam.name, self.mgr.session, frame_ts or wall, wall, people,
+            labels, want = self.reid.frame(cam.name, self.mgr.session, cam.epoch, frame_ts or wall, wall, people,
                                            self.cfg["pose"]["kp_conf"])
             if want or self.reid.wants_movement_check(cam.name, mono):
                 surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)      # RGBA view, no copy
-                for tid, key, q in want:
+                for tid, key, q in want[:4]:                                  # bounded copies per frame
                     x1, y1, x2, y2 = (int(v) for v in judged[tid])
                     X1, Y1, X2, Y2 = max(0, x1), max(0, y1), min(self.W, x2), min(self.H, y2)
                     if X2 - X1 >= 16 and Y2 - Y1 >= 32:
                         # an OWNED copy: the buffer is released when the probe returns
+                        t0 = time.perf_counter()
                         self.reid.offer(key, cam.name, frame_ts or wall, np.array(surf[Y1:Y2, X1:X2], copy=True), q)
+                        self.lat["reid_copy_ms"].add((time.perf_counter() - t0) * 1000)
                 if cam.name in self.reid.health_by_cam and self.reid._last_move_check.get(cam.name) == mono:
                     small = np.array(surf[::12, ::12, 1], copy=True)          # green channel, 192 x 108
                     threading.Thread(target=self.reid.check_movement, args=(cam.name, small), daemon=True).start()
-            return {tid: v for tid, v in labels.items() if v}
+            return {tid: v for tid, v in labels.items() if v} if self.reid.dashboard else {}
         except Exception:
             self.counts["reid_errors"] = self.counts.get("reid_errors", 0) + 1
             if self.counts["reid_errors"] in (1, 100, 10000):
@@ -889,7 +895,9 @@ class App:
             "telegram": {"ok": tg_ok, **tg, "ack_ms": self.lat["telegram_ack_ms"].summary()},
             # EXPERIMENTAL, never part of the overall status: its failure must not mark detection degraded
             "sleep_posture": (self.posture.health() if self.posture is not None else {"state": "unavailable"}),
-            "reid": self.reid.health() if self.reid else {"enabled": False},
+            # EXPERIMENTAL, never part of the overall status
+            "reid": ({**self.reid.health(), "hook_errors": self.counts.get("reid_errors", 0),
+                      "copy_ms": self.lat["reid_copy_ms"].summary()} if self.reid else {"enabled": False}),
             # kept for older clients
             "cameras": cams,
             "judge": {"mode": self.judge_mode, "active": ver_state},
@@ -906,7 +914,11 @@ class App:
                     "decide_ms": self.lat["decide_ms"].summary(), "posture_hook_errors": self.counts.get("posture_hook_errors", 0),
                     "posture": ({k: v for k, v in self.posture.health().items()
                                  if k in ("state", "counts", "stale_drop_rate", "process_ms_p50", "process_ms_max")}
-                                if self.posture is not None else None)}
+                                if self.posture is not None else None),
+                    "reid": ({k: v for k, v in self.reid.health().items() if k in ("state", "queue", "done", "dropped_full",
+                               "dropped_stale", "queue_age_ms_p95", "embed_ms_p50", "tracklets_active", "identities", "possible",
+                               "appearance_links", "errors")} if self.reid else None),
+                    "reid_copy_ms": self.lat["reid_copy_ms"].summary() if "reid_copy_ms" in self.lat else None}
             log.info("pipeline.stats %s", __import__("json").dumps(line, sort_keys=True, default=str))
         except Exception:
             log.exception("stats line failed")

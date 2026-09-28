@@ -4,6 +4,8 @@
   OnnxEmbedder   onnxruntime CPU session - used INSIDE reid-service (and by benchmarks), never in the probe.
 Wire format (no pickle): request body = float32 array N x 3 x 256 x 128 (C order), header X-Shape "N,3,256,128";
 response body = float32 N x D, header X-Shape "N,D". Embeddings are L2-normalised by the service.
+Evaluation mode: when the service runs a SECONDARY model, its N x D2 embeddings follow in the same body (header
+X-Secondary-Shape) and are exposed as `last_secondary` - used only by the encoder comparison (worker.ModelEval).
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ class HttpEmbedder:
             raise ValueError("the re-identification service must be local")
         self.url, self.timeout = url, timeout
         self.key = open(key_file).read().strip() if key_file else ""
+        self.last_secondary = None
 
     def __call__(self, batch: np.ndarray) -> np.ndarray:
         import urllib.request
@@ -39,4 +42,12 @@ class HttpEmbedder:
                                               "Content-Type": "application/octet-stream"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             n, d = (int(x) for x in r.headers["X-Shape"].split(","))
-            return np.frombuffer(r.read(), np.float32).reshape(n, d)
+            sec = r.headers.get("X-Secondary-Shape")
+            raw = np.frombuffer(r.read(), np.float32)
+        prim = raw[:n * d].reshape(n, d)
+        if sec:
+            n2, d2 = (int(x) for x in sec.split(","))
+            self.last_secondary = raw[n * d:n * d + n2 * d2].reshape(n2, d2)
+        else:
+            self.last_secondary = None
+        return prim

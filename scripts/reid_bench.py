@@ -21,6 +21,8 @@ import numpy as np
 MODELS = {
     "osnet_x0_25_msmt17": ("osnet", "osnet_x0_25",
                            "osnet_x0_25_msmt17_combineall_256x128_amsgrad_ep150_stp60_lr0.0015_b64_fb10_softmax_labelsmooth_flip_jitter.pth"),
+    "osnet_x0_5_msmt17": ("osnet", "osnet_x0_5",
+                          "osnet_x0_5_msmt17_combineall_256x128_amsgrad_ep150_stp60_lr0.0015_b64_fb10_softmax_labelsmooth_flip_jitter.pth"),
     "osnet_ain_x1_0_msmt17": ("osnet_ain", "osnet_ain_x1_0",
                               "osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth"),
 }
@@ -38,6 +40,11 @@ def build(root, mod, fn, wpath):
     m = getattr(load_module(root, mod), fn)(num_classes=1000, pretrained=False, loss="softmax")
     sd = torch.load(wpath, map_location="cpu", weights_only=False)
     sd = sd.get("state_dict", sd)
+    cls = next((v for k, v in sd.items() if k.endswith("classifier.weight")), None)
+    # an ImageNet-only backbone has a 1000-way classifier; a person-ReID checkpoint has one row per training identity
+    build.classes = None if cls is None else int(cls.shape[0])
+    if build.classes == 1000:
+        raise SystemExit(f"{wpath.name}: 1000-class classifier = ImageNet backbone weights, not a person-ReID checkpoint")
     sd = {k.replace("module.", "", 1): v for k, v in sd.items() if not k.startswith(("classifier", "module.classifier"))}
     missing, unexpected = m.load_state_dict(sd, strict=False)
     bad = [k for k in missing if not k.startswith("classifier")]
@@ -74,6 +81,8 @@ def main():
         n = lambda v: v / np.linalg.norm(v, axis=1, keepdims=True)   # noqa: E731
         print(json.dumps({"model": key, "weights_sha256": hashlib.sha256(wpath.read_bytes()).hexdigest(),
                           "onnx_sha256": hashlib.sha256(onnx_path.read_bytes()).hexdigest(), "dim": int(got.shape[1]),
+                          "train_identities": build.classes, "input": "RGB 256x128, /255, ImageNet mean/std, NCHW",
+                          "output": "L2-normalise after the model (service does it)",
                           "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
                           "parity_max_abs_diff": float(np.abs(n(ref) - n(got)).max())}))
         for th in [int(t) for t in a.threads.split(",")]:

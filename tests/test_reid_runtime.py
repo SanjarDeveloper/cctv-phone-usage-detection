@@ -36,13 +36,18 @@ def test_queue_is_fair_across_cameras_and_respects_the_budget():
 
 
 def test_sampler_is_sparse():
-    s = Sampler(first_after_s=1.0, refresh_s=4.0)
+    s = Sampler(first_after_s=1.0, new_rate_s=1.0, established_s=4.0, new_window_s=10.0)
     assert not s.wants("t", 0.5, 0.0, 0.5, "full")                  # too young
     assert s.wants("t", 1.2, 0.0, 0.5, "full")                      # first stable crop
     assert not s.wants("t", 1.3, 0.0, 0.52, "full")                 # same quality, soon after
-    assert s.wants("t", 1.4, 0.0, 0.8, "full")                      # clearly better
-    assert s.wants("t", 1.5, 0.0, 0.4, "upper")                     # new posture / view
-    assert sum(s.wants("t", 1.6 + i * 0.1, 0.0, 0.5, "full") for i in range(30)) == 0
+    assert s.wants("t", 1.8, 0.0, 0.8, "full")                      # clearly better (>= 0.5 s later)
+    assert s.wants("t", 2.4, 0.0, 0.4, "upper")                     # new posture / view
+    # new tracklet: ~1 per second; nothing in between
+    n = sum(s.wants("t", 2.5 + i * 0.1, 0.0, 0.5, "full") for i in range(70))    # 2.5 .. 9.4 s
+    assert 6 <= n <= 8
+    # established + settled: every 4 s
+    m = sum(s.wants("t", 20 + i * 0.1, 0.0, 0.5, "full", settled=True) for i in range(200))   # 20 s
+    assert 4 <= m <= 6
 
 
 def test_worker_failure_opens_the_breaker_and_never_raises():
@@ -63,7 +68,7 @@ def test_store_restore_same_day_without_collisions(tmp_path):
     e = ReidEngine(ReidConfig(), store=st)
     t0 = time.time() - 100
     for i in range(30):
-        tid = e.observe("office1", "s1", 4, 1, t0 + i / 10, (0, 0, 1, 1), None, now_wall=t0 + i / 10)
+        tid = e.observe("office1", "s1", 0, 4, 1, t0 + i / 10, (0, 0, 1, 1), None, now_wall=t0 + i / 10)
         if i % 10 == 0:
             e.step(t0 + i / 10)
     e.add_embedding(tid, np.ones(512), 0.9, "full", t0 + 1)
@@ -75,9 +80,9 @@ def test_store_restore_same_day_without_collisions(tmp_path):
     # the new process (session s2) starts P002, never re-uses P001 or the old tracklet id
     for i in range(30):
         t = time.time() + i / 10
-        new = e2.observe("office1", "s2", 4, 1, t, (0, 0, 1, 1), None, now_wall=t)
+        new = e2.observe("office1", "s2", 0, 4, 1, t, (0, 0, 1, 1), None, now_wall=t)
         e2.step(t)
-    assert new != tid and e2.label_of(new)["pid"] == "P002"
+    assert new != tid and e2.label_of(new)["pid"] == "P-0002"
 
 
 def test_gallery_expires_after_the_day_plus_grace(tmp_path):
@@ -85,7 +90,7 @@ def test_gallery_expires_after_the_day_plus_grace(tmp_path):
     e = ReidEngine(ReidConfig(), store=st)
     t0 = time.time()
     for i in range(20):
-        tid = e.observe("office1", "s1", 1, 1, t0 + i / 10, (0, 0, 1, 1), None, now_wall=t0 + i / 10)
+        tid = e.observe("office1", "s1", 0, 1, 1, t0 + i / 10, (0, 0, 1, 1), None, now_wall=t0 + i / 10)
     e.add_embedding(tid, np.ones(512), 0.9, "full", t0)
     st.sync(e)
     assert st.purge(t0)["gallery"] == 0
@@ -99,19 +104,19 @@ def test_runtime_frame_is_cheap_and_needs_no_embedder(tmp_path):
                                    "holdout_img": [[1152, 648], [576, 324]], "holdout_floor": [[5, 3], [2.5, 1.5]]}}}
     f = tmp_path / "reid_calibration.json"
     f.write_text(json.dumps(cal))
-    rt = ReidRuntime({"calibration_file": str(f)}, 2304, 1296, embed=None, store=None)
+    rt = ReidRuntime({"calibration_file": str(f), "engine": {"sync_measured": True}}, 2304, 1296, embed=None, store=None)
     assert rt.geometry_ok("office1") and not rt.geometry_ok("office2")
     kps = np.zeros((17, 3)); kps[:, 2] = 0.9; kps[15:17, :2] = [[500, 900], [520, 902]]
     t0 = time.time()
     t_start = time.perf_counter()
     for i in range(50):
-        labels, want = rt.frame("office1", "s1", t0 + i / 10, t0 + i / 10, [(3, 1, (450, 300, 560, 910), kps)])
+        labels, want = rt.frame("office1", "s1", 0, t0 + i / 10, t0 + i / 10, [(3, 1, (450, 300, 560, 910), kps)])
         if i % 10 == 0:
             rt.engine.step(t0 + i / 10)
     per_frame_ms = (time.perf_counter() - t_start) * 1000 / 50
     rt.engine.step(t0 + 5)
-    labels, want = rt.frame("office1", "s1", t0 + 5, t0 + 5, [(3, 1, (450, 300, 560, 910), kps)])
-    assert labels[3]["pid"] == "P001" and want == []                  # no embedder -> never asks for crops
+    labels, want = rt.frame("office1", "s1", 0, t0 + 5, t0 + 5, [(3, 1, (450, 300, 560, 910), kps)])
+    assert labels[3]["pid"] == "P-0001" and want == []                  # no embedder -> never asks for crops
     tr = next(iter(rt.engine.tracklets.values()))
     assert tr.floor and abs(tr.floor[-1][1][0] - 2.21) < 0.05          # ankle point projected
     assert per_frame_ms < 5
@@ -137,8 +142,8 @@ def test_review_api_is_admin_only_and_never_returns_embeddings():
     rt = ReidRuntime({}, 2304, 1296)
     t0 = time.time()
     for i in range(30):
-        rt.frame("office1", "s1", t0 + i / 10, t0 + i / 10, [(1, 1, (0, 0, 100, 300), None)])
-        rt.frame("office2", "s1", t0 + i / 10, t0 + i / 10, [(2, 1, (0, 0, 100, 300), None)])
+        rt.frame("office1", "s1", 0, t0 + i / 10, t0 + i / 10, [(1, 1, (0, 0, 100, 300), None)])
+        rt.frame("office2", "s1", 0, t0 + i / 10, t0 + i / 10, [(2, 1, (0, 0, 100, 300), None)])
     rt.engine.step(t0 + 3)
     app = FastAPI()
     app.include_router(build_router(viewer=viewer, admin=admin, get_runtime=lambda: rt))
@@ -156,12 +161,12 @@ def test_review_api_is_admin_only_and_never_returns_embeddings():
 def test_eval_scorer_counts_false_merges_and_missed(tmp_path):
     import subprocess
     import sys
-    review = {"tracklets": [{"tid": "a", "identity": "P001", "first_t": 0, "last_t": 10},
-                            {"tid": "b", "identity": "P001", "first_t": 2, "last_t": 9},      # V1 across cameras: correct
-                            {"tid": "c", "identity": "P001", "first_t": 50, "last_t": 60},    # V2 merged in: FALSE MERGE
-                            {"tid": "d", "identity": "P004", "first_t": 200, "last_t": 210}], # V1 again: missed
-              "edges": [{"tracklet": "d", "label": "P001", "state": "possible", "superseded": False, "kind": "reappear", "t": 205},
-                        {"tracklet": "b", "label": "P001", "state": "system", "superseded": False, "kind": "overlap", "t": 4}]}
+    review = {"tracklets": [{"tid": "a", "identity": "P-0001", "first_t": 0, "last_t": 10},
+                            {"tid": "b", "identity": "P-0001", "first_t": 2, "last_t": 9},      # V1 across cameras: correct
+                            {"tid": "c", "identity": "P-0001", "first_t": 50, "last_t": 60},    # V2 merged in: FALSE MERGE
+                            {"tid": "d", "identity": "P-0004", "first_t": 200, "last_t": 210}], # V1 again: missed
+              "edges": [{"tracklet": "d", "label": "P-0001", "state": "possible", "superseded": False, "kind": "reappear", "t": 205},
+                        {"tracklet": "b", "label": "P-0001", "state": "system", "superseded": False, "kind": "overlap", "t": 4}]}
     truth = {"people": 2, "duration_min": 4, "tracklets": {"a": {"person": "V1", "posture": "walking"},
              "b": {"person": "V1", "posture": "walking"}, "c": {"person": "V2", "posture": "seated"},
              "d": {"person": "V1", "posture": "walking"}}}

@@ -32,20 +32,25 @@ COOKIE = "nm_session"
 
 
 class Hub:
-    """Thread-safe fan-out: publish() may be called from any thread."""
+    """Thread-safe fan-out: publish() may be called from any thread. A client may carry a camera allow-list:
+    messages about other cameras never reach it."""
 
     def __init__(self):
         self.loop: asyncio.AbstractEventLoop | None = None
         self.clients: set[asyncio.Queue] = set()
+        self.allowed: dict = {}         # queue -> set of cameras (absent = all)
 
     def publish(self, msg: dict):
         if self.loop is None or not self.clients:
             return
         data = json.dumps(msg)
-        self.loop.call_soon_threadsafe(self._fanout, data)
+        self.loop.call_soon_threadsafe(self._fanout, data, msg.get("camera"))
 
-    def _fanout(self, data):
+    def _fanout(self, data, camera=None):
         for q in list(self.clients):
+            a = self.allowed.get(q)
+            if camera is not None and a is not None and camera not in a:
+                continue
             if q.qsize() > 50:          # slow client: drop, don't grow memory
                 continue
             q.put_nowait(data)
@@ -155,6 +160,25 @@ def admin(req: Request) -> Principal:
     if req.method not in ("GET", "HEAD"):
         _csrf(req, p.session)
     return p
+
+
+def cameras_for(p) -> set | None:
+    """THE camera-access policy (one place). `auth.camera_access` maps a username or "role:<role>" to the cameras it
+    may see; no entry = every configured camera (the behaviour before this setting existed). Read per request, so a
+    changed permission applies to the next request and the next live message."""
+    rules = (_auth_cfg().get("camera_access") or {}) if _core else {}
+    s = getattr(p, "session", None) if p is not None else None
+    if not rules or s is None:
+        return None
+    for k in (s.username, f"role:{s.role}"):
+        if k in rules:
+            return {str(c) for c in (rules[k] or [])}
+    return None
+
+
+def _camera_ok(p, camera: str) -> bool:
+    a = cameras_for(p)
+    return a is None or camera in a
 
 
 def _page(name: str) -> HTMLResponse:
@@ -526,16 +550,25 @@ def _posture():
 @app.get("/api/posture")
 def posture_status(p: Principal = Depends(viewer)):
     ps = _posture()
-    return {"health": ps.health(), "live": ps.view(), "events": ps.store.list(20)}
+    a = cameras_for(p)
+    return {"health": ps.health(), "live": [m for m in ps.view() if a is None or m.get("camera") in a],
+            "events": ps.store.list(20, cameras=a)}
 
 
 @app.get("/api/posture/events")
 def posture_events(limit: int = 50, p: Principal = Depends(viewer)):
-    return _posture().store.list(min(limit, 200))
+    return _posture().store.list(min(limit, 200), cameras=cameras_for(p))
+
+
+def _posture_camera_ok(eid: int, p) -> None:
+    cam = _posture().store.camera_of(eid)
+    if cam is None or not _camera_ok(p, cam):
+        raise HTTPException(404)                 # a guessed id on a hidden camera looks like a missing one
 
 
 @app.get("/api/posture/events/{eid}")
 def posture_event(eid: int, p: Principal = Depends(viewer)):
+    _posture_camera_ok(eid, p)
     ev = _posture().store.get(eid)
     if not ev:
         raise HTTPException(404)
@@ -545,6 +578,7 @@ def posture_event(eid: int, p: Principal = Depends(viewer)):
 
 @app.get("/api/posture/events/{eid}/image")
 def posture_image(eid: int, p: Principal = Depends(viewer)):
+    _posture_camera_ok(eid, p)
     path = _posture().store.image_path(eid)
     if not path or not Path(path).exists():
         raise HTTPException(404)
@@ -553,6 +587,7 @@ def posture_image(eid: int, p: Principal = Depends(viewer)):
 
 @app.post("/api/posture/events/{eid}/review")
 def posture_review(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    _posture_camera_ok(eid, p)
     try:
         ok = _posture().store.review(eid, str(body.get("review", "")), p.name)
     except ValueError:
@@ -599,7 +634,7 @@ async def stream_webrtc(camera: str, req: Request, p: Principal = Depends(writer
     localhost and return the answer. Only the few-KB SDP passes through Python; media flows directly
     between go2rtc and the browser (WebRTC, UDP/TCP 8555). Only configured cameras are reachable."""
     cam = next((c for c in _core.cams if c.name == camera), None)
-    if cam is None:
+    if cam is None or not _camera_ok(p, camera):
         raise HTTPException(404, "unknown camera")
     try:
         offer = (await req.body()).decode("utf-8", "replace")
@@ -631,7 +666,7 @@ async def stream_mse(sock: WebSocket, camera: str):
     if s is None or (origin and urlparse(origin).netloc != sock.headers.get("host", "")):
         await sock.close(code=4401)
         return
-    if cam is None:
+    if cam is None or not _camera_ok(Principal(s), camera):
         await sock.close(code=4404)
         return
     await sock.accept()
@@ -683,6 +718,9 @@ async def ws(sock: WebSocket):
         return
     await sock.accept()
     q: asyncio.Queue = asyncio.Queue()
+    a = cameras_for(Principal(s))
+    if a is not None:
+        hub.allowed[q] = a
     hub.clients.add(q)
     try:
         await sock.send_text(json.dumps({"type": "hello", "health": _core.health()}))
@@ -691,15 +729,22 @@ async def ws(sock: WebSocket):
                 msg = await asyncio.wait_for(q.get(), timeout=30)
             except asyncio.TimeoutError:
                 # re-check the session regularly: logout / expiry / revocation closes live sockets too
-                if _auth.session(sock.cookies.get(COOKIE), touch=False) is None:
+                s2 = _auth.session(sock.cookies.get(COOKIE), touch=False)
+                if s2 is None:
                     await sock.close(code=4401)
                     return
+                a = cameras_for(Principal(s2))               # permissions re-checked while the socket lives
+                if a is None:
+                    hub.allowed.pop(q, None)
+                else:
+                    hub.allowed[q] = a
                 continue
             await sock.send_text(msg)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         hub.clients.discard(q)
+        hub.allowed.pop(q, None)
 
 
 # ---------------------------------------------------------------- Assistant + people directory
@@ -734,7 +779,8 @@ def _identity_obj():
 
 
 from app.reid.routes import build_router as build_reid_router  # noqa: E402
-app.include_router(build_reid_router(viewer=viewer, admin=admin, get_runtime=lambda: getattr(_core, "reid", None)))
+app.include_router(build_reid_router(viewer=viewer, admin=admin, get_runtime=lambda: getattr(_core, "reid", None),
+                                     cameras_for=cameras_for))
 from app.chat.routes import build_router  # noqa: E402
 app.include_router(build_router(viewer=viewer, writer=writer, get_assistant=_assistant_obj,
                                 get_identity=_identity_obj))

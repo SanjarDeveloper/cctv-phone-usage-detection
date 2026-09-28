@@ -47,6 +47,11 @@ class ReidStore:
         self.calibration_digest = ""
         with self._db() as db:
             db.executescript(SCHEMA)
+            have = {r[1] for r in db.execute("PRAGMA table_info(edges)")}
+            for col, typ in (("alternatives", "TEXT"), ("revision", "INTEGER"), ("encoder_sha", "TEXT")):
+                if col not in have:                        # additive only (rollback-safe)
+                    db.execute(f"ALTER TABLE edges ADD COLUMN {col} {typ}")
+        self.encoder_sha = ""
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -54,16 +59,20 @@ class ReidStore:
         return db
 
     def _day_end(self, day: str) -> float:
-        from datetime import datetime, timedelta, timezone
-        d = datetime.fromisoformat(day).replace(tzinfo=timezone(timedelta(hours=self.tz_h)))
+        from datetime import datetime, timedelta
+        from app.reid.engine import _TZ
+        d = datetime.fromisoformat(day).replace(tzinfo=_TZ)
         return (d + timedelta(days=1)).timestamp()
 
     # ---------------------------------------------------------------- writes (called by the engine under its lock)
     def edge(self, e) -> None:
         with self._lock, self._db() as db:
-            db.execute("INSERT OR REPLACE INTO edges VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT OR REPLACE INTO edges(id, day, tracklet, identity, kind, state, components, reasons, t,"
+                       " actor, superseded, model, calibration, alternatives, revision, encoder_sha)"
+                       " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (e.id, e.day, e.tracklet, e.identity, e.kind, e.state, json.dumps(e.components),
-                        json.dumps(e.reasons), e.t, e.actor, int(e.superseded), self.model, self.calibration_digest))
+                        json.dumps(e.reasons), e.t, e.actor, int(e.superseded), self.model, self.calibration_digest,
+                        json.dumps(getattr(e, "alternatives", [])), getattr(e, "revision", 1), self.encoder_sha))
 
     def audit(self, rec: dict) -> None:
         with self._lock, self._db() as db:
@@ -116,13 +125,14 @@ class ReidStore:
         with engine.lock:
             for r in idents:
                 engine.identities[r["uid"]] = Identity(r["uid"], r["day"], r["label"], r["created_t"])
-                n = int(r["label"][1:])
+                n = int("".join(ch for ch in r["label"] if ch.isdigit()) or 0)
                 engine._label_n[day] = max(engine._label_n.get(day, 0), n)
             for r in trks:
                 engine.tracklets[r["tid"]] = Tracklet(r["tid"], r["day"], r["camera"], r["first_t"], r["last_t"], closed=True)
             for r in edges:
                 e = Edge(r["id"], r["day"], r["tracklet"], r["identity"], r["kind"], r["state"],
-                         json.loads(r["components"]), json.loads(r["reasons"]), r["t"], r["actor"], bool(r["superseded"]))
+                         json.loads(r["components"]), json.loads(r["reasons"]), r["t"], r["actor"], bool(r["superseded"]),
+                         json.loads(r["alternatives"] or "[]"), r["revision"] or 1)
                 engine.edges.append(e)
             for e in engine.edges:
                 tr = engine.tracklets.get(e.tracklet)
