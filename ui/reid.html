@@ -141,6 +141,26 @@ dialog#zoom-dlg::backdrop { background: rgba(0,0,0,.75); backdrop-filter: blur(4
 
 #err-banner { padding: 10px 14px; border-radius: var(--r); background: var(--danger-soft); border: 1px solid rgba(255,77,79,.4); color: #ffb3b4; margin-bottom: 16px; font-size: 13.5px; }
 .empty-box { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 60px 20px; color: var(--faint); text-align: center; }
+.notice-meta { min-width: 0; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+/* narrow screens: header wraps, tabs swipe, stats go under the notice, cards stack */
+@media (max-width: 1100px) {
+  .top-header { height: auto; flex-wrap: wrap; padding: 10px 16px; row-gap: 10px; }
+  .top-header .spacer { display: none; }
+  .tabs { order: 5; width: 100%; overflow-x: auto; scrollbar-width: thin; }
+  .tabs button { flex: none; white-space: nowrap; }
+}
+@media (max-width: 720px) {
+  main { padding: 16px; }
+  .notice-box { flex-wrap: wrap; align-items: flex-start; padding: 12px 14px; }
+  .notice-text { flex: 1 1 200px; }
+  .notice-meta { flex-basis: 100%; white-space: normal; }
+  .match-info { min-width: 0; flex-basis: 100%; }
+  .ctrl-bar input[type=search] { width: 100% !important; }
+  .ctrl-group { flex-wrap: wrap; }
+  .actions-row { flex-wrap: wrap; }
+  #embed-pill { display: none; }
+}
 </style>
 </head>
 <body>
@@ -609,7 +629,9 @@ async function loadData() {
     } else {
       $('#embed-pill').className = 'pill sm ok';
       $('#embed-text').textContent = `Embedder: ${health.embedder || 'OK'}`;
-      const calInfo = Object.entries(health.calibration || {}).map(([c, v]) => `${c}: ${v.state}`).join(', ') || 'Uncalibrated';
+      const cal = health.calibration;                   // a status string, or {camera: {state|label}}
+      const calInfo = typeof cal === 'string' ? `calibration: ${cal}`
+        : Object.entries(cal || {}).map(([c, v]) => `${c}: ${(v && (v.state || v.label)) || v}`).join(', ') || 'uncalibrated';
       $('#health-meta').textContent = `Backlog: ${health.queue || 0} · Age p95: ${health.queue_age_ms_p95 || 0}ms · ${calInfo}`;
     }
 

@@ -1024,9 +1024,70 @@ def _identity_obj():
 from app.reid.routes import build_router as build_reid_router  # noqa: E402
 app.include_router(build_reid_router(viewer=viewer, admin=admin, get_runtime=lambda: getattr(_core, "reid", None),
                                      cameras_for=cameras_for))
+# ---- service switches through the Assistant (app/chat/control.py): proposal -> superadmin Confirm -> settings
+_PROPOSALS: dict = {}
+PROPOSAL_TTL_S = 300
+
+
+def _control_answer(p: Principal, question: str) -> dict | None:
+    from app.chat import control
+    from app.chat.responses import simple
+    from app.settings import get_path
+    c = control.parse(question)
+    if c is None:
+        return None
+    if c["kind"] == "status":
+        lines = [f"{lab}: {'ON' if get_path(_core.cfg, k) else 'OFF'}" for k, lab in control.LABELS.items()]
+        return simple("control", "Service status", notes=lines)
+    if c["kind"] in ("clarify", "unsupported"):
+        return simple("clarify", c["text"])
+    if p.session.role != "superadmin":
+        return simple("denied", "Only administrators can turn services on or off. Ask an administrator.")
+    changes = {k: v for k, v in c["changes"].items() if get_path(_core.cfg, k) != v}
+    client = c.get("client")
+    if not changes and not client:
+        now = "; ".join(control.describe(c["changes"], None))
+        return simple("control", f"Nothing to change - already set: {now}.")
+    notes = []
+    if changes.get("zones.telegram_enabled") and not (_core.cfg.get("zones") or {}).get("notifications_approved"):
+        notes.append("Danger-zone Telegram also needs zones.notifications_approved: true in config.yaml; until then "
+                     "events stay on the dashboard.")
+    if changes.get("zones.telegram_enabled"):
+        notes.append("Only zones whose notification policy is 'telegram' send messages.")
+    if changes.get("phone.enabled") is False:
+        notes.append("No phone incidents or phone alerts will be created while it is off. Tracking, posture, identity "
+                     "and danger zones keep running.")
+    import secrets as _s
+    now = time.time()
+    for k in [k for k, v in _PROPOSALS.items() if v["exp"] < now]:
+        _PROPOSALS.pop(k, None)
+    tok = _s.token_urlsafe(12)
+    _PROPOSALS[tok] = {"user": p.session.username, "changes": changes, "client": client, "exp": now + PROPOSAL_TTL_S}
+    return simple("control", "Confirm this change?", notes=notes,
+                  control={"token": tok, "items": control.describe(changes, client), "expires_in_s": PROPOSAL_TTL_S})
+
+
+@app.post("/api/assistant/control/{token}")
+def assistant_control(token: str, body: dict = Body(...), p: Principal = Depends(writer)):
+    if p.session.role != "superadmin":
+        raise HTTPException(403, "only administrators can switch services")
+    pr = _PROPOSALS.pop(token[:40], None)
+    if pr is None or pr["exp"] < time.time() or pr["user"] != p.session.username:
+        raise HTTPException(410, "this request expired - ask again")
+    from app.chat import control
+    items = control.describe(pr["changes"], pr["client"])
+    if not body.get("confirm"):
+        return {"ok": True, "cancelled": True, "items": items}
+    res = _core.update_settings(pr["changes"]) if pr["changes"] else {"applied": {}, "restart_needed": False}
+    import logging
+    logging.getLogger("phonewatch").warning("assistant: %s switched %s", p.session.username, items)
+    return {"ok": True, "applied": items, "client": pr["client"], "restart_needed": res.get("restart_needed", False)}
+
+
 from app.chat.routes import build_router  # noqa: E402
 app.include_router(build_router(viewer=viewer, writer=writer, get_assistant=_assistant_obj,
-                                get_identity=_identity_obj), dependencies=[Depends(no_camera_restriction)])
+                                get_identity=_identity_obj, control=_control_answer),
+                   dependencies=[Depends(no_camera_restriction)])
 
 
 def start(core, port: int):

@@ -16,7 +16,7 @@ export async function mount(el) {
     () => `<div class="panel"><div class="panel-b"><div class="skeleton" style="height:120px"></div></div></div>`).join('');
 }
 
-export function unmount() { if (off) off(); }
+export function unmount() { if (off) off(); off = null; root = null; }
 
 const ms = l => (l && l.p50 != null) ? `${Math.round(l.p50)} / ${Math.round(l.p90)} ms` : '—';
 const row = (k, v) => `<div class="metric-row"><span>${esc(k)}</span><span>${v}</span></div>`;
@@ -29,13 +29,15 @@ function card(id, ic, title, status, effect, rows) {
 }
 
 function render() {
-  if (!root) return;
+  if (!root || !$('#sys-summary', root)) return;
   if (health.error) {
     $('#sys-summary', root).innerHTML = `<div class="banner danger">${icon('offline')}<div><b>Server unreachable.</b>
       The status below is the last known state and may be out of date. (${esc(health.error.message)})</div></div>`;
     return;
   }
-  const h = health.data; if (!h) return;
+  const raw = health.data; if (!raw) return;
+  const h = {video: {cameras: []}, detection: {probe_ms: {}}, verification: {}, episodes: {}, ...raw};   // partial health
+  h.telegram = {outbox: {}, ...(raw.telegram || {})};
   const s = summarize(h);
   $('#sys-summary', root).innerHTML = s.cls === 'ok'
     ? `<div class="banner info" style="border-color:rgba(76,183,130,.35)">${icon('check-circle')}<div><b>All systems normal.</b>
@@ -101,6 +103,19 @@ function render() {
      row('Delivery time (median / p90)', ms(t.ack_ms)),
      row('Possible duplicates', t.outbox.possible_duplicates),
      ...(t.last_error && !t.ok ? [row('Last error', `<span style="color:#ff8a8d">${esc(t.last_error)}</span>`)] : [])]));
+
+  // feature switches (Settings -> Services / Assistant): what is actually running right now
+  const onoff = (on, extra = '') => on ? `<span style="color:var(--ok)">on</span>${extra}` : `<span class="faint">off</span>`;
+  const zs = h.zones || {}, zn = (zs.zones || []), zmon = zn.filter(z => z.coverage === 'monitoring').length;
+  const post = h.sleep_posture || {}, phoneOn = !h.phone_detection || h.phone_detection.enabled !== false;
+  const zTg = zs.notifications && zs.notifications.telegram_enabled && zs.notifications.approved;
+  cards.push(card('svc', 'settings', 'Services', phoneOn ? st('ok', 'check-circle', 'Phone detection on') : st('warn', 'warn', 'Phone detection off'),
+    phoneOn ? '' : 'No phone incidents or phone alerts are created. Turn it on in Settings → Services or ask the Assistant.',
+    [row('Phone detection', onoff(phoneOn)),
+     row('Sleep / posture (experimental)', post.state && post.state !== 'disabled' && post.state !== 'unavailable' ? onoff(true, post.state === 'ok' ? '' : ` · ${esc(post.state)}`) : onoff(false)),
+     row('Danger zones', zs.enabled ? onoff(true, ` · ${zmon} of ${zn.length} zone${zn.length === 1 ? '' : 's'} monitoring`) : onoff(false)),
+     row('Danger-zone Telegram', onoff(!!zTg)),
+     row('Identity across cameras', onoff(h.reid && h.reid.enabled !== false))]));
 
   $('#sys-grid', root).innerHTML = cards.join('');
   $('#sys-raw', root).textContent = JSON.stringify(h, null, 2);

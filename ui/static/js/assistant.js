@@ -60,7 +60,7 @@ export async function mount(el0) {
         <form class="asst-compose" id="compose" autocomplete="off">
           <label class="sr-only" for="q">Ask about phone-usage incidents</label>
           <textarea class="input" id="q" rows="1" maxlength="${meta.max_question || 500}"
-            placeholder="Ask about phone use, incidents, notifications or monitoring…"></textarea>
+            placeholder="${session.role === 'superadmin' ? 'Ask a question, or e.g. “turn off phone detection”…' : 'Ask about phone use, incidents or monitoring…'}"></textarea>
           <div class="asst-compose-row">
             <span class="faint" id="q-count" style="font-size:12px"></span><div style="flex:1"></div>
             <button class="btn sm" type="button" id="cancel" hidden>${icon('stop', 'sm')}Cancel</button>
@@ -168,6 +168,7 @@ function showEmpty() {
   th.replaceChildren(el('div', {class: 'asst-empty'},
     el('div', {class: 'asst-empty-h'}, ico('chat', ''), el('h2', {text: t('Ask about recorded phone use')})),
     el('p', {class: 'muted', text: t('Answers use Numenor’s recorded incidents only. Every number is calculated by Numenor, with its period, cameras and limitations shown.')}),
+    session.role === 'superadmin' ? el('p', {class: 'muted', text: t('Administrators can also switch services, e.g. “turn off phone detection”, “turn on danger zone notifications in Telegram”, “hide the sleep overlay”, “status of services”. Nothing changes until you press Confirm.')}) : '',
     el('ul', {class: 'asst-sugg', 'aria-label': t('Suggested questions')},
       meta.suggestions.map(k => el('li', {}, el('button', {class: 'asst-chip', type: 'button', translate: 'no',
                                               onclick: () => send({suggestion: k, text: meta.suggestion_text[k][L]})},
@@ -265,6 +266,32 @@ function suggestionButtons(s) {
       onclick: () => send({suggestion: x.key, text: x.text})}, x.text)));
 }
 
+// service switch proposed by the server (admins only): nothing changes until Confirm
+function controlBox(c) {
+  const box = el('div', {class: 'asst-control', role: 'group', 'aria-label': t('Confirm change')});
+  box.append(el('ul', {class: 'asst-control-items'}, c.items.map(x => el('li', {text: x}))));
+  const status = el('span', {class: 'faint asst-control-status', role: 'status'});
+  const act = async confirm => {
+    yes.disabled = no.disabled = true; status.textContent = confirm ? t('Applying…') : '';
+    try {
+      const r = await api(`/api/assistant/control/${encodeURIComponent(c.token)}`, {method: 'POST', body: {confirm}});
+      if (r.cancelled) { status.textContent = t('Cancelled - nothing changed.'); return; }
+      for (const [k, v] of Object.entries((r.client && r.client.overlay) || {})) {
+        try { localStorage.setItem('nm.live.ov.' + k, v ? '1' : '0'); } catch {}
+      }
+      status.textContent = `${t('Done')}: ${r.applied.join('; ')}${r.restart_needed ? ' · ' + t('restart needed') : ''}`;
+      status.classList.remove('faint'); status.style.color = 'var(--ok)';
+    } catch (e) {
+      status.textContent = e.status === 410 ? t('This request expired - ask again.') : `${t('Not applied')}: ${e.message}`;
+      status.style.color = 'var(--err, #ff4d4f)';
+    }
+  };
+  const yes = el('button', {class: 'btn sm primary', type: 'button', onclick: () => act(true)}, t('Confirm'));
+  const no = el('button', {class: 'btn sm ghost', type: 'button', onclick: () => act(false)}, t('Cancel'));
+  box.append(el('div', {class: 'asst-control-actions'}, yes, no, status));
+  return box;
+}
+
 function answerCard(a) {
   if (!a) return el('div');
   const kindCls = {out_of_scope: 'scope', clarify: 'clarify', error: 'asst-err', metric_help: 'help',
@@ -312,6 +339,7 @@ function answerCard(a) {
     card.append(el('div', {class: 'asst-sugg'}, a.options.map(o => el('button', {class: 'asst-chip', type: 'button',
       onclick: () => send({question: o})}, o))));
   }
+  if (a.control && a.control.token) card.append(controlBox(a.control));
   for (const n of a.notes || []) card.append(el('p', {class: 'asst-note', text: n}));
   for (const b of a.blocks || []) card.append(block(primaryReply && b.type === 'heading' && b.section
                                                     ? {...b, text: b.section} : b));

@@ -217,6 +217,12 @@ class App:
     def judge_mode(self) -> str:
         return self.cfg["judge"].get("mode", "vlm")
 
+    @property
+    def phone_enabled(self) -> bool:
+        """Settings / assistant switch: off = no phone verification, no phone episodes or alerts (tracking, posture,
+        identity and zones keep running). Open episodes end by their normal timeout."""
+        return bool((self.cfg.get("phone") or {}).get("enabled", True))
+
     def apply_live(self):
         """Push the current self.cfg into the running objects (called at start and after UI changes)."""
         os.environ["PW_JUDGE"] = self.judge_mode
@@ -465,8 +471,9 @@ class App:
         if self.posture is not None and self.posture.enabled:
             self._posture_offer(buf, fm, cam, FrameRef(fnum, int(buf.pts), mono), judged, kp, ev, pose is not None)
 
+        phone_on = self.phone_enabled
         # ---- detector rule (authoritative in judge.mode "yolo", otherwise shadow)
-        for tid, e in ev.items():
+        for tid, e in (ev.items() if phone_on else ()):
             # pose skipped on this frame (pose_interval) -> a phone owner is UNSURE, never NEG
             kind = POS if e.level == NEAR else UNK if e.level in (UNSURE, AMBIG) else NEG
             trs = self.fpi.observe(fkeys[tid], kind, mono, wall)
@@ -476,7 +483,7 @@ class App:
                 self._on_transitions(trs, "fpi")
 
         # ---- verifier scheduling: copy pixels only for people the scheduler wants now
-        if self.judge_mode == "vlm" and cam.vlm:
+        if phone_on and self.judge_mode == "vlm" and cam.vlm:
             self._schedule(buf, fm, cam, judged, keys, ev, mono, wall, frame_ts)
 
         # ---- alert snapshot kept fresh while someone is close to confirmation
@@ -745,7 +752,7 @@ class App:
         now = time.monotonic()
         age = now - job.capture_mono
         self.lat["result_age_ms"].add(age * 1000)
-        if age > float(self.cfg["judge"].get("max_result_age_s", 3.0)) or not self.mgr.is_live(job.key):
+        if age > float(self.cfg["judge"].get("max_result_age_s", 3.0)) or not self.mgr.is_live(job.key)                 or not self.phone_enabled:                 # switched off while the request was in flight
             self.counts["stale_results"] += 1
             return
         cam = self.cams[job.key.cam]
@@ -1061,6 +1068,7 @@ class App:
             "uptime_s": round(time.time() - self.started),
             "video": {"ok": video_ok, "cameras": cams, "frame_age_ms": self.lat["frame_age_ms"].summary()},
             "detection": {"ok": video_ok, "probe_ms": self.lat["probe_ms"].summary()},
+            "phone_detection": {"enabled": self.phone_enabled},
             "verification": {"state": ver_state, "mode": self.judge_mode,
                              "outage_policy": self.cfg["judge"].get("outage_policy", "hold"),
                              "result_age_ms": self.lat["result_age_ms"].summary(),

@@ -34,7 +34,7 @@ class AssignBody(BaseModel):
     note: Optional[str] = Field(None, max_length=200)
 
 
-def build_router(*, viewer, writer, get_assistant, get_identity) -> APIRouter:
+def build_router(*, viewer, writer, get_assistant, get_identity, control=None) -> APIRouter:
     r = APIRouter()
 
     def need_assistant(p):
@@ -98,6 +98,14 @@ def build_router(*, viewer, writer, get_assistant, get_identity) -> APIRouter:
         a, acc = need_assistant(p)
         if body.question and len(body.question) > 500:
             raise HTTPException(413, "questions are limited to 500 characters")
+        if control is not None and body.question:            # service switches: deterministic, confirm-first
+            ans = control(p, body.question)
+            if ans is not None:
+                try:
+                    a._save(acc.username, body.conversation, body.question, ans, None)
+                except Exception:
+                    pass
+                return ans
         try:
             return await a.ask(acc, body.conversation, question=body.question or "", suggestion=body.suggestion or "",
                                lang=body.lang, request_id=body.request_id or "")

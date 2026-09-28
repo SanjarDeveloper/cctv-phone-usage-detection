@@ -199,7 +199,7 @@ export async function mount(el) {
       <aside class="side-panel" id="panel" aria-label="Activity" ${panel ? '' : 'hidden'}>
         <div class="panel"><div class="panel-h"><h2>Right now</h2><div class="spacer"></div><span class="faint" id="now-n" style="font-size:12px"></span></div>
           <div id="now"></div></div>
-        <div class="panel"><div class="panel-h"><h2>Recent incidents</h2><div class="spacer"></div><a href="#/incidents" style="font-size:12px">View all</a></div>
+        <div class="panel"><div class="panel-h"><h2>Recent incidents</h2><div class="spacer"></div><a href="#/incidents" class="link-tap" style="font-size:12px">View all</a></div>
           <div id="recent"><div class="panel-b"><div class="skeleton" style="height:40px"></div></div></div></div>
         <div class="panel posture-panel" id="posture-panel" hidden><div class="panel-h"><h2>Possible sleeping posture · Experimental</h2>
           <span class="pill" title="Heuristic from body pose only: 10 s of supported evidence with short, bounded interruptions. It does not show that anyone is asleep and eye closure is not measured.">Experimental</span>
@@ -672,5 +672,5 @@ async function loadIdentities() {
   $('#ident-list', root).innerHTML = (all.length ? groups.map(([title, xs]) => `<div class="faint" style="font-size:12px;padding:8px 16px 2px"><b>${title}</b> · ${xs.length}</div>`
       + xs.slice(0, 6).map(row).join('')).join('')
     : `<div class="empty" style="padding:14px 16px">${icon('person')}<span>No one tracked right now.</span></div>`)
-    + `<div class="faint" style="font-size:12px;padding:4px 16px 10px">IDs are anonymous and reset every day (Asia/Tashkent). A track count is not a head count. They never change phone incidents or alerts.${r.dashboard ? '' : ' Shadow mode: visible to administrators only.'} <a href="/identities">Review</a></div>`;
+    + `<div class="faint" style="font-size:12px;padding:4px 16px 10px">IDs are anonymous and reset every day (Asia/Tashkent). A track count is not a head count. They never change phone incidents or alerts.${r.dashboard ? '' : ' Shadow mode: visible to administrators only.'} <a href="/identities" class="link-tap">Review</a></div>`;
 }

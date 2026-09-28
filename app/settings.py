@@ -15,6 +15,9 @@ DEFAULT_PROMPT = "Is the person holding a mobile phone in their hand AND looking
 
 # group, key path, label, type, extra, live, help
 SCHEMA = [
+    # ---- services (also switchable by admins through the assistant, with a confirm button)
+    ("Services", "phone.enabled", "Phone detection", "bool", {}, True,
+     "off = no phone checks, no phone incidents or alerts; tracking, posture, identity and danger zones keep running"),
     # ---- verifier
     ("Verifier (VLM)", "judge.mode", "Who decides", "select", {"options": ["vlm", "yolo"]}, True,
      "vlm = verifier answers drive alerts, detector rule is a shadow; yolo = detector rule alone"),
@@ -173,7 +176,9 @@ class Settings:
         set_path(cfg, "judge.prompt", get_path(cfg, "judge.prompt", DEFAULT_PROMPT))
         set_path(cfg, "judge.max_tokens", get_path(cfg, "judge.max_tokens", 4))
         set_path(cfg, "alerting.telegram_enabled", get_path(cfg, "alerting.telegram_enabled", True))
-        for k, v in (("zones.enabled", True), ("zones.telegram_enabled", False), ("zones.max_alerts_per_hour", 30),
+        for k, v in (("phone.enabled", True), ("sleep_posture.episode.threshold_s", 10.0),     # = code defaults, shown
+                     ("reid.engine.appearance_auto_confirm", False), ("reid.engine.app_confirm", 0.75),
+                     ("zones.enabled", True), ("zones.telegram_enabled", False), ("zones.max_alerts_per_hour", 30),
                      ("spatial.posture_states", False), ("spatial.viewer_3d", False)):
             set_path(cfg, k, get_path(cfg, k, v))
         for k, v in self.overrides.items():
@@ -203,6 +208,9 @@ class Settings:
         self.path.write_text(json.dumps(self.overrides, indent=1))
 
     def describe(self, cfg: dict) -> list:
+        dflt = Settings.__new__(Settings)                     # baseline + code defaults, without the UI overrides
+        dflt.base, dflt.overrides = self.base, {}
+        base = dflt.merged()
         return [{"group": g, "key": k, "label": lab, "type": t, **extra, "live": live, "help": h,
-                 "value": get_path(cfg, k), "default": get_path(self.base, k),
+                 "value": get_path(cfg, k), "default": get_path(base, k),
                  "overridden": k in self.overrides} for g, k, lab, t, extra, live, h in SCHEMA]

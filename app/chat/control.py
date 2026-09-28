@@ -1,0 +1,91 @@
+"""Service switches through the Assistant: "turn off phone detection", "включи уведомления опасной зоны в телеграм".
+
+Deterministic (no model): a command is recognised by keywords (en / ru / uz latin+cyrillic), turned into a PROPOSAL
+of settings changes, and NOTHING changes until a superadmin presses Confirm (server.py applies it through the
+normal settings path and audits who/when). Overlay layers are per browser, so they come back as a client action
+that the browser applies after the same Confirm.
+"""
+from __future__ import annotations
+
+import re
+
+_W = r"['ʻ‘’`]?"                       # uz apostrophe variants (o'chir, oʻchir)
+ON = re.compile(r"\b(?:turn\s+on|switch\s+on|enable|activate|start|resume|unmute|включи\w*|вкл\b|активир\w*|запуст\w*|"
+                r"возобнов\w*|yoq\w*|ishga\s+tushir\w*|faollashtir\w*|ёқ\w*|ишга\s+тушир\w*)", re.I)
+OFF = re.compile(r"\b(?:turn\s+off|switch\s+off|disable|deactivate|stop|pause|mute|выключи\w*|выкл\b|отключи\w*|"
+                 rf"останови\w*|o{_W}chir\w*|to{_W}xtat\w*|ўчир\w*|тўхтат\w*)", re.I)
+STATUS = re.compile(r"\b(?:status|what\s+is\s+(?:on|off|running|enabled)|which\s+services|статус|что\s+включен\w*|"
+                    r"holat\w*|qaysi\s+xizmat\w*|ҳолат\w*)", re.I)
+
+PHONE = re.compile(r"(?:phone|телефон|telefon)", re.I)
+SLEEP = re.compile(r"(?:sleep|posture|сон|спящ|поз[аы]|uyqu|уйқу)", re.I)
+ZONE = re.compile(r"(?:danger|zone|опасн|зон[аыу]|xavf|zona|хавф)", re.I)
+TG = re.compile(r"(?:telegram|телеграм|notif|alert|уведомл|оповещ|xabar|ogohlantir|хабар)", re.I)
+OVERLAY = re.compile(r"(?:overlay|layer|оверле|слой|qatlam|қатлам)", re.I)
+IDS = re.compile(r"(?:\bids?\b|identit|идентиф|\bid\b)", re.I)
+VIEW3D = re.compile(r"(?:\b3d\b|3д|three.?d)", re.I)
+
+# key -> label shown in the proposal / result
+LABELS = {
+    "phone.enabled": "Phone detection",
+    "sleep_posture.enabled": "Sleep / posture detection",
+    "zones.enabled": "Danger-zone monitoring",
+    "alerting.telegram_enabled": "Telegram alerts for phone use",
+    "zones.telegram_enabled": "Danger-zone entry notifications in Telegram",
+    "spatial.viewer_3d": "3D office view (Digital twin)",
+}
+SWITCHES = list(LABELS)
+LAYER_LABELS = {"phone": "Phone overlay", "sleep": "Sleep overlay", "ids": "IDs overlay", "danger": "Danger-zone overlay"}
+
+
+def parse(question: str) -> dict | None:
+    """-> None (not a service command) or {"kind": "set"|"status"|"unsupported"|"clarify", ...}."""
+    q = " ".join(str(question or "").split())
+    if not q or len(q) > 200:
+        return None
+    lead = re.sub(r"^(?:please|pls|can\s+you|could\s+you|would\s+you|пожалуйста|можешь|iltimos|илтимос)[\s,]+", "", q, flags=re.I)
+    # a COMMAND: the verb opens the sentence (en/ru) or closes it (uz is verb-final); "when did phone use stop?"
+    # is a question about data, not a command
+    cmd = lambda rx: bool(rx.match(lead)) or bool(re.search(rx.pattern + r"\w*[\s.!]*$", lead, re.I))  # noqa: E731
+    on, off = cmd(ON), cmd(OFF)
+    if OVERLAY.search(q):                                   # show / hide only for overlays ("show incidents" is a question)
+        on = on or bool(re.match(r"(?:show|display|покажи|отобрази|ko{0}rsat)".format(_W), lead, re.I))
+        off = off or bool(re.match(r"(?:hide|скрой|убери|yashir)", lead, re.I))
+    if not (on or off):
+        if STATUS.search(q) and (PHONE.search(q) or SLEEP.search(q) or ZONE.search(q) or TG.search(q)
+                                 or re.search(r"(?:service|сервис|xizmat|хизмат|feature|функци)", q, re.I)):
+            return {"kind": "status"}
+        return None
+    if on and off:
+        return {"kind": "clarify", "text": "Please ask for one thing at a time: turn something on OR off."}
+    val = on
+    if OVERLAY.search(q):                                   # live-page layers (per browser)
+        layers = [k for k, rx in (("phone", PHONE), ("sleep", SLEEP), ("ids", IDS), ("danger", ZONE)) if rx.search(q)]
+        if not layers and re.search(r"(?:\ball\b|все|barcha|ҳамма)", q, re.I):
+            layers = list(LAYER_LABELS)
+        if not layers:
+            return {"kind": "clarify", "text": "Which overlay? Phone, sleep, IDs or danger zone."}
+        return {"kind": "set", "changes": {}, "client": {"overlay": {k: val for k in layers}}}
+    if VIEW3D.search(q):
+        return {"kind": "set", "changes": {"spatial.viewer_3d": val}}
+    tg = bool(TG.search(q))
+    if SLEEP.search(q):
+        if tg:
+            return {"kind": "unsupported", "text": "Sleep / posture detection is experimental and dashboard-only; it never "
+                                                   "sends Telegram messages. I can turn the detection itself on or off."}
+        return {"kind": "set", "changes": {"sleep_posture.enabled": val}}
+    if ZONE.search(q):
+        return {"kind": "set", "changes": {"zones.telegram_enabled" if tg else "zones.enabled": val}}
+    if PHONE.search(q):
+        return {"kind": "set", "changes": {"alerting.telegram_enabled" if tg else "phone.enabled": val}}
+    if tg:                                                  # "turn off telegram alerts" = every Telegram alert
+        return {"kind": "set", "changes": {"alerting.telegram_enabled": val, "zones.telegram_enabled": val}}
+    return {"kind": "clarify", "text": "Which service? Phone detection, sleep/posture detection, danger-zone monitoring, "
+                                       "Telegram alerts (phone or danger zone), overlays or the 3D view."}
+
+
+def describe(changes: dict, client: dict | None) -> list[str]:
+    out = [f"{LABELS.get(k, k)} → {'ON' if v else 'OFF'}" for k, v in changes.items()]
+    for k, v in ((client or {}).get("overlay") or {}).items():
+        out.append(f"{LAYER_LABELS[k]} (this browser) → {'ON' if v else 'OFF'}")
+    return out

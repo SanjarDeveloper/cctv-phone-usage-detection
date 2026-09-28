@@ -17,7 +17,8 @@ export const health = {
 export function summarize(h) {
   if (!h) return {cls: 'warn', ic: 'refresh', text: 'Checking status…', detail: []};
   const out = [];
-  const cams = h.video.cameras;
+  h = {video: {cameras: []}, verification: {}, episodes: {}, telegram: {}, ...h};      // tolerate partial health
+  const cams = h.video.cameras || [];
   const down = cams.filter(c => !c.ok);
   if (down.length === cams.length) out.push(['danger', 'No camera video']);
   else if (down.length) out.push(['warn', `${down.length} camera${down.length > 1 ? 's' : ''} offline`]);
@@ -28,6 +29,7 @@ export function summarize(h) {
   const ob = (h.telegram.outbox && h.telegram.outbox.by_kind && h.telegram.outbox.by_kind.alert) || {};
   if (ob.failed) out.push(['warn', `${ob.failed} notification${ob.failed > 1 ? 's' : ''} failed`]);
   if (h.episodes.worker_errors) out.push(['warn', 'Incident processing errors']);
+  if (h.phone_detection && h.phone_detection.enabled === false) out.push(['warn', 'Phone detection is switched off']);
   if (!out.length) return {cls: 'ok', ic: 'check-circle', text: 'All systems normal', detail: []};
   const cls = out.some(o => o[0] === 'danger') ? 'danger' : 'warn';
   return {cls, ic: cls === 'danger' ? 'alert' : 'warn', text: out[0][1] + (out.length > 1 ? ` +${out.length - 1}` : ''), detail: out};

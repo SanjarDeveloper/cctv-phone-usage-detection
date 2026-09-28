@@ -74,7 +74,7 @@ function render() {
               <div><label class="lbl" for="set-${f.key.replace(/\W/g, '-')}">${esc(f.label)}</label>
                 ${f.live ? '' : ` <span class="pill warn" style="margin-left:6px;height:20px">${icon('power', 'sm')}Restart required</span>`}
                 ${f.help ? `<div class="help">${esc(f.help)}</div>` : ''}
-                <div class="help" data-default>${f.overridden ? `Changed from default (${esc(f.default)})${canEdit ? ` · <a href="#/settings" data-reset="${f.key}">Reset to default</a>` : ''}` : ''}</div>
+                <div class="help" data-default>${f.overridden ? `Changed from default (${esc(f.default)})${canEdit ? ` · <a href="#/settings" class="link-tap" data-reset="${f.key}">Reset to default</a>` : ''}` : ''}</div>
               </div>
               <div class="ctl">${control(f)}<div class="err" data-err role="alert"></div></div>
             </div>`).join('')}</div>
