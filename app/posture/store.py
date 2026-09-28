@@ -4,6 +4,15 @@ posture_events is never read by phone analytics, rankings, exports, the assistan
 `events` / `outbox` only; tests/test_posture.py checks that). One optional evidence image per qualified event: a
 downscaled person crop (no face crop, no template), deleted with the row after `retention_days`.
 Reviews are human annotations with an audit trail; they do not establish physiological sleep.
+
+Writes are idempotent (safe to retry):
+  create    one row per (episode id, session): a retried create returns the existing row
+  heartbeat last supported observation time of an OPEN event (so a crash never loses it)
+  end       only an open event is ended; a retried end is a no-op
+  image     only set once
+Schema changes are ADDITIVE only (new nullable columns + an index): older code reading `SELECT *` keeps working,
+so rolling the code back never needs a database rollback.
+Two writers share this SQLite file (phone events and posture): each posture transaction is one short statement.
 """
 from __future__ import annotations
 
@@ -14,13 +23,15 @@ import threading
 import time
 
 REVIEWS = ("possible_resting", "not_resting", "unclear")
+ADDED = {"end_reason": "TEXT", "last_supported_at": "REAL", "discovered_at": "REAL", "epoch": "INTEGER",
+         "image_error": "TEXT"}
 
 
 class PostureStore:
     def __init__(self, path: str, image_dir: str = "data/posture"):
         self.path, self.image_dir = path, image_dir
         self._lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db = sqlite3.connect(path, check_same_thread=False, timeout=2.0)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
@@ -34,9 +45,9 @@ class PostureStore:
             episode TEXT NOT NULL,
             onset_at REAL NOT NULL,          -- wall time of the first positive observation of the candidate
             qualified_at REAL NOT NULL,      -- wall time the threshold was crossed
-            ended_at REAL,
+            ended_at REAL,                   -- wall time of the LAST SUPPORTED observation (NULL: unknown)
             supported_s REAL NOT NULL,       -- accumulated supported evidence (not elapsed time)
-            span_s REAL,                     -- onset -> end (elapsed)
+            span_s REAL,                     -- onset -> last supported observation (elapsed)
             category TEXT NOT NULL,
             reasons TEXT NOT NULL,           -- json list of reason codes
             quality REAL,
@@ -56,40 +67,75 @@ class PostureStore:
         );
         CREATE INDEX IF NOT EXISTS ix_posture_reviews_e ON posture_reviews(event_id);
         """)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(posture_events)")}
+        for col, typ in ADDED.items():                     # additive migration (rollback-safe)
+            if col not in have:
+                self.db.execute(f"ALTER TABLE posture_events ADD COLUMN {col} {typ}")
+        # not UNIQUE: rows of older releases may repeat an episode id (their session id was 24 bits of the clock)
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_posture_events_episode ON posture_events(episode, session)")
         self.db.commit()
 
     def create(self, *, camera, session, track_id, gen, episode, onset_at, qualified_at, supported_s, category,
-               reasons, quality, config) -> int:
+               reasons, quality, config, epoch=0) -> int:
         with self._lock:
+            r = self.db.execute("SELECT id FROM posture_events WHERE episode=? AND session=?", (episode, session)).fetchone()
+            if r:
+                return r[0]                                # a retried create
             cur = self.db.execute(
-                "INSERT INTO posture_events(camera, session, track_id, gen, episode, onset_at, qualified_at, supported_s,"
-                " category, reasons, quality, config) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO posture_events(camera, session, track_id, gen, episode, onset_at, qualified_at,"
+                " supported_s, category, reasons, quality, config, epoch, last_supported_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (camera, session, track_id, gen, episode, onset_at, qualified_at, supported_s, category,
-                 json.dumps(reasons), quality, json.dumps(config, sort_keys=True)))
+                 json.dumps(reasons), quality, json.dumps(config, sort_keys=True), epoch, qualified_at))
             self.db.commit()
             return cur.lastrowid
 
-    def end(self, event_id: int, ended_at: float, supported_s: float, span_s: float):
+    def heartbeat(self, event_id: int, last_supported_at: float, supported_s: float):
         with self._lock:
-            self.db.execute("UPDATE posture_events SET ended_at=?, supported_s=?, span_s=? WHERE id=?",
-                            (ended_at, supported_s, span_s, event_id))
+            self.db.execute("UPDATE posture_events SET last_supported_at=?, supported_s=? WHERE id=? AND ended_at IS NULL"
+                            " AND end_reason IS NULL", (last_supported_at, supported_s, event_id))
             self.db.commit()
 
-    def set_image(self, event_id: int, path: str):
+    def end(self, event_id: int, ended_at: float | None, supported_s: float, span_s: float | None,
+            reason: str = "posture_changed", discovered_at: float | None = None) -> bool:
         with self._lock:
-            self.db.execute("UPDATE posture_events SET image_path=? WHERE id=?", (path, event_id))
+            cur = self.db.execute(
+                "UPDATE posture_events SET ended_at=?, supported_s=?, span_s=?, end_reason=?, discovered_at=?,"
+                " last_supported_at=COALESCE(?, last_supported_at) WHERE id=? AND end_reason IS NULL AND ended_at IS NULL",
+                (ended_at, supported_s, span_s, reason, discovered_at or time.time(), ended_at, event_id))
             self.db.commit()
+            return cur.rowcount == 1
 
-    def list(self, limit: int = 50, since: float | None = None) -> list[dict]:
+    def reconcile_interrupted(self, session: str, now: float | None = None) -> int:
+        """Startup: events left open by an earlier process end as `restart`. The end time is NOT invented: ended_at
+        stays NULL, last_supported_at is the last heartbeat, discovered_at is now."""
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE posture_events SET end_reason='restart', discovered_at=? "
+                "WHERE ended_at IS NULL AND end_reason IS NULL AND session<>?", (now or time.time(), session))
+            self.db.commit()
+            return cur.rowcount
+
+    def set_image(self, event_id: int, path: str) -> bool:
+        with self._lock:
+            cur = self.db.execute("UPDATE posture_events SET image_path=? WHERE id=? AND image_path IS NULL",
+                                  (path, event_id))
+            self.db.commit()
+            return cur.rowcount == 1
+
+    def list(self, limit: int = 50, since: float | None = None, cameras=None) -> list[dict]:
         with self._lock:
             rows = self.db.execute("SELECT * FROM posture_events WHERE qualified_at>=? ORDER BY id DESC LIMIT ?",
                                    (since or 0, max(1, min(int(limit), 500)))).fetchall()
         out = []
         for r in rows:
             d = dict(r)
+            if cameras is not None and d["camera"] not in cameras:
+                continue
             d["reasons"] = json.loads(d["reasons"] or "[]")
             d["config"] = json.loads(d["config"] or "{}")
             d["has_image"] = bool(d.pop("image_path"))
+            d.pop("image_error", None)
             out.append(d)
         return out
 
@@ -103,7 +149,13 @@ class PostureStore:
         d = dict(r)
         d["reasons"], d["config"] = json.loads(d["reasons"] or "[]"), json.loads(d["config"] or "{}")
         d["reviews"] = [dict(x) for x in h]
+        d.pop("image_error", None)
         return d
+
+    def camera_of(self, event_id: int) -> str | None:
+        with self._lock:
+            r = self.db.execute("SELECT camera FROM posture_events WHERE id=?", (event_id,)).fetchone()
+        return r["camera"] if r else None
 
     def image_path(self, event_id: int) -> str | None:
         with self._lock:
@@ -125,19 +177,30 @@ class PostureStore:
         return True
 
     def purge(self, retention_days: float, now: float | None = None) -> int:
+        """Rows older than the retention are deleted only after their image is gone: a failed image deletion keeps
+        the row (with image_error) so the next purge retries - no orphaned files, no lost cleanup tracking."""
         cut = (now or time.time()) - retention_days * 86400
         with self._lock:
             rows = self.db.execute("SELECT id, image_path FROM posture_events WHERE qualified_at<?", (cut,)).fetchall()
-            for r in rows:
-                if r["image_path"]:
-                    try:
-                        os.remove(r["image_path"])
-                    except OSError:
-                        pass
-            ids = [r["id"] for r in rows]
-            if ids:
-                q = ",".join("?" * len(ids))
-                self.db.execute(f"DELETE FROM posture_reviews WHERE event_id IN ({q})", ids)
-                self.db.execute(f"DELETE FROM posture_events WHERE id IN ({q})", ids)
-                self.db.commit()
-        return len(ids)
+        done, failed = [], []
+        for r in rows:
+            p = r["image_path"]
+            if p:
+                try:
+                    os.remove(p)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    failed.append((type(e).__name__, r["id"]))
+                    continue
+            done.append(r["id"])
+        with self._lock:
+            for err, i in failed:
+                self.db.execute("UPDATE posture_events SET image_error=? WHERE id=?", (err, i))
+            for i in range(0, len(done), 200):
+                chunk = done[i:i + 200]
+                q = ",".join("?" * len(chunk))
+                self.db.execute(f"DELETE FROM posture_reviews WHERE event_id IN ({q})", chunk)
+                self.db.execute(f"DELETE FROM posture_events WHERE id IN ({q})", chunk)
+            self.db.commit()
+        return len(done)

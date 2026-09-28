@@ -185,8 +185,8 @@ export async function mount(el) {
           <div id="now"></div></div>
         <div class="panel"><div class="panel-h"><h2>Recent incidents</h2><div class="spacer"></div><a href="#/incidents" style="font-size:12px">View all</a></div>
           <div id="recent"><div class="panel-b"><div class="skeleton" style="height:40px"></div></div></div></div>
-        <div class="panel posture-panel" id="posture-panel" hidden><div class="panel-h"><h2>Possible sleeping posture</h2>
-          <span class="pill" title="Heuristic from body pose only. It does not show that anyone is asleep.">Experimental</span>
+        <div class="panel posture-panel" id="posture-panel" hidden><div class="panel-h"><h2>Possible sleeping posture · Experimental</h2>
+          <span class="pill" title="Heuristic from body pose only: 10 s of supported evidence with short, bounded interruptions. It does not show that anyone is asleep and eye closure is not measured.">Experimental</span>
           <div class="spacer"></div><span class="faint" id="posture-health" style="font-size:12px"></span></div>
           <div id="posture-now"></div><div id="posture-events"></div></div>
       </aside>
@@ -463,7 +463,8 @@ function renderOverlays() {
     }
     // EXPERIMENTAL possible sleeping posture: its own colour (violet), dotted inset outline, label at the BOTTOM of
     // the box - independent of the phone state drawn above (a person can have both)
-    const pm = c.posture, pmFresh = pm && now - pm.t <= 2.5;
+    // same stream epoch only: after a reconnect tracker ids restart, so an older message could name a new person
+    const pm = c.posture, pmFresh = pm && now - pm.t <= 2.5 && (pm.epoch == null || d.epoch == null || pm.epoch === d.epoch);
     if (pmFresh) for (const q of pm.tracks) {
       if (!POSTURE_SHOWN.has(q.state)) continue;
       const p = tracks.find(x => x.id === q.id); if (!p) continue;
@@ -516,13 +517,16 @@ const POSTURE_SHOWN = new Set(['candidate', 'possible_sleeping_posture', 'recove
 const CATEGORY = {head_down: 'Head down', head_resting_candidate: 'Head resting', reclined_or_lying_candidate: 'Reclined / lying',
   upright: 'Upright', moving: 'Moving', insufficient_visibility: 'Low visibility', confounded_phone_in_hand: 'Phone in hand (not counted)',
   frozen_frame: 'Video frozen (not counted)'};
+const END_TXT = {posture_changed: 'posture changed', evidence_lost: 'evidence lost', track_ended: 'person left view',
+  disabled: 'analysis switched off', restart: 'interrupted by a restart (end time unknown)', camera_reconnected: 'camera reconnected',
+  configuration_changed: 'rules changed'};
 const HEALTH_TXT = {ok: 'Running', starting: 'Starting', degraded: 'Degraded - posture unknown', disabled: 'Off', unavailable: 'Unavailable'};
 let postureHealth = null, postureData = null;
 
 function postureLabel(q, thr) {
-  if (q.state === 'possible_sleeping_posture') return `Possible sleeping posture${q.event_s != null ? ` · ${fmtDur(q.event_s)}` : ''}`;
-  if (q.state === 'recovering') return 'Possible sleeping posture · ending';
-  return `Posture check ${Math.floor(q.supported_s)} / ${thr} s`;
+  if (q.state === 'possible_sleeping_posture') return `Possible sleeping posture · Experimental${q.event_s != null ? ` · ${fmtDur(q.event_s)}` : ''}`;
+  if (q.state === 'recovering') return 'Possible sleeping posture · Experimental · ending';
+  return `Posture evidence ${Math.floor(q.supported_s)} / ${thr} s`;
 }
 
 async function loadPosture() {
@@ -565,7 +569,7 @@ function renderPostureEvents() {
     <div class="inc-mini" style="align-items:flex-start">
       ${ev.has_image ? `<img class="thumb" loading="lazy" alt="" src="/api/posture/events/${ev.id}/image">` : `<span class="thumb none">${icon('image-off', 'sm')}</span>`}
       <div style="min-width:0;flex:1"><div class="t1">Person ${ev.track_id} · ${esc(ev.camera)} · ${esc(CATEGORY[ev.category] || ev.category)}</div>
-        <div class="t2">${ago(ev.qualified_at)} · ${fmtDur(ev.supported_s)} supported${ev.ended_at ? '' : ' · ongoing'}</div>
+        <div class="t2">${ago(ev.qualified_at)} · ${fmtDur(ev.supported_s)} supported evidence${ev.end_reason ? ` · ${esc(END_TXT[ev.end_reason] || ev.end_reason)}` : ' · ongoing'}</div>
         <div class="seg" role="group" aria-label="Review" style="margin-top:4px">${REV.map(([k, l]) =>
           `<button class="btn sm" data-prev="${ev.id}" data-val="${k}" aria-pressed="${ev.review === k}">${l}</button>`).join('')}</div></div>
     </div>`).join('');

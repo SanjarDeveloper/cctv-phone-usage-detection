@@ -60,7 +60,7 @@ def posture_demo(core, data: Path):
     import threading
     import time
     import numpy as np
-    from app.posture.service import PostureService
+    from app.posture.service import FrameRef, PostureService
     from app.posture.store import PostureStore
     ps = PostureService({"enabled": True, "cameras": ["office2"], "store_image": False},
                         PostureStore(str(data / "fixture.db"), str(data / "posture")), publish=server.hub.publish)
@@ -79,6 +79,7 @@ def posture_demo(core, data: Path):
 
     def run():
         t0 = time.monotonic()
+        n = [0]
         while True:
             now = time.monotonic()
             ph = (now - t0) % 26
@@ -88,7 +89,8 @@ def posture_demo(core, data: Path):
                                 "tracks": [{"id": 3, "state": "idle", "ep": None, "credit": 0.0, "use": 0.0,
                                             "box": [box[0] / W, box[1] / H, box[2] / W, box[3] / H],
                                             "evidence": "none", "vlm": None, "vlm_age": None}]})
-            ps.offer("office2", now, {3: box}, {3: kpts(10 if down else -90)}, set(), True)
+            n[0] += 1
+            ps.offer("office2", FrameRef(n[0], n[0] * 100_000_000, now), {3: box}, {3: kpts(10 if down else -90)}, set(), True)
             time.sleep(0.1)
     threading.Thread(target=run, daemon=True, name="posture-demo").start()
 

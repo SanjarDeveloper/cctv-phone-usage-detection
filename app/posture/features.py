@@ -11,6 +11,8 @@ What pose CAN show (and is used):   head position relative to the shoulders (hea
 What pose CANNOT show (never faked): eye closure (COCO eye points are positions, not lids) -> eyes_closed_observed
                                     is UNAVAILABLE; sleep itself; what the person is doing with their hands.
 Missing / low-confidence keypoints are UNKNOWN - never "head down", never negative evidence.
+Frozen / repeated video is NOT judged here: identical keypoints are what a genuinely still person produces. The
+service rejects repeated inference results and frozen streams from frame metadata (frame number, buffer PTS).
 A head-down posture with a phone in hand is an explicit CONFOUNDER: the observation is unknown (pauses the
 clock), it does not cancel or reset anything.
 None of the numbers below is a probability; all thresholds are experimental (config `sleep_posture.features`).
@@ -33,7 +35,7 @@ UPRIGHT = "upright"
 MOVING = "moving"
 INSUFFICIENT = "insufficient_visibility"
 CONFOUNDED = "confounded_phone_in_hand"
-FROZEN = "frozen_frame"
+FROZEN = "frozen_frame"                            # decided from STREAM metadata (service), never keypoints
 UNAVAILABLE = ("eyes_closed_observed",)            # needs a face/eye detector that is not installed
 
 TARGET = (HEAD_DOWN, HEAD_RESTING, RECLINED)
@@ -60,7 +62,6 @@ class Observation:
     reasons: list = field(default_factory=list)
     m: dict = field(default_factory=dict)          # measurements (ratios, angle, speed)
     anchor: tuple | None = None     # (head_x, head_y, mid_shoulder_x, mid_shoulder_y, shoulder_width) for motion
-    sig: tuple | None = None        # rounded keypoint signature (frozen-frame detection)
 
 
 def _vis(k, i, c):
@@ -77,22 +78,16 @@ def extract(kpts, box, t: float, prev: Observation | None, cfg: FeatureConfig, *
         return Observation(t, INSUFFICIENT, UNK, 0.0, ["no_pose"])
     k = [(float(p[0]), float(p[1]), float(p[2])) for p in kpts]
     c = cfg.kp_conf
-    # exact float identity (network outputs differ on any re-decoded picture); a still person on a live stream still
-    # produces tiny differences, a repeated/frozen picture does not. Its rate is reported in health.
-    sig = tuple(round(v, 3) for p in k[:13] for v in p[:3])
-    if prev is not None and prev.sig is not None and prev.sig == sig:
-        # bit-identical keypoints on a new frame: the decoder repeated a frozen picture - never new evidence
-        return Observation(t, FROZEN, UNK, 0.0, ["identical_keypoints"], sig=sig)
     sh = [k[i] for i in (L_SH, R_SH) if _vis(k, i, c)]
     head = [k[i] for i in HEAD if _vis(k, i, c)]
     need = 2 + 1                                   # both shoulders + at least one head point
     quality = (len(sh) + min(1, len(head))) / need
     if len(sh) < 2 or not head:
         return Observation(t, INSUFFICIENT, UNK, round(quality, 2),
-                           ["shoulders_not_visible" if len(sh) < 2 else "head_not_visible"], sig=sig)
+                           ["shoulders_not_visible" if len(sh) < 2 else "head_not_visible"])
     sw = math.dist(sh[0][:2], sh[1][:2])
     if sw < cfg.min_shoulder_px:
-        return Observation(t, INSUFFICIENT, UNK, round(quality, 2), ["person_too_small"], sig=sig)
+        return Observation(t, INSUFFICIENT, UNK, round(quality, 2), ["person_too_small"])
     msx, msy = _mean(sh)
     hx, hy = _mean(head)
     head_ratio = (hy - msy) / sw                   # image y grows downwards: negative = head above shoulders
@@ -141,14 +136,14 @@ def extract(kpts, box, t: float, prev: Observation | None, cfg: FeatureConfig, *
     if cat in TARGET:
         if phone_in_hand:
             # looking down at a phone is the classic confounder: pause, never count, never cancel
-            return Observation(t, CONFOUNDED, UNK, q, reasons + ["phone_in_hand"], m, anchor, sig)
+            return Observation(t, CONFOUNDED, UNK, q, reasons + ["phone_in_hand"], m, anchor)
         if speed is None:
-            return Observation(t, cat, UNK, q, reasons, m, anchor, sig)          # posture seen, motion not yet
+            return Observation(t, cat, UNK, q, reasons, m, anchor)          # posture seen, motion not yet
         if low:
-            return Observation(t, cat, POS, q, reasons, m, anchor, sig)
-        return Observation(t, MOVING, NEG, q, reasons, m, anchor, sig)           # target posture but moving
+            return Observation(t, cat, POS, q, reasons, m, anchor)
+        return Observation(t, MOVING, NEG, q, reasons, m, anchor)           # target posture but moving
     # upright head: negative evidence only when it is clearly seen
-    return Observation(t, UPRIGHT if (speed is None or low) else MOVING, NEG, q, reasons, m, anchor, sig)
+    return Observation(t, UPRIGHT if (speed is None or low) else MOVING, NEG, q, reasons, m, anchor)
 
 
 REASON_TEXT = {  # plain language for the dashboard (never "asleep")
