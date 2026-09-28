@@ -11,8 +11,11 @@ let layout = pref('layout', 'auto'), overlay = pref('overlay', '1') === '1', pan
 // danger zone (placeholder - the feature is not built yet)
 const LAYERS = [['phone', 'Phone', 'phone'], ['sleep', 'Sleep', 'eye-off'], ['ids', 'IDs', 'person'], ['danger', 'Danger zone', 'warn']];
 const layers = Object.fromEntries(LAYERS.map(([k]) => [k, pref('ov.' + k, '1') === '1']));
-let zoneTwin = null;                  // danger zones + camera alignments (for drawing zones on the camera views)
-async function loadZones() { try { zoneTwin = (await api('/api/zones')).twin; } catch { zoneTwin = null; } }
+let zoneTwin = null;                  // danger zones + per-camera calibration (for drawing zones on the camera views)
+async function loadZones() {
+  try { const r = await api('/api/zones'); zoneTwin = {zones: r.zoneset.zones, cal: r.calibration || {},
+    status: Object.fromEntries(((r.health || {}).zones || []).map(z => [z.id, z]))}; } catch { zoneTwin = null; }
+}
 function projectInv(Hinv, [x, y]) {
   const [a, b, c] = Hinv; const w = c[0] * x + c[1] * y + c[2];
   return [(a[0] * x + a[1] * y + a[2]) / w, (b[0] * x + b[1] * y + b[2]) / w];
@@ -460,18 +463,25 @@ function renderOverlays() {
     g.textBaseline = 'middle';
     const small = box.width < 480;
     // danger zones (floor polygons projected into this camera through its alignment)
-    const al = layers.danger && zoneTwin && (zoneTwin.alignments || {})[c.name];
-    if (al && al.Hinv) for (const z of zoneTwin.zones) {
+    const cc = layers.danger && zoneTwin && zoneTwin.cal[c.name];
+    const al = cc && ((cc.validated && cc.validated.Hinv && cc.validated) || (cc.approximate && cc.approximate.Hinv && cc.approximate));
+    if (al) for (const z of zoneTwin.zones) {
       if (!z.enabled) continue;
+      const mon = (zoneTwin.status[z.id] || {}).coverage === 'monitoring';
       const pts = z.polygon.map(p => projectInv(al.Hinv, p)).map(([x, y]) => [ox + x / 2304 * vw * s, oy + y / 1296 * vh * s]);
       g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
-      g.fillStyle = 'rgba(255,77,79,.14)'; g.fill(); g.strokeStyle = 'rgba(255,77,79,.9)'; g.lineWidth = 2; g.stroke();
-      label(g, z.name, pts[0][0], pts[0][1], 'rgba(255,77,79,.9)', '#fff', box.width);
+      g.fillStyle = mon ? 'rgba(255,77,79,.14)' : 'rgba(160,160,160,.12)'; g.fill();
+      g.setLineDash(al.tier === 'validated' ? [] : [6, 5]); g.strokeStyle = mon ? 'rgba(255,77,79,.9)' : 'rgba(180,180,180,.9)'; g.lineWidth = 2; g.stroke(); g.setLineDash([]);
+      label(g, `${z.name}${mon ? '' : al.tier === 'validated' ? ' · not monitoring' : ' · approximate preview - not monitoring'}`, pts[0][0], pts[0][1],
+            mon ? 'rgba(255,77,79,.9)' : 'rgba(90,90,90,.9)', '#fff', box.width);
     }
-    if (layers.danger) for (const p of tracks) if (p.zone && p.zone.zones && p.zone.zones.length) {
-      const [X, Y, W, H] = map(p.box);
-      g.save(); g.lineWidth = 4; g.strokeStyle = '#ff2d2d'; g.strokeRect(X - 3, Y - 3, W + 6, H + 6); g.restore();
-      label(g, `IN DANGER ZONE · ${p.zone.zones.join(', ')}`, X, Y + H + 32, '#ff2d2d', '#fff', box.width);
+    if (layers.danger) for (const p of tracks) if (p.zone && p.zone.states && p.zone.states.length) {
+      const st = p.zone.states, [X, Y, W, H] = map(p.box);
+      const inside = st.includes('inside') || st.includes('candidate_exit'), cand = st.includes('candidate_inside');
+      const col = inside ? '#ff2d2d' : cand ? '#ffb020' : '#9aa4b2';
+      g.save(); g.lineWidth = inside ? 4 : 2; g.strokeStyle = col; g.setLineDash(inside ? [] : [5, 4]); g.strokeRect(X - 3, Y - 3, W + 6, H + 6); g.restore();
+      label(g, inside ? 'IN DANGER ZONE' : cand ? 'Possible entry - confirming' : 'Estimated position in zone (not monitored)',
+            X, Y + H + 32, col, inside ? '#fff' : '#111', box.width);
     }
     // people: idle = white outline (always visible), checking = dashed amber, confirmed = solid red
     for (const p of [...tracks].sort((a, b) => (a.state === 'idle') - (b.state === 'idle')).reverse()) {

@@ -60,8 +60,10 @@ from app import server  # noqa: E402
 from app.posture.service import FrameRef, PostureService  # noqa: E402
 from app.posture.store import PostureStore  # noqa: E402
 from app.streamhealth import epoch_change, fps_in_window, stream_state  # noqa: E402
-from app.zones import alerts as zone_alerts  # noqa: E402
-from app.zones.monitor import ZoneMonitor  # noqa: E402
+from app.spatial.calibration import CalibrationStore, CameraCalibration  # noqa: E402
+from app.spatial.service import SpatialService  # noqa: E402
+from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
+from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
 
 log = logging.getLogger("phonewatch")
@@ -184,14 +186,27 @@ class App:
         except Exception:
             log.exception("sleep_posture disabled: configuration or storage error")
         self.reid = self._make_reid()                # same-day anonymous re-identification: SHADOW, off by default
-        # danger zones (digital twin): alerts via their own outbox kind; a failure here never stops detection
-        self.zones = None
+        # spatial layer (one calibration per camera) + danger zones: own worker, own outbox kind, dashboard-only by
+        # default; any failure leaves them off and never stops detection (docs/SPATIAL.md, docs/ZONES.md)
+        self.spatial = self.zones = self.zone_worker = None
+        self._spatial_pub: dict[str, float] = {}
         try:
             zc = self.cfg.get("zones") or {}
+            self.calib_store = CalibrationStore(st["db"], "data/calib")
             self.zone_store = ZoneStore(st["db"], zc.get("image_dir", "data/zones"))
-            self.zones = ZoneMonitor(zc, self.zone_store.load())
+            self._import_legacy_alignments()
+            self.spatial = SpatialService(self.calib_store, self.W, self.H, self.cfg.get("spatial") or {})
+            self.zones = ZoneEngine(self.zone_store.load([c.name for c in self.cams]), zc)
+            n = self.zone_store.reconcile_open()
+            if n:
+                log.info("danger zones: %d visit(s) left open by the previous process closed as 'restart'", n)
+            self.zone_worker = ZoneWorker(self.zone_store, lambda: self.cfg.get("zones") or {}, self.tg,
+                                          server.hub.publish).start()
+            if self.reid is not None:
+                self.reid.spatial = self.spatial          # identity geometry uses the same calibration layer
         except Exception:
-            log.exception("danger zones disabled: storage or configuration error")
+            self.spatial = self.zones = self.zone_worker = None
+            log.exception("spatial / danger zones disabled: storage or configuration error")
         self.apply_live()
         # alert snapshots, DB writes and Telegram hand-off run here, never on the video thread
         self._jobs: queue.Queue = queue.Queue(maxsize=500)
@@ -217,6 +232,8 @@ class App:
                 log.error("sleep_posture settings rejected: %s", e)
         if getattr(self, "zones", None) is not None:
             self.zones.configure(self.cfg.get("zones") or {})
+        if getattr(self, "spatial", None) is not None:
+            self.spatial.configure(self.cfg.get("spatial") or {})
         reid = getattr(self, "reid", None)
         if reid is not None:                         # live identity switches (Settings); read by the next step()
             eng = (self.cfg.get("reid") or {}).get("engine") or {}
@@ -440,7 +457,9 @@ class App:
                 j = match_pose(box, pose_boxes)
                 kp[tid] = kpts[j] if j >= 0 else None
         rlabels = self._reid_frame(buf, fm, cam, judged, keys, kp, frame_ts, wall, mono) if self.reid else {}
-        zview = self._zone_frame(buf, fm, cam, judged, keys, kp, mono, wall) if self.zones is not None else {}
+        detb = {int(om.object_id): float(om.confidence) >= 0 for om, _ in persons}   # tracker-only boxes: conf < 0
+        zview = self._spatial_frame(buf, fm, cam, judged, keys, kp, detb, pose is not None, rlabels, mono, wall) \
+            if self.spatial is not None else {}
         dets = [PhoneDet(b, float(om.confidence), self._parent_id(om)) for om, b in phone_objs]
         ev = associate(judged, kp, dets, self.cfg["pose"]["kp_conf"], rules["max_wrist_dist_sw"])
         if self.posture is not None and self.posture.enabled:
@@ -518,39 +537,74 @@ class App:
         cam.epoch_reasons[why] = cam.epoch_reasons.get(why, 0) + 1
         log.info("%s: stream epoch %d (%s)", cam.name, cam.epoch, why)
         diag.info(json.dumps({"event": "stream_epoch", "camera": cam.name, "epoch": cam.epoch, "why": why}))
-        for layer in (self.posture, getattr(self, "reid", None), getattr(self, "zones", None)):
+        for layer in (self.posture, getattr(self, "reid", None), getattr(self, "zones", None),
+                      getattr(self, "spatial", None)):
             if layer is not None:
                 try:
                     layer.camera_reset(cam.name)
                 except Exception:
                     self.counts["epoch_hook_errors"] = self.counts.get("epoch_hook_errors", 0) + 1
 
-    def _zone_frame(self, buf, fm, cam, judged, keys, kp, mono, wall) -> dict:
-        """Danger zones on the video thread: projection + dwell only; snapshot/DB/Telegram go to the event worker."""
+    def _spatial_frame(self, buf, fm, cam, judged, keys, kp, detb, pose_ran, rlabels, mono, wall) -> dict:
+        """Video thread: observations (arithmetic), zone state machine (dict updates), non-blocking admission of
+        qualified / ended visits to the zone worker; a half-size frame is copied only when something is admitted."""
         try:
-            people = [(tid, keys[tid].gen, box, kp.get(tid)) for tid, box in judged.items()]
-            view, fire = self.zones.frame(cam.name, cam.epoch, mono, people, self.cfg["pose"]["kp_conf"])
-            if fire:
-                surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)
-                rgba = np.array(surf[::2, ::2], copy=True, order="C")          # half size: snapshot only
-                for f in fire:
-                    f["wall"] = wall - (mono - f["t"])
-                try:
-                    self._jobs.put_nowait(("zone", cam, rgba, fire))
-                except queue.Full:
-                    self.counts["event_queue_full"] += 1
+            t0 = time.perf_counter()
+            people = [(tid, keys[tid].gen, box, kp.get(tid), detb.get(tid, True)) for tid, box in judged.items()]
+            obs = self.spatial.frame(cam.name, self.mgr.session, cam.epoch, int(fm.frame_num), mono, wall, people,
+                                     pose_ran, rlabels)
+            view = {}
+            if self.zones is not None:
+                for o in obs:
+                    self.zones.observe(o, mono)
+                pend = [v for v in self.zones.pending() if v.key[0][0] == cam.name]
+                if pend:
+                    surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)
+                    rgba = np.array(surf[::2, ::2], copy=True, order="C")
+                    zmap = {z.id: z for z in self.zones.zs.zones}
+                    cal = (self.spatial.cals.get(cam.name) or {}).get("validated")
+                    for v in pend:
+                        z = zmap.get(v.zone_id)
+                        if z is not None and self.zone_worker.offer(("qualified", event_from_visit(v, z, cal, {}), rgba)):
+                            self.zones.ack(v)
+                for v, reason, ew in self.zones.take_ended():
+                    o = v.last_obs
+                    item = ("ended", {"event_key": v.id, "camera": o.camera, "reason": reason, "ended_at": ew,
+                                      "last_supported_at": o.wall})
+                    if not self.zone_worker.offer(item):
+                        self.zones.ended.append((v, reason, ew))        # retried next frame, counted as overflow
+                for (okey, zid), vv in list(self.zones.visits.items()):
+                    if okey[0] == cam.name:
+                        view.setdefault(okey[3], {"zones": [], "states": []})
+                        view[okey[3]]["zones"].append(zid)
+                        view[okey[3]]["states"].append(vv.state)
+                for (okey, zid), pz in list(self.zones.possible.items()):
+                    if okey[0] == cam.name:
+                        view.setdefault(okey[3], {"zones": [], "states": []})
+                        view[okey[3]]["zones"].append(zid)
+                        view[okey[3]]["states"].append("possible_estimated")
+            if mono - self._spatial_pub.get(cam.name, 0.0) >= 0.2:          # <= 5 Hz per camera to the twin
+                self._spatial_pub[cam.name] = mono
+                server.hub.publish({"type": "spatial", "camera": cam.name, "t": wall, "epoch": cam.epoch,
+                                    "frame": int(fm.frame_num), "people": self.spatial.view(obs)})
+            self.lat.setdefault("spatial_ms", Lat()).add((time.perf_counter() - t0) * 1000)
             return view
         except Exception:
             self.counts["zone_errors"] = self.counts.get("zone_errors", 0) + 1
             if self.counts["zone_errors"] in (1, 100, 10000):
-                log.exception("danger-zone hook failed (%d) - detection unaffected", self.counts["zone_errors"])
+                log.exception("spatial / zone hook failed (%d) - detection unaffected", self.counts["zone_errors"])
             return {}
 
-    def _zone_alert(self, cam, rgba, fire):
-        """Event worker: record every fired visit; snapshot + Telegram for non-duplicates (app/zones/alerts.py)."""
-        zone_alerts.handle(fire, cam.name, rgba, store=self.zone_store, twin=self.zones.twin, tg=self.tg,
-                           cfg=self.cfg.get("zones") or {}, telegram_on=self.cfg["alerting"].get("telegram_enabled", True),
-                           publish=server.hub.publish)
+    def _import_legacy_alignments(self):
+        """The previous release stored click-alignments inside the twin: keep them as APPROXIMATE preview only."""
+        have = self.calib_store.active()
+        for cam, a in self.zone_store.legacy_alignments().items():
+            if cam in have or len(a.get("img_pts") or []) < 4:
+                continue
+            c = CameraCalibration(cam, "approximate", 0, {"src_w": self.W, "src_h": self.H, "dst_w": self.W,
+                                                          "dst_h": self.H}, a["img_pts"], a["floor_pts"]).fit()
+            self.calib_store.save(c, "migration")
+            log.info("spatial: imported the old %s alignment as an APPROXIMATE preview (not used for monitoring)", cam)
 
     def _posture_offer(self, buf, fm, cam, frame, judged, kp, ev, pose_ran):
         """Hand the pose observations to the posture worker (dict/array copies only; never blocks, never raises)."""
@@ -720,6 +774,8 @@ class App:
         try:
             self._on_transitions(self.mgr.tick(now), "vlm")
             self._on_transitions(self.fpi.tick(now), "fpi")
+            if self.zones is not None:
+                self.zones.tick(now, time.time())
             if now - getattr(self, "_forget_t", 0.0) > 30:
                 self._forget_t = now
                 alive = {ep.key for ep in self.mgr.episodes()} | {
@@ -777,10 +833,6 @@ class App:
             j = self.cfg["judge"]
             self.samples.add(r.job.capture_wall, cam.name, r.job.key.tid, verdict, r.answer, r.ms,
                              j["prompt"], j["crop_margin"], j["crop_max"], r.jpeg, yolo_reason=r.job.hint)
-            return
-        if kind == "zone":
-            _, cam, rgba, fire = job
-            self._zone_alert(cam, rgba, fire)
             return
         if kind == "snapshot":
             _, cam, rgba, boxes = job
@@ -1025,7 +1077,7 @@ class App:
             "telegram": {"ok": tg_ok, **tg, "ack_ms": self.lat["telegram_ack_ms"].summary()},
             # EXPERIMENTAL, never part of the overall status: its failure must not mark detection degraded
             "sleep_posture": (self.posture.health() if self.posture is not None else {"state": "unavailable"}),
-            "zones": (self.zones.health() if self.zones is not None else {"enabled": False}),
+            "zones": (self.zone_health() if self.zones is not None else {"enabled": False, "state": "unavailable"}),
             # EXPERIMENTAL, never part of the overall status
             "reid": ({**self.reid.health(), "hook_errors": self.counts.get("reid_errors", 0),
                       "copy_ms": self.lat["reid_copy_ms"].summary()} if self.reid else {"enabled": False}),
@@ -1033,6 +1085,19 @@ class App:
             "cameras": cams,
             "judge": {"mode": self.judge_mode, "active": ver_state},
         }
+
+    def zone_health(self, cameras=None) -> dict:
+        """'monitoring' means usable coverage NOW: zones on, camera fresh, validated calibration, worker alive."""
+        now = time.monotonic()
+        stall = self.cfg.get("watchdog", {}).get("stall_s", 20)
+        cams = {c.name: (c.state(now, stall) == "healthy" and self.spatial.calibration_status(c.name)["monitoring"])
+                for c in self.cams if cameras is None or c.name in cameras}
+        return {"enabled": self.zones.enabled, "zones": self.zones.status(cams),
+                "cameras": {c: self.spatial.calibration_status(c) | {"fresh_and_calibrated": ok} for c, ok in cams.items()},
+                "engine": dict(self.zones.stats), "worker": self.zone_worker.health() if self.zone_worker else None,
+                "spatial": dict(self.spatial.stats), "notifications": {
+                    "telegram_enabled": bool((self.cfg.get("zones") or {}).get("telegram_enabled")),
+                    "approved": bool((self.cfg.get("zones") or {}).get("notifications_approved"))}}
 
     def _log_stats(self):
         """One compact line per minute: the numbers used to compare posture analysis off vs on (no names, no ids)."""
@@ -1053,7 +1118,12 @@ class App:
                     "reid": ({k: v for k, v in self.reid.health().items() if k in ("state", "queue", "done", "dropped_full",
                                "dropped_stale", "queue_age_ms_p95", "embed_ms_p50", "tracklets_active", "identities", "possible",
                                "appearance_links", "errors")} if self.reid else None),
-                    "reid_copy_ms": self.lat["reid_copy_ms"].summary() if "reid_copy_ms" in self.lat else None}
+                    "reid_copy_ms": self.lat["reid_copy_ms"].summary() if "reid_copy_ms" in self.lat else None,
+                    "spatial_ms": self.lat["spatial_ms"].summary() if "spatial_ms" in self.lat else None,
+                    "zones": ({"spatial": dict(self.spatial.stats), "engine": dict(self.zones.stats),
+                               "worker": self.zone_worker.health() if self.zone_worker else None,
+                               "coverage": {z["id"]: z["coverage"] for z in self.zone_health()["zones"]}}
+                              if self.zones is not None else None)}
             log.info("pipeline.stats %s", json.dumps(line, sort_keys=True, default=str))
             diag.info(json.dumps({"event": "stats", "t": time.time(), **line}, sort_keys=True, default=str))
         except Exception:

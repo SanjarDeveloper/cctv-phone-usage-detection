@@ -77,24 +77,43 @@ class ReidRuntime:
         self._stop = threading.Event()
         self._last_move_check: dict[str, float] = {}
         self._last_step = 0.0
+        self.spatial = None          # set by the app: the ONE authoritative calibration layer (app/spatial)
 
     def geometry_ok(self, cam: str) -> bool:
+        if self.spatial is not None:
+            c = (self.spatial.cals.get(cam) or {}).get("validated")
+            return bool(c and c.monitoring_ok and not self.spatial.store.state.get(cam))
         h = self.health_by_cam.get(cam)
         return bool(h and h.geometry_ok)
+
+    def _floor(self, camera, box, kps, kp_conf):
+        """Floor position for identity geometry: validated calibration + ground-contact evidence only."""
+        if self.spatial is not None:
+            if not self.geometry_ok(camera):
+                return None
+            from app.spatial.frames import apply_h
+            from app.spatial.observation import ground_estimate
+            c = self.spatial.cals[camera]["validated"]
+            ge = ground_estimate(box, kps, kps is not None, self.H)
+            if ge.source != "ground_contact":
+                return None
+            xy = apply_h(c.H, ge.px)
+            return xy if c.in_region(xy) else None
+        cal = self.cals.get(camera)
+        if cal is None or not self.geometry_ok(camera):
+            return None
+        gp = G.ground_point(box, kps, kp_conf, self.H)        # visible ankles only, never a box bottom
+        return cal.to_floor(gp) if gp else None
 
     # ---------------------------------------------------------------- video thread
     def frame(self, camera: str, session: str, epoch: int, t_arrival: float, wall: float, people: list,
               kp_conf: float = 0.4):
         """people: [(tracker_id, generation, box, keypoints or None)] of ONE frame of ONE camera."""
         labels, want = {}, []
-        cal = self.cals.get(camera)
         boxes = [p[2] for p in people]
         eng = self.engine
         for tid, gen, box, kps in people:
-            floor = None
-            if cal is not None and self.geometry_ok(camera):
-                gp = G.ground_point(box, kps, kp_conf, self.H)        # visible ankles only, never a box bottom
-                floor = cal.to_floor(gp) if gp else None
+            floor = self._floor(camera, box, kps, kp_conf)
             key = eng.observe(camera, session, epoch, tid, gen, t_arrival, box, floor, now_wall=wall)
             if key is None:
                 continue

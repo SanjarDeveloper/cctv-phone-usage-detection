@@ -138,8 +138,7 @@ def reid_demo():
             now = _t.time()
             for cam, lst in people.items():
                 labels, _ = rt.frame(cam, "demo", 0, now, now, [(tid, 1, box, None) for tid, _, box in lst])
-                zmon = getattr(server._core, "zones", None)
-                zview = zmon.frame(cam, 0, now, [(tid, 1, box, None) for tid, _, box in lst])[0] if zmon else {}
+                zview = {}
                 if i % 10 == 0:
                     for tid, who, _ in lst:
                         key = next(k for k, tr in rt.engine.tracklets.items() if tr.camera == cam and k.endswith(f"|{tid}|1") and not tr.closed)
@@ -162,6 +161,86 @@ def reid_demo():
     return rt
 
 
+def zones_demo(core, data: Path):
+    """SYNTHETIC spatial layer for the twin UI: a validated calibration made from a known synthetic homography, a
+    lounge test zone, and two synthetic people (one walking a loop through the zone, one standing) fed through the
+    REAL SpatialService + ZoneEngine + ZoneWorker. Nothing here is a real camera or a real person."""
+    import threading
+    import time as _t
+    import numpy as np
+    from app.reid.geometry import project
+    from app.spatial.calibration import CalibrationStore, CameraCalibration
+    from app.spatial.frames import FrameTransform
+    from app.spatial.service import SpatialService
+    from app.zones.alerts import ZoneWorker, event_from_visit
+    from app.zones.engine import ZoneEngine
+    from app.zones.store import ZoneStore
+    core.W, core.H = 2304, 1296
+    for f in list(data.glob("zones_demo.db*")):
+        f.unlink()
+    db = str(data / "zones_demo.db")
+    Hs = {"office1": np.array([[-0.0052, 0.0, 12.0], [0.0, -0.0062, 8.0], [0.0, 0.00005, 1.0]]),
+          "office2": np.array([[0.0052, 0.0, 0.0], [0.0, 0.0062, 0.0], [0.0, 0.00005, 1.0]])}
+    core.calib_store = CalibrationStore(db, str(data / "calib"))
+    fit = [[200, 300], [2100, 320], [2000, 1250], [300, 1200], [1150, 700]]
+    val = [[700, 900], [1600, 500]]
+    for cam, H in Hs.items():
+        c = CameraCalibration(cam, "validated", 0, FrameTransform(2304, 1296, 2304, 1296).as_dict(), fit,
+                              project(H, fit).tolist(), val, project(H, val).tolist()).fit()
+        core.calib_store.save(c, "demo")
+    core.spatial = SpatialService(core.calib_store, 2304, 1296)
+    core.zone_store = ZoneStore(db, str(data / "zones"))
+    core.zone_store.save({"room": {"width_m": 12, "depth_m": 8, "height_m": 3},
+                          "zones": [{"id": "lounge", "name": "Lounge (test)", "polygon": [[9.2, 5.4], [11.6, 5.4], [11.6, 7.6], [9.2, 7.6]]}]},
+                         0, "demo", ["office1", "office2"])
+    core.zones = ZoneEngine(core.zone_store.load(["office1", "office2"]), {})
+    core.zone_worker = ZoneWorker(core.zone_store, lambda: {}, None, server.hub.publish).start()
+
+    def zone_health(cameras=None):
+        cams = {c: core.spatial.calibration_status(c)["monitoring"] for c in ("office1", "office2") if cameras is None or c in cameras}
+        return {"enabled": True, "zones": core.zones.status(cams), "engine": dict(core.zones.stats),
+                "cameras": {c: core.spatial.calibration_status(c) | {"fresh_and_calibrated": ok} for c, ok in cams.items()},
+                "worker": core.zone_worker.health(), "spatial": dict(core.spatial.stats),
+                "notifications": {"telegram_enabled": False, "approved": False}}
+    core.zone_health = zone_health
+
+    def kps(fx, fy):
+        k = np.zeros((17, 3))
+        for i, (dx, dy) in {5: (-20, -330), 6: (20, -330), 11: (-15, -180), 12: (15, -180), 13: (-12, -90),
+                            14: (12, -90), 15: (-10, 0), 16: (10, 0)}.items():
+            k[i] = (fx + dx, fy + dy, 0.9)
+        return k
+
+    def run():
+        i = 0
+        Hinv = np.linalg.inv(Hs["office2"])
+        while True:
+            t = _t.monotonic()
+            a = t * 0.25
+            walker = (8.5 + 2.2 * np.cos(a), 5.0 + 2.0 * np.sin(a))           # loop through the lounge
+            stander = (3.0, 3.0)
+            ppl = []
+            for tid, xy in ((21, walker), (22, stander)):
+                fx, fy = project(Hinv, [xy])[0]
+                ppl.append((tid, 1, (fx - 40, fy - 420, fx + 40, fy + 3), kps(fx, fy), True))
+            obs = core.spatial.frame("office2", "demo", 0, i, t, _t.time(), ppl, True)
+            for o in obs:
+                core.zones.observe(o, t)
+            for v in core.zones.pending():
+                z = next(z for z in core.zones.zs.zones if z.id == v.zone_id)
+                if core.zone_worker.offer(("qualified", event_from_visit(v, z, None, {}), None)):
+                    core.zones.ack(v)
+            for v, reason, ew in core.zones.take_ended():
+                core.zone_worker.offer(("ended", {"event_key": v.id, "camera": "office2", "reason": reason, "ended_at": ew}))
+            core.zones.tick(t, _t.time())
+            if i % 2 == 0:
+                server.hub.publish({"type": "spatial", "camera": "office2", "t": _t.time(), "epoch": 0, "frame": i,
+                                    "people": core.spatial.view(obs)})
+            i += 1
+            _t.sleep(0.1)
+    threading.Thread(target=run, daemon=True, name="zones-demo").start()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8031)
@@ -173,21 +252,7 @@ def main():
     data = Path(tempfile.gettempdir()) / "numenor_assistant_dev"
     data.mkdir(parents=True, exist_ok=True)
     server._core = Core(data)
-    # danger zones (synthetic): a demo room, a zone, and an approximate alignment for both demo cameras
-    from app.zones.model import Alignment, Twin, Zone
-    from app.zones.monitor import ZoneMonitor
-    from app.zones.store import ZoneStore
-    core = server._core
-    core.W, core.H = 2304, 1296
-    for f in data.glob("zones_demo.db*"):
-        f.unlink()
-    core.zone_store = ZoneStore(str(data / "zones_demo.db"), str(data / "zones"))
-    img = [[0, 1296], [2304, 1296], [1900, 300], [400, 300]]
-    demo = Twin(width_m=12, depth_m=8, zones=[Zone("zdemo", "Press area", [[5, 5], [8, 5], [8, 7.5], [5, 7.5]])])
-    demo.alignments = {"office1": Alignment("office1", img, [[0, 8], [12, 8], [10, 0], [2, 0]]).fit(),
-                       "office2": Alignment("office2", img, [[12, 0], [0, 0], [2, 8], [10, 8]]).fit()}
-    core.zone_store.save(demo.to_dict(), 0, "demo")
-    core.zones = ZoneMonitor({"dwell_s": 2}, core.zone_store.load())
+    zones_demo(server._core, data)
     if a.reid_demo:
         server._core.reid = reid_demo()
     server._auth = Auth(str(data / "auth.db"))

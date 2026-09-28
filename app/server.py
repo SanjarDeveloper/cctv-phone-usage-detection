@@ -209,6 +209,11 @@ def _health_for(p, h: dict) -> dict:
     h["cameras"] = [c for c in h.get("cameras", []) if c.get("name") in a]
     if isinstance(h.get("video"), dict):
         h["video"] = {**h["video"], "cameras": [c for c in h["video"].get("cameras", []) if c.get("name") in a]}
+    if isinstance(h.get("zones"), dict) and _core is not None and hasattr(_core, "zone_health"):
+        try:
+            h["zones"] = _core.zone_health(cameras=a)
+        except Exception:
+            h["zones"] = {"state": "unavailable"}
     return h
 
 
@@ -640,36 +645,90 @@ def posture_review(eid: int, body: dict = Body(...), p: Principal = Depends(writ
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- danger zones / digital twin
+# ---------------------------------------------------------------- spatial layer, danger zones, 3D scene
+# Static room layout (furniture) is shared with every signed-in user (it shows no camera content); live people,
+# zone events, calibration images and camera names are filtered by camera access. Edits: superadmin + CSRF + audit.
 def _zones():
-    if getattr(_core, "zones", None) is None:
-        raise HTTPException(404, "danger zones are not available")
+    if getattr(_core, "zones", None) is None or getattr(_core, "spatial", None) is None:
+        raise HTTPException(404, "danger zones / spatial layer are not available")
     return _core
+
+
+def _cal_public(c: dict | None, include_h: bool) -> dict | None:
+    if not c:
+        return None
+    keep = ("tier", "version", "status", "fit_error_m", "val_error_m", "val_errors_m", "region", "created", "created_by",
+            "transform", "captured_at")
+    d = {k: c.get(k) for k in keep}
+    if include_h:
+        d["H"], d["Hinv"] = c.get("H"), c.get("Hinv")
+        d["fit_img"], d["fit_world"], d["val_img"], d["val_world"] = (c.get("fit_img"), c.get("fit_world"),
+                                                                      c.get("val_img"), c.get("val_world"))
+    return d
 
 
 @app.get("/api/zones")
 def zones_get(p: Principal = Depends(viewer)):
+    from dataclasses import asdict
     c = _zones()
     a = cameras_for(p)
-    tw = c.zones.twin.to_dict()
-    tw["alignments"] = {k: v for k, v in tw["alignments"].items() if a is None or k in a}
-    return {"twin": tw, "health": c.zones.health(), "events": c.zone_store.events(20, cameras=a),
-            "frame": {"width": c.W, "height": c.H},
-            "cameras": [x.name for x in c.cams if _camera_ok(p, x.name)],
-            "can_edit": p.session is not None and p.session.role == "superadmin"}
+    allowed = [x.name for x in c.cams if a is None or x.name in a]
+    cals = {cam: {t: _cal_public(asdict(v) if v else None, True) for t, v in d.items()}
+            for cam, d in c.spatial.cals.items() if cam in allowed}
+    scene, rev = c.zone_store.scene()
+    return {"zoneset": c.zones.zs.to_dict(), "health": c.zone_health(cameras=set(allowed)),
+            "events": c.zone_store.events(30, cameras=a), "calibration": cals, "cameras": allowed,
+            "frame": {"width": c.W, "height": c.H}, "scene": scene, "scene_revision": rev,
+            "can_edit": p.session is not None and p.session.role == "superadmin",
+            "viewer_3d": bool((c.cfg.get("spatial") or {}).get("viewer_3d", False))}
 
 
 @app.put("/api/zones")
 def zones_put(body: dict = Body(...), p: Principal = Depends(admin)):
     c = _zones()
     try:
-        t = c.zone_store.save(body.get("twin") or {}, int(body.get("version", -1)), p.name)
+        zs = c.zone_store.save(body.get("zoneset") or {}, int(body.get("version", -1)), p.name, [x.name for x in c.cams])
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     except (ValueError, TypeError, KeyError) as e:
         raise HTTPException(400, str(e)[:200])
-    c.zones.set_twin(t)
-    return {"ok": True, "version": t.version, "twin": t.to_dict()}
+    c.zones.set_zoneset(zs, time.time())
+    return {"ok": True, "version": zs.version, "zoneset": zs.to_dict()}
+
+
+@app.put("/api/scene")
+def scene_put(body: dict = Body(...), p: Principal = Depends(admin)):
+    c = _zones()
+    objs = body.get("objects")
+    if not isinstance(objs, list) or len(objs) > 400:
+        raise HTTPException(400, "objects must be a list of at most 400 items")
+    import math
+    for o in objs:
+        if not isinstance(o, dict) or not all(isinstance(o.get(k), (int, float)) and math.isfinite(o[k])
+                                              for k in ("x", "y", "w", "d", "h", "rot")):
+            raise HTTPException(400, "every object needs finite x, y, w, d, h, rot")
+        o["type"] = str(o.get("type", "box"))[:30]
+        o["id"] = str(o.get("id", ""))[:40]
+        o["label"] = str(o.get("label", ""))[:60]
+        o["measured"] = bool(o.get("measured", False))
+    try:
+        rev = c.zone_store.save_scene({"objects": objs, "provenance": str(body.get("provenance", ""))[:300]},
+                                      int(body.get("revision", -1)), p.name)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True, "revision": rev}
+
+
+@app.get("/api/zones/events/{eid}")
+def zone_event(eid: int, p: Principal = Depends(viewer)):
+    c = _zones()
+    ev = c.zone_store.event(eid)
+    if not ev or not _camera_ok(p, ev["camera"]):
+        raise HTTPException(404)
+    ev["has_image"] = bool(ev.pop("image_path", None))
+    ev.pop("image_error", None)
+    ev["reviews"] = c.zone_store.reviews(eid)
+    return ev
 
 
 @app.get("/api/zones/events/{eid}/image")
@@ -680,9 +739,25 @@ def zone_event_image(eid: int, p: Principal = Depends(viewer)):
     return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
-@app.get("/api/zones/frame/{camera}")
-def zone_frame(camera: str, p: Principal = Depends(admin)):
-    """A current still of one camera for the alignment wizard (from go2rtc on localhost)."""
+@app.post("/api/zones/events/{eid}/review")
+def zone_event_review(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    c = _zones()
+    ev = c.zone_store.event(eid)
+    if not ev or not _camera_ok(p, ev["camera"]):
+        raise HTTPException(404)
+    try:
+        c.zone_store.review(eid, str(body.get("review", "")), p.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+_SNAPS: dict = {}          # snapshot id -> (camera, path, src size, captured_at) - calibration wizard, bounded
+
+
+@app.post("/api/spatial/snapshot/{camera}")
+def spatial_snapshot(camera: str, p: Principal = Depends(admin)):
+    """Capture a timestamped still (source resolution) for the calibration wizard; kept on disk as the reference."""
     cam = next((x for x in _core.cams if x.name == camera), None)
     if cam is None:
         raise HTTPException(404, "unknown camera")
@@ -693,7 +768,70 @@ def zone_frame(camera: str, p: Principal = Depends(admin)):
         raise HTTPException(502, "video service unreachable")
     if r.status_code != 200 or not r.content:
         raise HTTPException(502, "no frame from the camera right now")
-    return Response(r.content, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(502, "unreadable frame")
+    ts = time.time()
+    d = Path("data/calib")
+    d.mkdir(parents=True, exist_ok=True)
+    sid = f"{camera}_{int(ts * 1000)}"
+    path = d / f"snap_{sid}.jpg"
+    path.write_bytes(r.content)
+    _SNAPS[sid] = (camera, str(path), (img.shape[1], img.shape[0]), ts)
+    for k in list(_SNAPS)[:-20]:
+        _SNAPS.pop(k, None)
+    return {"snapshot_id": sid, "captured_at": ts, "source_size": [img.shape[1], img.shape[0]],
+            "processed_size": [_core.W, _core.H], "url": f"/api/spatial/snapshot/{sid}.jpg"}
+
+
+@app.get("/api/spatial/snapshot/{sid}.jpg")
+def spatial_snapshot_img(sid: str, p: Principal = Depends(admin)):
+    s = _SNAPS.get(sid)
+    if not s:
+        raise HTTPException(404)
+    return FileResponse(s[1], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/spatial/calibration/{camera}")
+def spatial_calibrate(camera: str, body: dict = Body(...), p: Principal = Depends(admin)):
+    """Fit + validate one camera. Points are [px, py, X, Y]: pixels on the SNAPSHOT (source resolution), world metres
+    measured by the operator. tier 'validated' needs independent validation points; 'approximate' is preview only."""
+    import cv2
+    from app.spatial.calibration import CameraCalibration
+    from app.spatial.frames import FrameTransform
+    c = _zones()
+    s = _SNAPS.get(str(body.get("snapshot_id", "")))
+    if not s or s[0] != camera:
+        raise HTTPException(400, "take a fresh snapshot of this camera first")
+    tier = body.get("tier")
+    if tier not in ("validated", "approximate"):
+        raise HTTPException(400, "tier must be validated or approximate")
+    ft = FrameTransform(s[2][0], s[2][1], c.W, c.H)
+    try:
+        fit = [[float(v) for v in r] for r in body.get("fit") or []]
+        val = [[float(v) for v in r] for r in body.get("validation") or []]
+        if any(len(r) != 4 for r in fit + val) or len(fit) > 40 or len(val) > 40:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise HTTPException(400, "points must be [px, py, X, Y] numbers (max 40)")
+    conv = lambda rows: [list(ft.to_processed((r[0], r[1]))) for r in rows]   # noqa: E731
+    cal = CameraCalibration(camera, tier, 0, ft.as_dict(), conv(fit), [r[2:] for r in fit], conv(val), [r[2:] for r in val],
+                            captured_at=s[3]).fit()
+    if not (cal.status == "valid" or (tier == "approximate" and cal.status == "approximate")):
+        return {"ok": False, "status": cal.status, "fit_error_m": cal.fit_error_m, "val_errors_m": cal.val_errors_m}
+    gray = cv2.resize(cv2.imread(s[1], cv2.IMREAD_GRAYSCALE), (192, 108))
+    c.calib_store.save(cal, p.name, gray)
+    c.spatial.reload()
+    c.zones.calibration_changed(camera, time.time())
+    return {"ok": True, "status": cal.status, "version": cal.version, "fit_error_m": cal.fit_error_m,
+            "val_errors_m": cal.val_errors_m, "val_error_m": cal.val_error_m}
+
+
+@app.get("/api/spatial/audit")
+def spatial_audit(p: Principal = Depends(admin)):
+    return {"calibration": _zones().calib_store.audit(100)}
 
 
 @app.get("/api/events")

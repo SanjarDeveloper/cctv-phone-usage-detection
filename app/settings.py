@@ -75,15 +75,18 @@ SCHEMA = [
     ("Identity across cameras (experimental)", "reid.engine.app_confirm", "Minimum appearance similarity to merge",
      "float", {"min": 0.6, "max": 0.95, "step": 0.01}, True,
      "higher = fewer wrong merges, more people left unmerged. Not a probability"),
-    # ---- danger zones (digital twin)
+    # ---- danger zones (digital twin) - supplementary monitoring, NOT a safety system
     ("Danger zones", "zones.enabled", "Watch danger zones", "bool", {}, True,
-     "zones are drawn on the Digital twin page; off = no zone checks at all"),
-    ("Danger zones", "zones.dwell_s", "Alert after someone stays inside for (s)", "float", {"min": 0, "max": 30, "step": 0.5}, True,
-     "filters people passing the edge and detection flicker"),
+     "per-zone timing is set on the Digital twin page; only cameras with a VALIDATED calibration monitor zones"),
     ("Danger zones", "zones.telegram_enabled", "Send danger-zone alerts to Telegram", "bool", {}, True,
-     "off = still recorded and shown on the dashboard; phone alerts are not affected"),
-    ("Danger zones", "zones.max_alerts_per_hour", "Danger-zone alerts per hour (max)", "int", {"min": 1, "max": 500}, True,
+     "needs explicit approval (zones.notifications_approved in config) and a zone set to 'telegram'; "
+     "otherwise events stay on the dashboard"),
+    ("Danger zones", "zones.max_alerts_per_hour", "Danger-zone Telegram alerts per hour (max)", "int", {"min": 1, "max": 500}, True,
      "beyond it zone events are recorded but not sent"),
+    ("Danger zones", "spatial.viewer_3d", "3D office view on the Digital twin page", "bool", {}, True,
+     "off = 2D floor plan (also used automatically when the browser has no WebGL)"),
+    ("Danger zones", "spatial.posture_states", "Show estimated sitting / reclining on 3D people", "bool", {}, True,
+     "body-geometry estimate, NOT validated; off = those people show as 'unknown'. Walking/standing come from measured motion"),
     # ---- alerts
     ("Alerts", "alerting.telegram_enabled", "Send Telegram alerts", "bool", {}, True, "off = still logged + shown in the UI"),
     ("Alerts", "alerting.send_end_message", "Send 'resolved' message", "bool", {}, True, ""),
@@ -170,8 +173,8 @@ class Settings:
         set_path(cfg, "judge.prompt", get_path(cfg, "judge.prompt", DEFAULT_PROMPT))
         set_path(cfg, "judge.max_tokens", get_path(cfg, "judge.max_tokens", 4))
         set_path(cfg, "alerting.telegram_enabled", get_path(cfg, "alerting.telegram_enabled", True))
-        for k, v in (("zones.enabled", True), ("zones.dwell_s", 2.0), ("zones.telegram_enabled", True),
-                     ("zones.max_alerts_per_hour", 30)):
+        for k, v in (("zones.enabled", True), ("zones.telegram_enabled", False), ("zones.max_alerts_per_hour", 30),
+                     ("spatial.posture_states", False), ("spatial.viewer_3d", False)):
             set_path(cfg, k, get_path(cfg, k, v))
         for k, v in self.overrides.items():
             set_path(cfg, k, v)

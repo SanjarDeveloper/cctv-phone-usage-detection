@@ -118,3 +118,50 @@ def test_mixed_camera_identity_never_reveals_the_hidden_camera():
     c = api_client(rt, [{"office2"}])
     body = c.get("/api/reid/identities").text
     assert "office1" not in body and "office2" in body
+
+
+def _zone_core(env, tmp_path):
+    import types
+    from app.spatial.calibration import CalibrationStore
+    from app.spatial.service import SpatialService
+    from app.zones.engine import ZoneEngine
+    from app.zones.store import ZoneStore
+    import test_zones as TZ
+    env.W, env.H = 2304, 1296
+    env.calib_store = CalibrationStore(str(tmp_path / "z.db"), str(tmp_path / "calib"))
+    for c in ("office1", "office2"):
+        env.calib_store.save(TZ.validated(c), "t")
+    env.spatial = SpatialService(env.calib_store, 2304, 1296)
+    env.zone_store = ZoneStore(str(tmp_path / "z.db"), str(tmp_path / "img"))
+    env.zones = ZoneEngine(TZ.zoneset())
+    for i, cam in enumerate(("office1", "office2")):
+        env.zone_store.upsert_qualified({"event_key": f"k{i}", "zone_id": "lounge", "zone": "Lounge", "camera": cam,
+                                         "track_id": i, "session": "s", "epoch": 0, "gen": 1, "qualified_at": 1.0,
+                                         "first_inside_at": 0.5, "last_supported_at": 1.0, "dwell_s": 2.0, "floor": (3, 3),
+                                         "zone_version": 1, "calibration": "validated:1", "zone_polygon": [[2, 2], [4, 2], [4, 4]],
+                                         "position_source": "ground_contact", "sigma_m": 0.1, "evidence_ts": 1.0})
+    env.zone_health = lambda cameras=None: {"cameras": {c: {} for c in ("office1", "office2") if cameras is None or c in cameras}}
+    return env
+
+
+def test_zone_routes_respect_camera_access_and_admin_edits(env, tmp_path):
+    _zone_core(env, tmp_path)
+    c = as_user("o2")
+    r = c.get("/api/zones").json()
+    assert r["cameras"] == ["office2"] and set(r["calibration"]) == {"office2"}
+    assert {e["camera"] for e in r["events"]} == {"office2"} and set(r["health"]["cameras"]) == {"office2"}
+    hidden = next(e["id"] for e in env.zone_store.events() if e["camera"] == "office1")
+    assert c.get(f"/api/zones/events/{hidden}").status_code == 404
+    assert c.get(f"/api/zones/events/{hidden}/image").status_code == 404
+    assert c.post(f"/api/zones/events/{hidden}/review", json={"review": "false_alarm"}).status_code == 404
+    assert c.put("/api/zones", json={"zoneset": {}, "version": 0}).status_code == 403          # viewers cannot edit
+    assert c.post("/api/spatial/snapshot/office2").status_code == 403
+    adm = as_user("admin")
+    ok = adm.put("/api/zones", json={"version": 0, "zoneset": {"room": {"width_m": 12, "depth_m": 8},
+                 "zones": [{"id": "l", "name": "Lounge", "polygon": [[1, 1], [3, 1], [3, 3], [1, 3]]}]}})
+    assert ok.status_code == 200 and ok.json()["version"] == 1
+    bad = adm.put("/api/zones", json={"version": 1, "zoneset": {"room": {"width_m": 12, "depth_m": 8},
+                  "zones": [{"id": "l", "name": "x", "polygon": [[0, 0], [4, 4], [4, 0], [0, 4]]}]}})
+    assert bad.status_code == 400 and "self-intersecting" in bad.text
+    nocsrf = client(); login(nocsrf, "admin", USERS["admin"][0])
+    assert nocsrf.put("/api/zones", json={"version": 1, "zoneset": {}}).status_code == 403    # CSRF required
