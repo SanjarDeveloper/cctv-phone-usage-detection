@@ -117,7 +117,7 @@ class Lat:
         return round(s[min(len(s) - 1, int(p / 100 * len(s)))], 1)
 
     def summary(self) -> dict:
-        return {"n": len(self.v), "p50": self.pct(50), "p90": self.pct(90), "p99": self.pct(99)}
+        return {"n": len(self.v), "p50": self.pct(50), "p90": self.pct(90), "p95": self.pct(95), "p99": self.pct(99)}
 
 
 class Breaker:
