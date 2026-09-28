@@ -39,21 +39,26 @@ class Hub:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.clients: set[asyncio.Queue] = set()
         self.allowed: dict = {}         # queue -> set of cameras (absent = all)
+        self.identity_viewers: set = set()   # queues of superadmin sessions: may receive identity labels
 
     def publish(self, msg: dict):
         if self.loop is None or not self.clients:
             return
         data = json.dumps(msg)
-        self.loop.call_soon_threadsafe(self._fanout, data, msg.get("camera"))
+        plain = data
+        if msg.get("type") == "tracks" and any("person" in t for t in msg.get("tracks") or ()):
+            # experimental identity labels (admin-only shadow): stripped for everyone else, server-side
+            plain = json.dumps({**msg, "tracks": [{k: v for k, v in t.items() if k != "person"} for t in msg["tracks"]]})
+        self.loop.call_soon_threadsafe(self._fanout, data, msg.get("camera"), plain)
 
-    def _fanout(self, data, camera=None):
+    def _fanout(self, data, camera=None, plain=None):
         for q in list(self.clients):
             a = self.allowed.get(q)
             if camera is not None and a is not None and camera not in a:
                 continue
             if q.qsize() > 50:          # slow client: drop, don't grow memory
                 continue
-            q.put_nowait(data)
+            q.put_nowait(data if (plain is None or q in self.identity_viewers) else plain)
 
 
 hub = Hub()
@@ -760,6 +765,8 @@ async def ws(sock: WebSocket):
     a = cameras_for(Principal(s))
     if a is not None:
         hub.allowed[q] = a
+    if s.role == "superadmin":
+        hub.identity_viewers.add(q)
     hub.clients.add(q)
     try:
         await sock.send_text(json.dumps({"type": "hello", "health": _health_for(Principal(s), _core.health())}))
@@ -772,6 +779,8 @@ async def ws(sock: WebSocket):
                 if s2 is None:
                     await sock.close(code=4401)
                     return
+                if s2.role != "superadmin":
+                    hub.identity_viewers.discard(q)
                 a = cameras_for(Principal(s2))               # permissions re-checked while the socket lives
                 if a is None:
                     hub.allowed.pop(q, None)
@@ -784,6 +793,7 @@ async def ws(sock: WebSocket):
     finally:
         hub.clients.discard(q)
         hub.allowed.pop(q, None)
+        hub.identity_viewers.discard(q)
 
 
 # ---------------------------------------------------------------- Assistant + people directory

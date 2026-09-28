@@ -453,22 +453,20 @@ function renderOverlays() {
       g.globalAlpha = p.state === 'idle' ? .85 : 1;
       g.strokeRect(X, Y, W, H);
       g.restore();
-      const txt = p.state === 'active' ? tr(`Person ${p.id} · phone use ${Math.round(p.use)} s`)
-        : p.state === 'candidate' ? tr(`Person ${p.id} · checking ${p.credit.toFixed(1)} s`) : tr(`Person ${p.id}`);
-      if (small && p.state === 'idle') label(g, String(p.id), X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
-      else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
-                 p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
-      if (p.person && p.person.pid && (p.person.epoch == null || d.epoch == null || p.person.epoch === d.epoch)) {
-        // same-day ANONYMOUS global id - separate from the local track id and from phone state. It travels in THIS
-        // frame's own track list (same timestamp, same tracker id + generation), so it expires with the frame.
-        // Only a confirmed/reviewed shared identity gets the shared colour; provisional and possible are grey.
-        const pp = p.person, hue = [...(pp.uid || '')].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 0);
-        const firm = pp.state === 'confirmed' || pp.state === 'manually_corrected';
-        const txt = pp.state === 'possible_match' ? `${pp.pid} · possible match ${(pp.possible || []).join('/')}`
-          : pp.state === 'provisional' ? `${pp.pid} · provisional` : pp.state === 'manually_corrected' ? `${pp.pid} · reviewed` : pp.pid;
-        label(g, small ? pp.pid + (firm ? '' : '?') : txt, X, Y + H + 12,
-              firm ? `hsla(${hue},70%,38%,.92)` : 'rgba(60,60,60,.85)', '#fff', box.width);
-      }
+      // same-day ANONYMOUS id (superadmins only; stripped server-side for others). It travels in THIS frame's own
+      // track list (same timestamp, tracker id + generation), so it expires with the frame. A merged identity
+      // (numbered, confirmed/reviewed) REPLACES the local "Person N" and shares its colour across cameras.
+      const pp = p.person && p.person.pid && (p.person.epoch == null || d.epoch == null || p.person.epoch === d.epoch) ? p.person : null;
+      const merged = pp && pp.numbered && (pp.state === 'confirmed' || pp.state === 'manually_corrected');
+      const who = merged ? pp.pid : `Person ${p.id}`;
+      const hue = pp ? [...(pp.uid || '')].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 0) : 0;
+      const txt = p.state === 'active' ? tr(`${who} · phone use ${Math.round(p.use)} s`)
+        : p.state === 'candidate' ? tr(`${who} · checking ${p.credit.toFixed(1)} s`) : merged ? who : tr(who);
+      const bg = p.state !== 'idle' ? col : merged ? `hsla(${hue},70%,38%,.92)` : 'rgba(20,20,20,.85)';
+      if (small && p.state === 'idle') label(g, merged ? pp.pid : String(p.id), X, Y, bg, '#fff', box.width);
+      else label(g, txt, X, Y, bg, p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
+      if (pp && !merged && pp.state === 'possible_match' && (pp.possible || []).length && !small)
+        label(g, `possible match ${pp.possible.join('/')}`, X, Y + H + 12, 'rgba(60,60,60,.85)', '#fff', box.width);
     }
     // EXPERIMENTAL possible sleeping posture: its own colour (violet), dotted inset outline, label at the BOTTOM of
     // the box - independent of the phone state drawn above (a person can have both)

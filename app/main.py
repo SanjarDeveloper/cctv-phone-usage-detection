@@ -570,7 +570,8 @@ class App:
                 if cam.name in self.reid.health_by_cam and self.reid._last_move_check.get(cam.name) == mono:
                     small = np.array(surf[::12, ::12, 1], copy=True)          # green channel, 192 x 108
                     threading.Thread(target=self.reid.check_movement, args=(cam.name, small), daemon=True).start()
-            return {tid: v for tid, v in labels.items() if v} if self.reid.dashboard else {}
+            # labels always travel with the frame; the WebSocket hub strips them for non-superadmins
+            return {tid: v for tid, v in labels.items() if v}
         except Exception:
             self.counts["reid_errors"] = self.counts.get("reid_errors", 0) + 1
             if self.counts["reid_errors"] in (1, 100, 10000):

@@ -319,8 +319,17 @@ def test_shadow_mode_hides_identities_from_viewers_and_labels_from_the_overlay()
     c = api_client(rt, [None])
     assert c.get("/api/reid/identities").status_code == 404
     assert c.get("/api/reid/identities", headers={"x-role": "superadmin"}).status_code == 200
-    src = (ROOT / "app/main.py").read_text(encoding="utf-8")
-    assert "if self.reid.dashboard else {}" in src                   # overlay labels only in dashboard mode
+    import asyncio
+    from app.server import Hub
+    h = Hub()
+    admin, viewer = asyncio.Queue(), asyncio.Queue()
+    h.clients |= {admin, viewer}
+    h.identity_viewers.add(admin)
+    msg = {"type": "tracks", "camera": "office1", "tracks": [{"id": 1, "person": {"pid": "P-0001"}}]}
+    full = json.dumps(msg)
+    plain = json.dumps({**msg, "tracks": [{"id": 1}]})
+    h._fanout(full, "office1", plain)
+    assert "P-0001" in admin.get_nowait() and "person" not in viewer.get_nowait()   # labels: superadmins only
 
 
 def test_overlay_labels_carry_generation_and_epoch_and_vanish_after_reconnect():
