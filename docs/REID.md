@@ -1,12 +1,61 @@
-# Same-day anonymous person re-identification (prototype, SHADOW mode)
+# Same-day anonymous global identity (EXPERIMENTAL)
 
-**Status:** implemented and tested on synthetic data. **Disabled by default** (`reid.enabled` absent or false).
-Not deployed. Geometry calibration and the real-world evaluation are blocked on physical input (§11).
+## 0. Current state (2026-09-28)
 
-Goal: the same physical person gets the same **anonymous daily ID** (P001, P002, …) in the simultaneous views of
-the two cameras, when moving between them, and when leaving and returning later the same day. There is no face
-recognition and there are no names. When uncertain, the IDs stay separate and a **possible match** is shown:
-a wrong merge is worse than a missed match.
+**Deployed on egox in SHADOW mode** (`reid.enabled: true`, `reid.dashboard: false`): identities are computed and
+visible to administrators (Live page panel + `/identities` review page); no overlay labels for viewers. Phone
+detection, verification, episodes, alerts and analytics are unchanged and never read identity data.
+
+**Architecture (additive, asynchronous):** DeepStream probe -> `ReidRuntime.frame()` (dict updates, O(people)) ->
+bounded per-tracklet-replacing queue (fair across cameras, 8 crops/s budget, 3 s max job age, never blocks the
+probe) -> worker thread -> `reid-service` (separate systemd process, onnxruntime CPU, 1 thread, CPUQuota 100 %,
+Nice 15, 1 GB cap, 127.0.0.1 + key) -> `ReidEngine` (tracklets / identities / versioned edges) -> `data/reid.db`
+(separate SQLite file) + dashboard. Local track key = `day|camera|session|stream epoch|tracker id|generation`; the
+stream epoch advances on every camera reconnect. Day scope = Asia/Tashkent (zoneinfo), labels `P-0042`.
+
+**Evidence paths in force:** appearance-only (no calibration, no measured time alignment). Cross-camera
+simultaneous matches and re-entries become **possible matches** only (`appearance_auto_confirm: false`,
+`auto_reappear: false`); geometry matching is off (`sync_measured: false`). Confirmed shared IDs therefore appear
+only after an administrator confirms a possible match. This is deliberate: no threshold has been calibrated on
+labelled office data, and a wrong merge is worse than a missed one.
+
+**Encoders (measured):** person-ReID checkpoints from `huggingface.co/kaiyangzhou/osnet` @ `a5c5cc03` (MIT code;
+the weights were trained on MSMT17, whose terms restrict use to research - **legal review needed before commercial
+use**). Both have a 4101-identity classifier (MSMT17 combineall), i.e. not ImageNet-only weights. Input RGB 256x128,
+/255, ImageNet mean/std; output 512-d, L2-normalised by the service. ONNX export parity vs PyTorch: max |diff| of
+normalised embeddings 1.5e-6 (x0.25), 7.1e-6 (x0.5).
+
+| model | weights sha256 | onnx sha256 | egox 1 thread, batch 1 | batch 4 per crop |
+|---|---|---|---|---|
+| osnet_x0_25_msmt17 (primary) | cf55163d78fc44c6... | c973bbe02fb808ed... | 1.87 ms | 1.55 ms |
+| osnet_x0_5_msmt17 (comparison) | e96cbd20ee9cc3c6... | 416433f98ecdf23d... | 5.10 ms | 4.76 ms |
+
+Both run on the same crops in shadow (`compare_encoders: true`); `identity.eval` log lines every 10 min report a
+same-camera verification proxy (AUC, TAR at FAR 1 %) for each. The primary will be switched only if the comparison
+shows a clear advantage - the smaller model is not chosen just because it is faster.
+
+**Shadow measurements (office, ~6-12 people visible, 5 min):** 4.4 embeddings/s, 0 dropped, queue age p95 ~10 ms,
+embedder CPU 3.9 % of one core, RSS 129 MB, probe crop copy p99 ~3 ms; phone pipeline ~10 fps per camera, verifier
+round trip p50 178-186 ms (post-posture baseline 173 ms, same load band). **Fragmentation is high:** 77 identities
+from ~12 people in 5 min, because tracker ids restart often (occlusion by desks/monitors); re-entries become
+possible matches, never automatic merges.
+
+**Calibration / time:** NOT done - needs physical measurements (§11). Tooling: `scripts/reid_calibrate.py`
+(snapshot, fit with held-out validation, movement signature) and `scripts/reid_time_offset.py` (flash test).
+
+**NVIDIA MV3DT (DeepStream 9.1) preflight:** the tracker library in the deployed image contains the multi-view 3D
+code and a `mosquitto` broker binary exists, but the reference app is not in the image. MV3DT needs a 3x4
+world-to-pixel projection matrix per camera in one world frame, synchronized streams, and MQTT between trackers; it
+propagates global ids between SIMULTANEOUS views. It does not document a same-day re-entry gallery, and it
+documents no behaviour for seated / heavily occluded people. It could replace the simultaneous-overlap path once
+calibration exists; the same-day gallery, re-entry, review/corrections and permission layers would still be
+needed. Integration cost: replace the nvtracker config (detection path change, needs its own approval) and move
+tracking-id semantics into the 3D tracker. **No comparison was run** (no calibration, no synchronized clips); no
+winner is claimed.
+
+**Flags / rollback:** `python3 deploy/release/reid_config.py config.yaml --stage installed|shadow|dashboard` then
+`docker restart phonewatch-ds`. Service: `systemctl --user disable --now reid-service`. Code rollback:
+`bash deploy/release/rollback.sh <backup_release_dir> --go` + restart (schema changes are additive).
 
 ## 1. Integration decision (Phase 1 findings)
 
