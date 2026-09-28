@@ -1,5 +1,6 @@
 """Possible sleeping posture (EXPERIMENTAL) - pure logic, isolation and storage. Synthetic keypoints only."""
 import ast
+import os
 import pathlib
 import sqlite3
 
@@ -8,7 +9,7 @@ import pytest
 
 from app.posture import episodes as E
 from app.posture import features as F
-from app.posture.service import PostureService, validate
+from app.posture.service import FrameRef, PostureService, validate
 from app.posture.store import PostureStore
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -146,7 +147,8 @@ def test_frozen_frames_and_stale_or_late_observations_do_not_count():
     fc = F.FeatureConfig()
     k = person(head_dy=5)
     a = F.extract(k, BOX, 0.5, None, fc)
-    assert F.extract(k.copy(), BOX, 1.0, a, fc).category == F.FROZEN      # identical keypoints on a new frame
+    still = F.extract(k.copy(), BOX, 1.0, a, fc)          # identical keypoints = a perfectly still person, NOT frozen
+    assert still.category == F.HEAD_DOWN and still.polarity == F.POS
     m, key = mk()
     run(m, key, seq(0, 3, head_dy=5))
     before = m.episode(key).supported_s
@@ -164,6 +166,7 @@ def test_track_reuse_and_restart_do_not_inherit():
     assert key2.gen == key.gen + 1 and m.episode(key2) is None
     other = E.PostureManager(E.PostureConfig(), session="restart")            # new process session
     assert other.observe(key, F.Observation(9.0, F.HEAD_DOWN, F.POS, 1.0), 9.0) == []
+    assert other.stats["old_session"] == 1
 
 
 def test_recovery_hysteresis_avoids_flicker_and_ends_on_sustained_negatives():
@@ -219,10 +222,18 @@ def svc(tmp_path, **over):
     return s, clk, sent
 
 
-def feed(s, clk, seconds, camera="office2", phone=False, **kw):
-    for _ in range(int(seconds / 0.4)):
+FN = {"n": 0}
+
+
+def fr(clk, pts=None):
+    FN["n"] += 4
+    return FrameRef(FN["n"], FN["n"] * 100_000_000 if pts is None else pts, clk.t)
+
+
+def feed(s, clk, seconds, camera="office2", phone=False, tid=7, box=BOX, **kw):
+    for _ in range(int(round(seconds / 0.4))):
         clk.t += 0.4
-        s.offer(camera, clk.t, {7: BOX}, {7: person(**kw)}, {7} if phone else set(), True)
+        s.offer(camera, fr(clk), {tid: box}, {tid: person(**kw)}, {tid} if phone else set(), True)
         s.step()
 
 
@@ -263,7 +274,7 @@ def test_stale_pending_work_is_dropped_and_reported_degraded(tmp_path):
     s, clk, _ = svc(tmp_path)
     for _ in range(30):
         clk.t += 0.4
-        s.offer("office2", clk.t, {7: BOX}, {7: person(head_dy=5)}, set(), True)
+        s.offer("office2", fr(clk), {7: BOX}, {7: person(head_dy=5)}, set(), True)
         clk.t += 3.0                                                           # worker stalled far beyond max age
         s.step()
     h = s.health()
@@ -273,7 +284,7 @@ def test_stale_pending_work_is_dropped_and_reported_degraded(tmp_path):
 def test_worker_error_is_contained_and_reported(tmp_path):
     s, clk, _ = svc(tmp_path)
     clk.t = 100.4
-    s.offer("office2", 100.4, {7: BOX}, {7: "not keypoints"}, set(), True)   # malformed: must not raise here
+    s.offer("office2", fr(clk), {7: BOX}, {7: "not keypoints"}, set(), True)   # malformed: must not raise here
     s.iterate()                                                              # contained, not raised
     assert s.counts["errors"] == 1 and s.health()["state"] == "degraded" and s.health()["last_error"]
 
@@ -282,7 +293,7 @@ def test_newest_offer_replaces_stale_pending(tmp_path):
     s, clk, _ = svc(tmp_path)
     for _ in range(5):
         clk.t += 0.5
-        s.offer("office2", clk.t, {7: BOX}, {7: person()}, set(), True)
+        s.offer("office2", fr(clk), {7: BOX}, {7: person()}, set(), True)
     assert s.counts["replaced"] == 4 and len(s._pending) == 1
 
 
@@ -301,3 +312,309 @@ def test_reviews_are_audited_and_retention_purges(tmp_path):
     d = st.get(i)
     assert d["review"] == "unclear" and [r["review"] for r in d["reviews"]] == ["not_resting", "unclear"]
     assert st.purge(14, now=10.0 + 15 * 86400) == 1 and st.get(i) is None
+
+
+# ---------------------------------------------------------------- regressions (posture correctness fixes)
+def obs(t, pol, cat=None):
+    cat = cat or {F.POS: F.HEAD_DOWN, F.NEG: F.UPRIGHT, F.UNK: F.INSUFFICIENT}[pol]
+    return F.Observation(t, cat, pol, 1.0)
+
+
+def drive(m, key, events):
+    out = []
+    for t, pol in events:
+        out += m.observe(key, obs(t, pol), t)
+    return out
+
+
+def test_short_positive_bursts_separated_by_unknowns_never_qualify():
+    """Old bug: unknowns broke the chain but kept the credit, so 2 s bursts separated by 2 s occlusions added up."""
+    m, key = mk()
+    ev, t = [], 0.0
+    for _ in range(15):
+        ev += [(t + i * 0.4, F.POS) for i in range(6)]          # 2.0 s of positives (5 credited intervals)
+        ev += [(t + 2.4 + i * 0.4, F.UNK) for i in range(5)]    # 2 s occluded (> unknown_grace_s)
+        t += 4.4
+    trs = drive(m, key, ev)
+    assert not trs and m.episode(key).supported_s <= 2.0 + 1e-9
+
+
+def test_short_unknown_interruption_keeps_credit_but_adds_none():
+    m, key = mk()
+    ev = [(i * 0.4, F.POS) for i in range(16)]                   # 0 .. 6.0 s: 6.0 s credited
+    ev += [(6.4, F.UNK), (6.8, F.UNK)]                           # 0.8 s unknown (<= 1 s grace)
+    ev += [(7.2 + i * 0.4, F.POS) for i in range(6)]             # 7.2 .. 9.2 s
+    drive(m, key, ev)
+    ep = m.episode(key)
+    assert ep.state == E.CANDIDATE and ep.supported_s == pytest.approx(6.0 + 2.0)   # nothing for 6.0 -> 7.2
+
+
+def test_negative_unknowns_negative_counts_two_negatives_not_five():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(10)])
+    base = m.episode(key).supported_s
+    drive(m, key, [(4.0, F.NEG)])
+    assert m.episode(key).state == E.CANDIDATE                   # one negative: debounced
+    drive(m, key, [(4.2, F.UNK), (4.4, F.UNK), (4.6, F.UNK)])
+    assert m.episode(key).state == E.CANDIDATE and m.episode(key).negs == 1   # unknowns are not negatives
+    drive(m, key, [(4.8, F.NEG)])
+    assert m.episode(key).state == E.OBSERVING and base > 0      # second negative -> reset
+
+
+def test_recovery_needs_four_seconds_of_supported_negative_evidence():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(27)])        # qualifies at 10.0 s
+    assert m.episode(key).state == E.POSTURE
+    t = 10.8
+    # negatives separated by long unknown stretches: old code ended 4 s after the FIRST negative
+    ev = [(t, F.NEG), (t + 0.2, F.UNK), (t + 1.0, F.UNK), (t + 1.8, F.UNK), (t + 2.6, F.UNK), (t + 3.4, F.UNK),
+          (t + 4.2, F.NEG), (t + 4.4, F.UNK)]
+    assert drive(m, key, ev) == [] and m.episode(key).state == E.RECOVERING
+    t2 = t + 4.8
+    ends = drive(m, key, [(t2 + i * 0.4, F.NEG) for i in range(11)])   # 4.0 s of consecutive negatives
+    assert [e.kind for e in ends] == ["ended"] and ends[0].ep.end_reason == "posture_changed"
+    assert ends[0].ep.ended_t == pytest.approx(t2 + 4.0)
+
+
+def test_worker_stall_then_fresh_positive_does_not_bridge_the_stall():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(20)])        # 7.6 s credited
+    assert m.episode(key).supported_s == pytest.approx(7.6)
+    # no tick ran during the stall; the next observation arrives 7 s later (> reset_gap_s)
+    drive(m, key, [(7.6 + 7.0, F.POS), (7.6 + 7.4, F.POS)])
+    ep = m.episode(key)
+    assert ep.state == E.CANDIDATE and ep.supported_s == pytest.approx(0.4) and ep.onset_t == pytest.approx(14.6)
+
+
+def test_event_ends_evidence_lost_vs_track_ended_without_inventing_time():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(27)])
+    last_pos = 26 * 0.4
+    # still visible but every observation unknown (occluded): evidence_lost after end_gap_s
+    trs = drive(m, key, [(last_pos + 0.4 * i, F.UNK) for i in range(1, 25)])
+    assert [t.kind for t in trs] == ["ended"] and trs[0].ep.end_reason == "evidence_lost"
+    assert trs[0].ep.ended_t == pytest.approx(last_pos) and trs[0].ep.discovered_t > last_pos + 8
+    m2, k2 = mk()
+    drive(m2, k2, [(i * 0.4, F.POS) for i in range(27)])
+    trs = m2.tick(26 * 0.4 + 4.5)                                 # no observation at all: the track is gone
+    assert trs[0].ep.end_reason == "track_ended" and trs[0].ep.ended_t == pytest.approx(26 * 0.4)
+
+
+def test_exact_threshold_boundaries():
+    m, key = mk()
+    trs = drive(m, key, [(i * 0.5, F.POS) for i in range(20)])   # 19 intervals x 0.5 = 9.5 s
+    assert not trs
+    trs = drive(m, key, [(10.0, F.POS)])                          # exactly 10.0 s
+    assert [t.kind for t in trs] == ["qualified"] and trs[0].ep.supported_s == pytest.approx(10.0)
+    m2, k2 = mk()
+    ev = [(i * 2.0, F.POS) for i in range(12)]                    # exactly max_gap_s apart: credited, capped at 1 s
+    drive(m2, k2, ev)
+    assert m2.episode(k2).supported_s == pytest.approx(11 * 1.0)
+    m3, k3 = mk()
+    drive(m3, k3, [(i * 2.01, F.POS) for i in range(12)])         # just over max_gap_s: nothing
+    assert m3.episode(k3).supported_s == 0
+    m4, k4 = mk()                                                 # unknown interruption exactly at the grace
+    drive(m4, k4, [(0.0, F.POS), (0.4, F.POS), (0.8, F.UNK), (1.8, F.POS), (2.2, F.POS)])
+    assert m4.episode(k4).supported_s == pytest.approx(0.8)
+    m5, k5 = mk()                                                 # just beyond the grace: reset, restart at 1.81
+    drive(m5, k5, [(0.0, F.POS), (0.4, F.POS), (0.8, F.UNK), (1.81, F.POS), (2.21, F.POS)])
+    assert m5.episode(k5).supported_s == pytest.approx(0.4) and m5.episode(k5).onset_t == pytest.approx(1.81)
+
+
+def test_reconnect_starts_new_epoch_and_reused_ids_start_from_zero():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(27)])
+    assert m.episode(key).state == E.POSTURE
+    trs = m.finalize_camera("office2", "camera_reconnected", 11.0)
+    assert trs[0].ep.end_reason == "camera_reconnected" and m.episode(key) is None
+    k2 = m.key("office2", 7, 11.2)                               # same tracker id immediately after reconnect
+    assert k2.epoch == key.epoch + 1 and k2 != key
+    assert m.observe(key, obs(11.4, F.POS), 11.4) == [] and m.stats["old_session"] == 1   # old-epoch work rejected
+    drive(m, k2, [(11.4, F.POS)])
+    assert m.episode(k2).supported_s == 0
+
+
+def test_configuration_change_and_disable_finalize_deterministically(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    feed(s, clk, 12, head_dy=5)
+    assert s.health()["active"] == 1 and len(s.store.list()) == 1
+    s.configure({"enabled": True, "cameras": ["office2"], "episode": {"threshold_s": 12}})
+    s.step()
+    ev = s.store.list()[0]
+    assert ev["end_reason"] == "configuration_changed" and s.health()["active"] == 0 and s.mgr.cfg.threshold_s == 12
+    feed(s, clk, 14, head_dy=5)                                   # a new event under the new rule
+    assert len(s.store.list()) == 2
+    # work queued BEFORE a disable must not be processed afterwards (no reactivation by late work)
+    clk.t += 0.4
+    s.offer("office2", fr(clk), {7: BOX}, {7: person(head_dy=5)}, set(), True)
+    s.configure({"enabled": False, "cameras": ["office2"], "episode": {"threshold_s": 12}})
+    s.step()
+    assert s.store.list()[0]["end_reason"] == "disabled" and s.counts["processed"] == s.counts["processed"]
+    processed = s.counts["processed"]
+    s.step()
+    assert s.counts["processed"] == processed and s.health()["active"] == 0 and s.health()["state"] == "disabled"
+
+
+def test_candidate_config_change_resets_candidate(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    feed(s, clk, 6, head_dy=5)
+    assert s.health()["active"] == 1 and not s.store.list()
+    s.configure({"enabled": True, "cameras": ["office2"], "episode": {"threshold_s": 9}})
+    s.step()
+    assert s.health()["active"] == 0                              # no credit carried into the new rule
+    feed(s, clk, 5, head_dy=5)
+    assert not s.store.list()
+
+
+def test_repeated_frame_number_is_a_duplicate_and_frozen_pts_is_unknown(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    feed(s, clk, 2, head_dy=5)
+    clk.t += 0.4
+    n = FN["n"]
+    s.offer("office2", FrameRef(n, n * 100_000_000, clk.t), {7: BOX}, {7: person(head_dy=5)}, set(), True)
+    s.step()
+    assert s.counts["duplicate_frames"] == 1
+    # frames keep arriving but the PTS is stuck: frozen video -> unknown observations -> no credit
+    s2, clk2, _ = svc(tmp_path / "f")
+    for i in range(40):
+        clk2.t += 0.4
+        FN["n"] += 4
+        s2.offer("office2", FrameRef(FN["n"], 5, clk2.t), {7: BOX}, {7: person(head_dy=5)}, set(), True)
+        s2.step()
+    assert s2.counts["frozen"] > 30 and not s2.store.list()
+    ep = next(iter(s2.mgr.episodes()), None)
+    assert ep is None or ep.supported_s <= 2.4
+
+
+def test_evidence_crop_only_attaches_to_the_exact_episode(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    feed(s, clk, 12, head_dy=5)
+    assert s.crop_wanted("office2") == {7}
+    row = s.store.list()[0]
+    img = np.zeros((300, 100, 4), np.uint8)
+    # a reconnect happens first: the same tracker id now belongs to a new stream -> the crop must be refused
+    s.camera_reset("office2")
+    s.step()
+    assert s.crop_wanted("office2") == frozenset()
+    s.give_crop("office2", 7, img, BOX, FN["n"] + 4, clk.t)
+    s.step()
+    assert s.counts["crops_rejected"] == 1 and not s.store.get(row["id"])["image_path"]
+    assert s.store.get(row["id"])["end_reason"] == "camera_reconnected"
+
+
+def test_evidence_crop_rejects_reused_generation_and_expired_request(tmp_path):
+    s, clk, _ = svc(tmp_path, crop_expiry_s=3)
+    feed(s, clk, 12, head_dy=5)
+    img = np.zeros((300, 100, 4), np.uint8)
+    clk.t += 4.0                                                 # expired before any crop arrived
+    s.step()
+    s.give_crop("office2", 7, img, BOX, FN["n"] + 4, clk.t)
+    s.step()
+    assert s.counts["crops_rejected"] == 1
+    s2, clk2, _ = svc(tmp_path / "g")
+    feed(s2, clk2, 12, head_dy=5)
+    s2.give_crop("office2", 7, img, (400, 100, 500, 400), FN["n"] + 4, clk2.t)   # a different person's box
+    s2.step()
+    assert s2.counts["crops_rejected"] == 1
+    s2.give_crop("office2", 7, img, BOX, FN["n"] + 4, clk2.t)                    # the right one
+    s2.step()
+    assert s2.counts["crops_attached"] == 1 and s2.store.list()[0]["has_image"]
+
+
+def test_restart_reconciles_open_events_without_inventing_an_end(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    feed(s, clk, 14, head_dy=5)
+    row = s.store.list()[0]
+    assert row["ended_at"] is None and row["last_supported_at"]
+    s2 = PostureService({"enabled": True, "cameras": ["office2"]}, PostureStore(str(tmp_path / "db.sqlite"),
+                        str(tmp_path / "img")), start_thread=False)
+    r = s2.store.get(row["id"])
+    assert r["end_reason"] == "restart" and r["ended_at"] is None and r["discovered_at"]
+    assert r["last_supported_at"] == pytest.approx(row["last_supported_at"])
+    assert s2.counts["interrupted_reconciled"] == 1
+
+
+def test_store_failure_is_retried_and_end_is_not_lost(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    real_end = s.store.end
+    calls = {"n": 0}
+
+    def flaky_end(*a, **k):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise __import__("sqlite3").OperationalError("database is locked")
+        return real_end(*a, **k)
+    s.store.end = flaky_end
+    feed(s, clk, 12, head_dy=5)
+    feed(s, clk, 6, head_dy=-50)                                 # upright: posture_changed
+    assert s.health()["state"] == "degraded" and s.health()["pending_store_ops"] >= 1
+    for _ in range(10):
+        clk.t += 5
+        s.step()
+    ev = s.store.list()[0]
+    assert ev["end_reason"] == "posture_changed" and calls["n"] == 3 and s.health()["pending_store_ops"] == 0
+
+
+def test_store_operations_are_idempotent_and_schema_is_additive(tmp_path):
+    st = PostureStore(str(tmp_path / "db.sqlite"), str(tmp_path / "img"))
+    kw = dict(camera="office2", session="s", track_id=1, gen=1, episode="e", onset_at=1.0, qualified_at=10.0,
+              supported_s=10.0, category="head_down", reasons=[], quality=1.0, config={})
+    a, b = st.create(**kw), st.create(**kw)
+    assert a == b
+    assert st.end(a, 20.0, 12.0, 19.0, "posture_changed") and not st.end(a, 30.0, 12.0, 29.0, "evidence_lost")
+    assert st.get(a)["end_reason"] == "posture_changed"
+    assert st.set_image(a, "x.jpg") and not st.set_image(a, "y.jpg")
+    # an older-release database (no new columns) is migrated by ADDING columns only
+    db = sqlite3.connect(str(tmp_path / "old.sqlite"))
+    db.execute("CREATE TABLE posture_events (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT "
+               "'possible_sleeping_posture', camera TEXT NOT NULL, session TEXT NOT NULL, track_id INTEGER NOT NULL,"
+               " gen INTEGER NOT NULL, episode TEXT NOT NULL, onset_at REAL NOT NULL, qualified_at REAL NOT NULL,"
+               " ended_at REAL, supported_s REAL NOT NULL, span_s REAL, category TEXT NOT NULL, reasons TEXT NOT NULL,"
+               " quality REAL, config TEXT NOT NULL, image_path TEXT, review TEXT, reviewed_by TEXT, reviewed_at REAL)")
+    db.execute("INSERT INTO posture_events(camera, session, track_id, gen, episode, onset_at, qualified_at, supported_s,"
+               " category, reasons, config) VALUES ('office2','old',1,1,'dup',1,2,10,'head_down','[]','{}')")
+    db.execute("INSERT INTO posture_events(camera, session, track_id, gen, episode, onset_at, qualified_at, supported_s,"
+               " category, reasons, config) VALUES ('office2','old2',1,1,'dup',1,2,10,'head_down','[]','{}')")
+    db.commit()
+    db.close()
+    st2 = PostureStore(str(tmp_path / "old.sqlite"), str(tmp_path / "img"))    # duplicate old episode ids tolerated
+    assert len(st2.list()) == 2 and "end_reason" in st2.list()[0]
+
+
+def test_purge_keeps_row_when_image_deletion_fails(tmp_path, monkeypatch):
+    st = PostureStore(str(tmp_path / "db.sqlite"), str(tmp_path / "img"))
+    i = st.create(camera="office2", session="s", track_id=1, gen=1, episode="e", onset_at=1.0, qualified_at=10.0,
+                  supported_s=10.0, category="head_down", reasons=[], quality=1.0, config={})
+    st.set_image(i, str(tmp_path / "locked.jpg"))
+    monkeypatch.setattr(os, "remove", lambda p: (_ for _ in ()).throw(PermissionError("busy")))
+    assert st.purge(14, now=10.0 + 15 * 86400) == 0 and st.get(i) is not None
+    monkeypatch.undo()
+    assert st.purge(14, now=10.0 + 15 * 86400) == 1 and st.get(i) is None
+
+
+def test_fair_rotation_never_starves_people_beyond_the_budget(tmp_path):
+    s, clk, _ = svc(tmp_path, max_people=2)
+    seen = set()
+    people = {t: (10 * t, 100, 10 * t + 100 + t * 30, 400) for t in range(1, 6)}   # different sizes
+    for _ in range(6):
+        clk.t += 0.4
+        s.offer("office2", fr(clk), people, {t: person() for t in people}, set(), True)
+        seen |= {tid for tid, *_ in s._pending["office2"][2]}
+        s.step()
+    assert seen == set(people)
+
+
+def test_probe_side_calls_never_block_on_the_worker_lock(tmp_path):
+    s, clk, _ = svc(tmp_path)
+    s._lock.acquire()
+    try:
+        clk.t += 0.4
+        s.offer("office2", fr(clk), {7: BOX}, {7: person()}, set(), True)     # returns immediately, counted
+    finally:
+        s._lock.release()
+    assert s.counts["stale_dropped"] == 1
+
+
+def test_session_ids_are_collision_resistant():
+    ids = {E.new_session() for _ in range(2000)}
+    assert len(ids) == 2000 and all(len(x) == 12 for x in ids)

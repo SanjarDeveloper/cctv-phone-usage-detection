@@ -54,7 +54,7 @@ from app.settings import Settings  # noqa: E402
 from app.bench import Bench  # noqa: E402
 from app.samples import SampleStore, should_keep  # noqa: E402
 from app import server  # noqa: E402
-from app.posture.service import PostureService  # noqa: E402
+from app.posture.service import FrameRef, PostureService  # noqa: E402
 from app.posture.store import PostureStore  # noqa: E402
 
 log = logging.getLogger("phonewatch")
@@ -63,6 +63,7 @@ COLORS = {"person": (0.55, 0.62, 0.70, 0.9), CANDIDATE: (1.0, 0.72, 0.1, 1.0),
           ACTIVE: (0.95, 0.15, 0.2, 1.0), "phone": (0.2, 0.75, 1.0, 1.0)}
 DET_GIE, PHONE_GIE, POSE_GIE = 1, 3, 2
 KIND_TO_VERDICT = {"pos": "yes", "neg": "no", "unk": "unknown"}
+STREAM_GAP_S = 5.0          # no frame this long on a camera = a stream discontinuity (new epoch for posture/identity)
 
 
 class Camera:
@@ -80,6 +81,11 @@ class Camera:
         self.snap = None                             # (rgba, wall, mono) latest frame near a confirmation
         self.restarts = 0
         self.restart_mono = 0.0
+        # stream epoch: +1 on every (re)connect - tracker ids and frame numbers restart with the stream, so
+        # experimental layers (posture, identity) key everything by it; the phone episode manager is unaffected
+        self.epoch = 0
+        self.last_frame_num = -1
+        self.reset_pending = False
 
 
 def episode_cfg(e: dict, **over) -> EpisodeConfig:
@@ -313,6 +319,11 @@ class App:
 
     def _frame(self, buf, fm, cam: Camera):
         mono, wall = time.monotonic(), time.time()
+        fnum = int(fm.frame_num)
+        if cam.last_frame_num >= 0 and (cam.reset_pending or fnum < cam.last_frame_num
+                                        or mono - cam.last_frame_mono > STREAM_GAP_S):
+            self._new_epoch(cam, "restart" if cam.reset_pending else "frame_num" if fnum < cam.last_frame_num else "gap")
+        cam.last_frame_num = fnum
         cam.frames += 1; cam._fps_n += 1
         if not cam.first_frame_mono:
             cam.first_frame_mono = mono
@@ -354,7 +365,7 @@ class App:
         dets = [PhoneDet(b, float(om.confidence), self._parent_id(om)) for om, b in phone_objs]
         ev = associate(judged, kp, dets, self.cfg["pose"]["kp_conf"], rules["max_wrist_dist_sw"])
         if self.posture is not None and self.posture.enabled:
-            self._posture_offer(buf, fm, cam, mono, judged, kp, ev, pose is not None)
+            self._posture_offer(buf, fm, cam, FrameRef(fnum, int(buf.pts), mono), judged, kp, ev, pose is not None)
 
         # ---- detector rule (authoritative in judge.mode "yolo", otherwise shadow)
         for tid, e in ev.items():
@@ -418,20 +429,34 @@ class App:
                                 "owner": owner, "in_hand": owner is not None and ev[owner].level == NEAR})
         server.hub.publish({"type": "tracks", "camera": cam.name, "fps": round(cam.fps, 1),
                             "people": cam.people, "phones": cam.phones, "t": wall, "frame_ts": frame_ts,
-                            "frame": cam.frames, "tracks": view, "phone_boxes": phones_view[:40]})
+                            "frame": cam.frames, "epoch": cam.epoch, "tracks": view, "phone_boxes": phones_view[:40]})
 
-    def _posture_offer(self, buf, fm, cam, mono, judged, kp, ev, pose_ran):
+    def _new_epoch(self, cam: Camera, why: str):
+        """The camera's stream restarted: experimental layers must not carry tracker-id state across it."""
+        cam.epoch += 1
+        cam.reset_pending = False
+        log.info("%s: stream epoch %d (%s)", cam.name, cam.epoch, why)
+        for layer in (self.posture, getattr(self, "reid", None)):
+            if layer is not None:
+                try:
+                    layer.camera_reset(cam.name)
+                except Exception:
+                    self.counts["epoch_hook_errors"] = self.counts.get("epoch_hook_errors", 0) + 1
+
+    def _posture_offer(self, buf, fm, cam, frame, judged, kp, ev, pose_ran):
         """Hand the pose observations to the posture worker (dict/array copies only; never blocks, never raises)."""
         try:
-            self.posture.offer(cam.name, mono, judged, kp, {t for t, e in ev.items() if e.level == NEAR}, pose_ran)
+            self.posture.offer(cam.name, frame, judged, kp, {t for t, e in ev.items() if e.level == NEAR}, pose_ran)
             want = self.posture.crop_wanted(cam.name)
             if want:                                  # one evidence image per QUALIFIED event, encoded off-thread
                 surf = pyds.get_nvds_buf_surface(hash(buf), fm.batch_id)
-                for tid in list(want):
+                for tid in want:
                     if tid in judged:
+                        t0 = time.perf_counter()
                         x1, y1, x2, y2 = (int(v) for v in judged[tid])
                         roi = np.array(surf[max(0, y1):min(self.H, y2), max(0, x1):min(self.W, x2)], copy=True, order="C")
-                        self.posture.give_crop(cam.name, tid, roi, judged[tid])
+                        self.posture.give_crop(cam.name, tid, roi, judged[tid], frame.number, frame.mono,
+                                               (time.perf_counter() - t0) * 1000)
         except Exception:
             self.counts["posture_hook_errors"] = self.counts.get("posture_hook_errors", 0) + 1
 
@@ -737,6 +762,7 @@ class App:
         log.error("WATCHDOG: restarting source of %s (attempt %d)", c.name, c.restarts + 1)
         src.set_state(Gst.State.NULL)
         ok = src.sync_state_with_parent()
+        c.reset_pending = True                       # the next frame starts a new stream epoch
         c.restarts += 1
         c.restart_mono = time.monotonic()
         return ok

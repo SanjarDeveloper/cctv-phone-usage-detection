@@ -55,39 +55,68 @@ could measure eyelid openness only when a face is large and frontal enough. It n
 
 The GPU is currently saturated (99–100%), so it would have to run on the CPU.
 
-## The 10-second rule
+## The 10-second rule (pose-v2 semantics, 2026-09-28)
+
+The dashboard label is **"Possible sleeping posture · Experimental"**. It means *10 s of supported pose evidence
+with short, bounded interruptions* - not uninterrupted observation and not physiological sleep.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `threshold_s` | 10 | supported evidence needed |
-| `max_credit_s` | 1.0 | one observation credits at most this long |
-| `max_gap_s` | 2.0 | a longer gap between positives earns nothing |
-| `reset_gap_s` | 6.0 | candidate resets without a positive for this long |
-| `neg_reset_n` | 2 | candidate resets after this many negatives in a row |
-| `recover_s` | 4.0 | an event ends only after this long of negative evidence (hysteresis) |
-| `end_gap_s` | 8.0 | an event ends when nothing positive is seen this long (lost track, stalled stream) |
+| `max_credit_s` | 1.0 | one interval credits at most this long |
+| `max_gap_s` | 2.0 | a longer interval between two positives (or two negatives) earns nothing |
+| `unknown_grace_s` | 1.0 | a candidate survives an unknown interruption up to this long (the interruption itself earns nothing); longer resets it |
+| `reset_gap_s` | 6.0 | a candidate resets without a positive for this long |
+| `neg_reset_n` | 2 | a candidate resets after this many negatives with no positive between them (unknowns neither count nor break the count) |
+| `recover_s` | 4.0 | an event ends after this much **supported negative** evidence (`posture_changed`) |
+| `end_gap_s` | 8.0 | an event ends when no supported (positive or negative) observation arrives this long (`evidence_lost`) |
+| `track_lost_s` | 4.0 | an event ends when no observation at all arrives this long (`track_ended`) |
 | `min_quality` | 0.66 | positives below this visibility count as unknown |
-| `max_obs_age_s` | 2.0 | work older than this is dropped (never counted) |
+| `max_obs_age_s` | 2.0 | work older than this on arrival is dropped (never counted) |
 
-**How time is counted:**
-- Time counts on capture timestamps, and only between two **consecutive** positive observations of the same track.
-- Unknown observations (low visibility, phone in hand, frozen picture, no motion reference yet) add no time.
-- Late or out-of-order observations are rejected.
+**How time is counted (monotonic clock):**
+- Positive credit accrues only between two **consecutive fresh positive** observations of the same key, capped.
+- Unknown observations (low visibility, phone in hand, frozen video, no motion reference yet) add **zero** time.
+- Recovery counts negative time the same way: only between consecutive negatives; unknown time is never negative.
+- Timeouts are evaluated **before** a newly received observation is credited, so a worker stall followed by a fresh
+  positive never bridges the stall.
 - The threshold is crossed only by a fresh positive.
-- Onset, qualification, end and supported time are stored separately.
+- Stale, duplicate, out-of-order, old-session and old-stream-epoch observations are rejected and counted.
+- Ends never invent time: `ended_at` = the last supported observation, `discovered_at` = when the end was determined.
+
+**End reasons:** `posture_changed`, `evidence_lost`, `track_ended`, `disabled`, `configuration_changed`,
+`camera_reconnected`, `restart` (an event left open by a previous process: `ended_at` stays NULL, `last_supported_at`
+is the last heartbeat, `discovered_at` is the restart).
 
 **Identity:**
-- Each person is tracked as camera + process session + tracker id + generation.
-- A reused tracker id starts from zero, and nothing is transferred between ids or cameras.
+- Each person is tracked as camera + process session (random 48-bit) + stream epoch + tracker id + generation.
+- The stream epoch advances on every camera (re)connect (watchdog restart, frame number going backwards, or a gap of
+  more than 5 s), so a tracker id reused by a new stream starts from zero.
+- A configuration change or the off switch ends active events deterministically; work queued before it is discarded.
+
+**Frozen video (replaces the keypoint test):** identical keypoints are what a genuinely still person produces, so
+they are no longer treated as a frozen picture. The worker now uses frame metadata: a repeated frame number is a
+duplicate inference result (dropped); a buffer PTS that stops advancing for 2 s while frames keep arriving makes
+observations unknown. No image work was added to the probe.
+
+**Evidence image:** a request names the exact episode (camera, session, epoch, tracker id, generation, episode id),
+the frame it may start from and a 10 s expiry. It is cancelled on end, reconnect, disable and configuration change,
+and a crop is attached only if the key and the episode still match and the box overlaps the requested person.
 
 Capture time is the frame's arrival time in the probe (monotonic clock); the pipeline has no camera capture clock.
-All thresholds are experimental heuristics. **No score is a probability.**
+All thresholds are experimental heuristics. **No score is a probability.** Passing synthetic tests does not show
+that the posture detector is accurate.
 
 ## Isolation and failure
 
 - The probe hook copies arrays only. It never runs inference, JPEG, disk or network work, and a failure there is
   counted (`posture_hook_errors`) and ignored.
-- The worker has one pending slot per camera: the newest observation replaces a stale one.
+- The worker has one pending slot per camera: the newest observation replaces a stale one. The probe never waits
+  for the worker's lock (a busy lock drops the observation and counts it).
+- When more people are visible than `max_people`, the batch rotates through them so nobody is permanently skipped.
+- Database writes are a FIFO of idempotent operations (create, heartbeat, end, image) retried with backoff; an
+  operation leaves the queue only after it succeeded. Failures show as `degraded` with `pending_store_ops`.
+- Posture and phone events share the SQLite file (two writers); each posture write is one short statement.
 - Health is reported under `/health` → `sleep_posture` and is never part of the overall status. It is `degraded`
   on worker errors, when more than 20% of work is dropped as stale, or when nothing was processed for 5 s.
 - `enabled: false` (config or the live switch in Settings) means no feature extraction at all.
@@ -101,7 +130,10 @@ All thresholds are experimental heuristics. **No score is a probability.**
 - **`posture_reviews`:** the review audit trail (review, reviewer, time).
 - **Evidence image:** one per qualified event, a downscaled person crop of at most 320 px. It is not a face crop
   and no template is stored. Images live in `data/posture/`.
-- **Retention:** `retention_days` (14) deletes events, reviews and images.
+- **Retention:** `retention_days` (14) deletes events, reviews and images. If an image cannot be deleted, its row is
+  kept (with `image_error`) and the next purge retries.
+- **Schema changes are additive** (new nullable columns `end_reason`, `last_supported_at`, `discovered_at`, `epoch`,
+  `image_error` and an index), so rolling back the code needs no database rollback.
 - **Access:** reading the list, events and images needs a signed-in user; reviews need a writer. It is not
   available to machine keys.
 - **Reviews:** "Looks like resting" / "Not resting" / "Unclear". They are human annotations, not proof of sleep.
