@@ -1,15 +1,20 @@
-# Same-day re-identification embedder (CPU only, localhost). Installed ONLY after approval (docs/REID.md §10).
-# /media/egox/42/REID: .venv (python 3.12 + onnxruntime + numpy + opencv-python-headless), models/, run/api_key (0600)
+# Global-identity embedder (CPU only, localhost). docs/REID.md §3.
+# /media/egox/42/REID: .venv (python 3.12 + onnxruntime 1.30 + numpy + opencv-python-headless), models/
+# key: /media/egox/42/PHONEWATCH_DS/data/reid_api_key (0600, read by the container through its /app mount)
+# Primary OSNet x0.25 MSMT17 (sha pinned); secondary OSNet x0.5 runs on the SAME crops for the encoder comparison only.
 [Unit]
-Description=Numenor re-identification embedder (OSNet x0.25, onnxruntime CPU)
+Description=Numenor global-identity embedder (OSNet, onnxruntime CPU)
 After=network.target
 
 [Service]
 Environment=CUDA_VISIBLE_DEVICES=
+Environment=OMP_NUM_THREADS=1
 WorkingDirectory=/media/egox/42/REID
 ExecStart=/media/egox/42/REID/.venv/bin/python /media/egox/42/PHONEWATCH_DS/reid/reid_service.py \
-  --model /media/egox/42/REID/models/osnet_x0_25_msmt17.onnx --key-file /media/egox/42/REID/run/api_key \
-  --port 8768 --threads 1
+  --model /media/egox/42/REID/models/osnet_x0_25_msmt17.onnx \
+  --expect-sha256 c973bbe02fb808ed1e2624e58c40ddaa6cbe1b608339a78030625e4e9fd83d8b \
+  --secondary /media/egox/42/REID/models/osnet_x0_5_msmt17.onnx \
+  --key-file /media/egox/42/PHONEWATCH_DS/data/reid_api_key --port 8768 --threads 1
 # one core at most, lowest priority: detection, verification and the chat model keep the CPU first
 CPUQuota=100%
 CPUWeight=10
