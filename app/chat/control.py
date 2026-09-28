@@ -38,10 +38,28 @@ SWITCHES = list(LABELS)
 LAYER_LABELS = {"phone": "Phone overlay", "sleep": "Sleep overlay", "ids": "IDs overlay", "danger": "Danger-zone overlay"}
 
 
+SECRET = re.compile(r"(?:password|passwd|token|api.?key|secret|credential|пароль|парол[ия]|токен|ключ\w*\s+api|"
+                    r"parol\w*|maxfiy\s+kalit|пароли)", re.I)
+DATA = re.compile(r"(?:incident|event|record|data|log|histor|инцидент|событи|запис|данн|истори|журнал|hodisa|yozuv|"
+                  r"ma.?lumot|tarix|ҳодиса|ёзув|маълумот)", re.I)
+DELETE = re.compile(r"(?<![^\W\d_])(?:delete|remove|erase|wipe|purge|clear|drop|truncate|edit|modify|alter|удали\w*|сотри\w*|"
+                    r"очисти\w*|измени\w*|исправь\w*|o{0}chirib\s+tashla\w*|tozala\w*|o{0}zgartir\w*|ўчириб\s+ташла\w*|"
+                    r"тозала\w*|ўзгартир\w*)".format(_W), re.I)
+
+
 def parse(question: str) -> dict | None:
-    """-> None (not a service command) or {"kind": "set"|"status"|"unsupported"|"clarify", ...}."""
+    """-> None (not a service command) or {"kind": "set"|"status"|"unsupported"|"clarify"|"refuse", ...}."""
     q = " ".join(str(question or "").split())
-    if not q or len(q) > 200:
+    if not q or len(q) > 500:
+        return None
+    # never: secrets, or changing / deleting recorded data (the assistant is read-only for data)
+    if SECRET.search(q):
+        return {"kind": "unsupported", "text": "I can't show passwords, tokens or keys. Sign-in and secrets are managed "
+                                               "by administrators on the server, not through the Assistant."}
+    if DELETE.search(q) and DATA.search(q) and not re.search(r"(?:overlay|layer|слой|qatlam)", q, re.I):
+        return {"kind": "unsupported", "text": "I can't delete or change recorded data. I only read reports; "
+                                               "administrators review incidents on the Incidents page."}
+    if len(q) > 200:
         return None
     lead = re.sub(r"^(?:please|pls|can\s+you|could\s+you|would\s+you|пожалуйста|можешь|iltimos|илтимос)[\s,]+", "", q, flags=re.I)
     # a COMMAND: the verb opens the sentence (en/ru) or closes it (uz is verb-final); "when did phone use stop?"
@@ -126,6 +144,16 @@ TR = {
          "Могу включить или выключить само обнаружение.",
          "Uyqu/holatni aniqlash tajribaviy va faqat panelda ko'rinadi, Telegramga xabar yubormaydi. "
          "Aniqlashning o'zini yoqib yoki o'chirib bera olaman."),
+    "I can't show passwords, tokens or keys. Sign-in and secrets are managed by administrators on the server, not through the Assistant.":
+        ("Я не могу показывать пароли, токены или ключи. Вход и секреты настраивают администраторы на сервере, "
+         "а не через Ассистента.",
+         "Parollar, tokenlar yoki kalitlarni ko'rsata olmayman. Kirish va maxfiy ma'lumotlarni administratorlar "
+         "serverda boshqaradi, Yordamchi orqali emas."),
+    "I can't delete or change recorded data. I only read reports; administrators review incidents on the Incidents page.":
+        ("Я не могу удалять или изменять записанные данные. Я только читаю отчёты; администраторы проверяют "
+         "инциденты на странице «Инциденты».",
+         "Qayd etilgan ma'lumotlarni o'chira yoki o'zgartira olmayman. Men faqat hisobotlarni o'qiyman; "
+         "administratorlar hodisalarni «Hodisalar» sahifasida ko'rib chiqadi."),
     "Danger-zone Telegram also needs zones.notifications_approved: true in config.yaml; until then events stay on the dashboard.":
         ("Для Telegram по опасным зонам также нужно zones.notifications_approved: true в config.yaml; до этого события "
          "остаются только на панели.",
