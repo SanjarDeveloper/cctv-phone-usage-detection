@@ -15,8 +15,9 @@ Exact temporal semantics (all times are the MONOTONIC capture clock of the obser
       input) add ZERO time;
     * an unknown interruption (first unknown after a positive -> next positive) of at most `unknown_grace_s` keeps the
       accumulated credit (the interval across it still earns nothing); a longer one RESETS the candidate;
-    * `neg_reset_n` negative observations with no positive between them reset the candidate; unknowns between them
-      neither count as negatives nor break the count (N, U, U, U, N = two negatives);
+    * negative debounce: `neg_reset_n` negatives within `neg_window_s` with no positive between them reset the
+      candidate; unknowns neither count as negatives nor extend the window (negatives older than the window are
+      forgotten, so isolated negatives never accumulate through long unknown periods);
     * no positive for `reset_gap_s` (lost track / stalled worker) resets the candidate;
     * the threshold is crossed only by a fresh positive: supported_s >= threshold_s.
   Recovery (an active event)
@@ -24,7 +25,9 @@ Exact temporal semantics (all times are the MONOTONIC capture clock of the obser
       zero; `recover_s` of supported negative evidence ends the event with reason `posture_changed`;
     * a positive during recovering discards the negative credit and returns to possible_sleeping_posture;
     * no SUPPORTED (positive or negative) observation for `end_gap_s` while observations still arrive ends it with
-      `evidence_lost`; no observation at all for `track_lost_s` ends it with `track_ended`.
+      `evidence_lost`; no observation of this person for `track_lost_s` ends it with `not_detected` when the camera
+      was still being processed (the person was missing from detections - NOT proof that they left) or
+      `processing_interrupted` when the camera itself was not processed (outage, backlog, no pose).
   Timeouts are evaluated BEFORE a newly received observation is credited (a stall then a fresh positive never
   bridges the stall). Ends never invent time: `ended_t` = the last supported observation, `discovered_t` = when the
   end was determined. Stale (older than `max_obs_age_s` on arrival), duplicate, out-of-order and old-session
@@ -42,8 +45,8 @@ from app.posture.features import NEG, POS, UNK, Observation
 
 OBSERVING, CANDIDATE, POSTURE, RECOVERING, ENDED = ("observing", "candidate", "possible_sleeping_posture",
                                                     "recovering", "ended")
-END_REASONS = ("posture_changed", "evidence_lost", "track_ended", "disabled", "restart", "camera_reconnected",
-               "configuration_changed")
+END_REASONS = ("posture_changed", "evidence_lost", "not_detected", "processing_interrupted", "disabled", "restart",
+               "camera_reconnected", "configuration_changed")
 
 
 def new_session() -> str:
@@ -66,10 +69,11 @@ class PostureConfig:
     max_gap_s: float = 2.0         # a longer interval between two positives (or two negatives) earns nothing
     unknown_grace_s: float = 1.0   # candidate: an unknown interruption up to this long keeps the credit
     reset_gap_s: float = 6.0       # candidate: no positive this long -> reset
-    neg_reset_n: int = 2           # candidate: this many negatives without a positive between them -> reset
+    neg_reset_n: int = 2           # candidate: this many negatives within neg_window_s (no positive between) -> reset
+    neg_window_s: float = 2.0      # negative debounce window; older negatives are forgotten
     recover_s: float = 4.0         # event: this much SUPPORTED negative evidence -> ended (posture_changed)
     end_gap_s: float = 8.0         # event: no supported observation this long -> ended (evidence_lost)
-    track_lost_s: float = 4.0      # event: no observation at all this long -> ended (track_ended)
+    track_lost_s: float = 4.0      # event: no observation of the person this long -> not_detected / processing_interrupted
     min_quality: float = 0.66      # positives below this quality count as unknown
     max_obs_age_s: float = 2.0     # processed later than this after capture -> rejected as stale
     forget_s: float = 10.0         # tracker id unseen this long -> next sighting is a new generation
@@ -83,8 +87,8 @@ class PostureConfig:
             raise ValueError("need 0 <= unknown_grace_s < reset_gap_s")
         if not (0 < self.min_quality <= 1) or self.max_obs_age_s <= 0 or self.recover_s <= 0:
             raise ValueError("invalid quality / age / recovery values")
-        if self.neg_reset_n < 1 or self.track_lost_s <= 0 or self.end_gap_s <= self.max_gap_s:
-            raise ValueError("need neg_reset_n >= 1, track_lost_s > 0, end_gap_s > max_gap_s")
+        if self.neg_reset_n < 1 or self.track_lost_s <= 0 or self.end_gap_s <= self.max_gap_s or self.neg_window_s <= 0:
+            raise ValueError("need neg_reset_n >= 1, neg_window_s > 0, track_lost_s > 0, end_gap_s > max_gap_s")
         return self
 
 
@@ -107,6 +111,7 @@ class Episode:
     unk_since: float | None = None     # first unknown after the last supported observation
     last_neg_t: float | None = None
     negs: int = 0
+    neg_times: list = field(default_factory=list)
     category: str = ""
     reasons: list = field(default_factory=list)
     quality: float = 0.0
@@ -132,6 +137,7 @@ class PostureManager:
         self._gen: dict[tuple, int] = {}
         self._seen: dict[tuple, float] = {}
         self._epoch: dict[str, int] = {}
+        self._cam_seen: dict[str, float] = {}
         self._eps: dict[PostureKey, Episode] = {}
         self._n = itertools.count(1)
         self.stats = {"accepted": 0, "late": 0, "stale": 0, "old_session": 0, "low_quality": 0, "resets": 0}
@@ -217,7 +223,7 @@ class PostureManager:
         elif ep.state == POSTURE and ep.prev_pol == POS and ep.last_pos_t is not None and t - ep.last_pos_t <= cfg.max_gap_s:
             ep.supported_s += min(t - ep.last_pos_t, cfg.max_credit_s)
         ep.last_pos_t = ep.last_sup_t = t
-        ep.prev_pol, ep.unk_since, ep.negs = POS, None, 0
+        ep.prev_pol, ep.unk_since, ep.negs, ep.neg_times = POS, None, 0, []
         if ep.state == CANDIDATE and ep.supported_s >= cfg.threshold_s:
             ep.state, ep.qualified_t = POSTURE, t          # crossed on THIS fresh positive
             return [Transition("qualified", ep)]
@@ -226,7 +232,8 @@ class PostureManager:
     def _negative(self, ep: Episode, t: float) -> list[Transition]:
         cfg = self.cfg
         out = []
-        ep.negs += 1
+        ep.neg_times = [x for x in ep.neg_times if t - x <= cfg.neg_window_s] + [t]
+        ep.negs = len(ep.neg_times)
         if ep.state == CANDIDATE:
             if ep.negs >= cfg.neg_reset_n:
                 self._reset(ep, None)
@@ -243,6 +250,10 @@ class PostureManager:
         ep.prev_pol, ep.unk_since = NEG, None
         return out
 
+    def camera_seen(self, camera: str, t: float):
+        """The service processed a frame of this camera at t (context for honest end reasons)."""
+        self._cam_seen[camera] = max(t, self._cam_seen.get(camera, 0.0))
+
     def _expire(self, ep: Episode, now: float) -> list[Transition]:
         cfg = self.cfg
         if ep.state == CANDIDATE:
@@ -252,7 +263,9 @@ class PostureManager:
                 self.stats["resets"] += 1
         elif ep.active:
             if now - ep.last_t > cfg.track_lost_s:
-                return [self._end(ep, "track_ended", ep.last_sup_t or ep.last_t, now)]
+                processed = self._cam_seen.get(ep.key.camera, 0.0) > ep.last_t + 1.0
+                return [self._end(ep, "not_detected" if processed else "processing_interrupted",
+                                  ep.last_sup_t or ep.last_t, now)]
             if now - (ep.last_sup_t or ep.last_t) > cfg.end_gap_s:
                 return [self._end(ep, "evidence_lost", ep.last_sup_t or ep.last_t, now)]
         return []
@@ -300,7 +313,7 @@ class PostureManager:
     def _start_candidate(self, ep: Episode, t: float):
         ep.state, ep.onset_t, ep.supported_s, ep.neg_s = CANDIDATE, t, 0.0, 0.0
         ep.last_pos_t = ep.last_neg_t = ep.unk_since = None
-        ep.prev_pol, ep.negs = None, 0
+        ep.prev_pol, ep.negs, ep.neg_times = None, 0, []
 
     def _reset(self, ep: Episode, t: float | None):
         """Candidate accumulation back to zero; with `t` (a positive at t) the new candidate starts there."""
@@ -308,7 +321,7 @@ class PostureManager:
             ep.state, ep.onset_t = OBSERVING, None
         else:
             ep.onset_t = t
-        ep.supported_s, ep.neg_s, ep.negs = 0.0, 0.0, 0
+        ep.supported_s, ep.neg_s, ep.negs, ep.neg_times = 0.0, 0.0, 0, []
         ep.last_pos_t = ep.last_neg_t = ep.unk_since = None
         ep.prev_pol = None
 

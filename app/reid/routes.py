@@ -74,15 +74,15 @@ def build_router(*, viewer, admin, get_runtime, cameras_for=None) -> APIRouter:
         a = allowed(p)
         with e.lock:
             trk = {t.tid: t for t in e.tracklets.values() if t.day == day and (a is None or t.camera in a)}
-            ids = [{"uid": i.uid, "label": i.label, "tracklets": sorted(t for t in i.tracklets if t in trk)}
+            ids = [{"uid": i.uid, "label": e.display_label(i), "tracklets": sorted(t for t in i.tracklets if t in trk)}
                    for i in e.identities.values() if i.day == day and any(t in trk for t in i.tracklets)]
             edges = [{"id": g.id, "tracklet": g.tracklet, "identity": g.identity,
-                      "label": e.identities[g.identity].label if g.identity in e.identities else None,
+                      "label": e.display_label(e.identities[g.identity]) if g.identity in e.identities else None,
                       "kind": g.kind, "state": g.state, "superseded": g.superseded, "components": g.components,
                       "reasons": g.reasons, "alternatives": g.alternatives, "revision": g.revision, "t": g.t,
                       "actor": g.actor} for g in e.edges if g.day == day and g.tracklet in trk]
             tracklets = [{"tid": t.tid, "camera": t.camera, "first_t": t.first_t, "last_t": t.last_t,
-                          "closed": t.closed, "identity": e.identities[t.identity].label if t.identity in e.identities else None,
+                          "closed": t.closed, "identity": e.display_label(e.identities[t.identity], t.tid) if t.identity in e.identities else None,
                           "state": e.display_state(t.tid), "gallery": len(t.gallery), "has_thumb": t.tid in x.thumbs,
                           **{k: v for k, v in t.local.items() if k != "camera"}} for t in trk.values()]
         return {"day": day, "scope": SCOPE, "identities": ids, "tracklets": tracklets, "edges": edges}

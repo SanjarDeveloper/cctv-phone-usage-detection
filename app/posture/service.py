@@ -144,6 +144,7 @@ class PostureService:
         self._ep_rows: dict[str, int] = {}                # episode id -> db row (after a successful create)
         self._last_hb: dict[str, float] = {}
         self._last_purge = 0.0
+        self._retention: dict = {}
         try:
             n = self.store.reconcile_interrupted(self.mgr.session, self.wall())
             self.counts["interrupted_reconciled"] = n
@@ -283,8 +284,10 @@ class PostureService:
             self._last_purge = self.wall()
             try:
                 self.store.purge(self.cfg["retention_days"])
+                self._retention = {**self.store.retention_status(), "last_run": round(self.wall())}
             except Exception:
                 self.counts["store_errors"] += 1
+                self._retention = {**self._retention, "last_error": "purge_failed"}
                 log.exception("posture purge failed")
 
     def _frame_state(self, camera: str, frame: FrameRef) -> str:
@@ -314,6 +317,7 @@ class PostureService:
             self.counts["duplicate_frames"] += 1
             return
         view = []
+        self.mgr.camera_seen(camera, t)
         for tid, box, k, phone in people:
             key = self.mgr.key(camera, tid, t)
             if fs == "frozen":
@@ -513,6 +517,7 @@ class PostureService:
                 "unavailable_categories": list(UNAVAILABLE), "target_categories": list(TARGET),
                 "threshold_s": self.mgr.cfg.threshold_s, "counts": dict(c), "end_reasons": dict(self.end_reasons),
                 "stale_drop_rate": round(drop_rate, 3), "pending_store_ops": len(self._ops),
+                "retention": dict(self._retention),
                 "process_ms_p50": round(ms[len(ms) // 2], 2) if ms else None,
                 "process_ms_max": round(ms[-1], 2) if ms else None,
                 "crop_copy_ms_max": round(cm[-1], 2) if cm else None,

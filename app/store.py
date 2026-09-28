@@ -102,24 +102,35 @@ class Store:
             r = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
         return dict(r) if r else None
 
-    def recent(self, limit: int = 50, since: float = 0, judge: str | None = None):
+    @staticmethod
+    def _cams(cameras, col="camera"):
+        """SQL fragment restricting to the viewer's cameras (None = no restriction; an empty set matches nothing)."""
+        if cameras is None:
+            return "", []
+        cams = sorted(cameras)
+        return (f" AND {col} IN ({','.join('?' * len(cams))})", cams) if cams else (" AND 0", [])
+
+    def recent(self, limit: int = 50, since: float = 0, judge: str | None = None, cameras=None):
+        cs, ca = self._cams(cameras)
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM events WHERE started_at>=? AND (? IS NULL OR judge=?) ORDER BY id DESC LIMIT ?",
-                (since, judge, judge, limit)).fetchall()
+                "SELECT * FROM events WHERE started_at>=? AND (? IS NULL OR judge=?)" + cs + " ORDER BY id DESC LIMIT ?",
+                (since, judge, judge, *ca, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    def stats(self, since: float, judge: str | None = None):
-        """judge=None counts everything; pass the alerting judge to leave shadow episodes out."""
+    def stats(self, since: float, judge: str | None = None, cameras=None):
+        """judge=None counts everything; pass the alerting judge to leave shadow episodes out. `cameras` restricts
+        BEFORE aggregation (a restricted viewer never gets totals that include other cameras)."""
+        cs, ca = self._cams(cameras)
         with self._lock:
             r = self.db.execute("""SELECT COUNT(*) n, COALESCE(SUM(alerted),0) alerts,
                 AVG(duration) avg_dur,
                 SUM(feedback='correct') ok, SUM(feedback='false_alarm') bad
-                FROM events WHERE started_at>=? AND (? IS NULL OR judge=?)""", (since, judge, judge)).fetchone()
+                FROM events WHERE started_at>=? AND (? IS NULL OR judge=?)""" + cs, (since, judge, judge, *ca)).fetchone()
             per = self.db.execute("SELECT camera, COUNT(*) n FROM events WHERE started_at>=? "
-                                  "AND (? IS NULL OR judge=?) GROUP BY camera", (since, judge, judge)).fetchall()
-            sh = self.db.execute("SELECT judge, COUNT(*) n FROM events WHERE started_at>=? GROUP BY judge",
-                                 (since,)).fetchall()
+                                  "AND (? IS NULL OR judge=?)" + cs + " GROUP BY camera", (since, judge, judge, *ca)).fetchall()
+            sh = self.db.execute("SELECT judge, COUNT(*) n FROM events WHERE started_at>=?" + cs + " GROUP BY judge",
+                                 (since, *ca)).fetchall()
         return {"events": r["n"], "alerts": r["alerts"], "avg_duration": round(r["avg_dur"] or 0, 1),
                 "feedback": {"correct": r["ok"] or 0, "false_alarm": r["bad"] or 0},
                 "per_camera": {p["camera"]: p["n"] for p in per},
@@ -135,7 +146,7 @@ class Store:
         ELSE 'failed' END"""
 
     def search(self, *, since=None, until=None, camera=None, review=None, delivery=None, status=None,
-               judges=("vlm", "yolo"), offset=0, limit=50, ids=None) -> dict:
+               judges=("vlm", "yolo"), offset=0, limit=50, ids=None, cameras=None) -> dict:
         """Filtered, paginated incidents. review: correct | false_alarm | unreviewed;
         delivery: delivered | pending | failed | partial | suppressed | not_sent; status: active | resolved."""
         where, args = [f"e.judge IN ({','.join('?' * len(judges))})"], list(judges)
@@ -145,6 +156,9 @@ class Store:
             where.append("e.started_at < ?"); args.append(until)
         if camera:
             where.append("e.camera = ?"); args.append(camera)
+        if cameras is not None:                      # viewer's allowed cameras: filtered BEFORE count/ranking
+            cams = sorted(cameras)
+            where.append(f"e.camera IN ({','.join('?' * len(cams))})" if cams else "0"); args.extend(cams)
         if ids:
             where.append(f"e.id IN ({','.join('?' * len(ids))})"); args.extend(int(i) for i in ids)
         if review == "unreviewed":

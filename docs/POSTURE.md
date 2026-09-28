@@ -67,10 +67,10 @@ with short, bounded interruptions* - not uninterrupted observation and not physi
 | `max_gap_s` | 2.0 | a longer interval between two positives (or two negatives) earns nothing |
 | `unknown_grace_s` | 1.0 | a candidate survives an unknown interruption up to this long (the interruption itself earns nothing); longer resets it |
 | `reset_gap_s` | 6.0 | a candidate resets without a positive for this long |
-| `neg_reset_n` | 2 | a candidate resets after this many negatives with no positive between them (unknowns neither count nor break the count) |
+| `neg_reset_n` / `neg_window_s` | 2 / 2.0 s | a candidate resets after 2 negatives within 2 s with no positive between them; unknowns neither count nor extend the window; older negatives are forgotten |
 | `recover_s` | 4.0 | an event ends after this much **supported negative** evidence (`posture_changed`) |
 | `end_gap_s` | 8.0 | an event ends when no supported (positive or negative) observation arrives this long (`evidence_lost`) |
-| `track_lost_s` | 4.0 | an event ends when no observation at all arrives this long (`track_ended`) |
+| `track_lost_s` | 4.0 | an event ends when the person is not observed this long: `not_detected` if the camera was still processed (absent from detections - NOT proof of leaving), `processing_interrupted` if the camera itself was not processed |
 | `min_quality` | 0.66 | positives below this visibility count as unknown |
 | `max_obs_age_s` | 2.0 | work older than this on arrival is dropped (never counted) |
 
@@ -84,7 +84,7 @@ with short, bounded interruptions* - not uninterrupted observation and not physi
 - Stale, duplicate, out-of-order, old-session and old-stream-epoch observations are rejected and counted.
 - Ends never invent time: `ended_at` = the last supported observation, `discovered_at` = when the end was determined.
 
-**End reasons:** `posture_changed`, `evidence_lost`, `track_ended`, `disabled`, `configuration_changed`,
+**End reasons:** `posture_changed`, `evidence_lost`, `not_detected`, `processing_interrupted`, `disabled`, `configuration_changed`,
 `camera_reconnected`, `restart` (an event left open by a previous process: `ended_at` stays NULL, `last_supported_at`
 is the last heartbeat, `discovered_at` is the restart).
 

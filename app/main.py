@@ -24,13 +24,16 @@ while the verifier is down. Default "hold": no alerts, health says so.
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
+import logging.handlers
 import os
 import queue
 import signal
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -56,14 +59,34 @@ from app.samples import SampleStore, should_keep  # noqa: E402
 from app import server  # noqa: E402
 from app.posture.service import FrameRef, PostureService  # noqa: E402
 from app.posture.store import PostureStore  # noqa: E402
+from app.streamhealth import epoch_change, fps_in_window, stream_state  # noqa: E402
 
 log = logging.getLogger("phonewatch")
+# compact JSON diagnostics (stats, stream epochs, watchdog) in data/logs/diag.jsonl: the docker log rotates within an
+# hour because of GStreamer warning floods, this file keeps days of the app's own health history (5 MB x 4)
+diag = logging.getLogger("phonewatch.diag")
+diag.propagate = False
+
+
+def _diag_file(path: str = "data/logs/diag.jsonl"):
+    if diag.handlers:
+        return
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(path, maxBytes=5_000_000, backupCount=4, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(message)s"))
+        diag.addHandler(h)
+        diag.setLevel(logging.INFO)
+    except OSError:
+        log.exception("diagnostics file unavailable")
 
 COLORS = {"person": (0.55, 0.62, 0.70, 0.9), CANDIDATE: (1.0, 0.72, 0.1, 1.0),
           ACTIVE: (0.95, 0.15, 0.2, 1.0), "phone": (0.2, 0.75, 1.0, 1.0)}
 DET_GIE, PHONE_GIE, POSE_GIE = 1, 3, 2
 KIND_TO_VERDICT = {"pos": "yes", "neg": "no", "unk": "unknown"}
-STREAM_GAP_S = 5.0          # no frame this long on a camera = a stream discontinuity (new epoch for posture/identity)
+STREAM_GAP_S = 20.0         # no frame this long (= watchdog stall) is a stream discontinuity even without a reconnect
+                            # signal; shorter jitter never changes the epoch
+FPS_WINDOW_S = 5.0          # processed fps = frames in the last 5 s (0 when frames stop - never a stale value)
 
 
 class Camera:
@@ -71,7 +94,8 @@ class Camera:
         self.idx, self.name, self.stream = idx, cfg["name"], cfg["stream"]
         self.out_stream, self.alerts = cfg["out_stream"], bool(cfg.get("alerts", True))
         self.vlm = bool(cfg.get("vlm", True))       # false: never uses the shared verifier budget
-        self.frames, self.fps, self._fps_t, self._fps_n = 0, 0.0, time.monotonic(), 0
+        self.frames = 0
+        self._times: deque = deque(maxlen=400)     # monotonic arrival of processed frames (sliding-window fps)
         self.first_frame_mono = 0.0
         self.last_frame_mono = 0.0
         self.last_frame_wall = 0.0
@@ -86,6 +110,21 @@ class Camera:
         self.epoch = 0
         self.last_frame_num = -1
         self.reset_pending = False
+        self.epoch_reasons: dict[str, int] = {}
+        self.reconnect_warnings = 0
+
+    def fps_now(self, now: float | None = None) -> float:
+        """Frames processed in the last FPS_WINDOW_S - 0.0 as soon as frames stop (no stale value survives)."""
+        return fps_in_window(self._times, time.monotonic() if now is None else now, self.first_frame_mono, FPS_WINDOW_S)
+
+    @property
+    def fps(self) -> float:
+        return self.fps_now()
+
+    def state(self, now: float, stall_s: float) -> str:
+        return stream_state(now=now, first_frame=self.first_frame_mono, last_frame=self.last_frame_mono,
+                            fps=self.fps_now(now), reconnecting=self.reset_pending, restarts=self.restarts,
+                            restart_at=self.restart_mono, stall_s=stall_s)
 
 
 def episode_cfg(e: dict, **over) -> EpisodeConfig:
@@ -96,6 +135,7 @@ def episode_cfg(e: dict, **over) -> EpisodeConfig:
 class App:
     def __init__(self, cfg_path: str):
         # config.yaml = baseline; UI changes (data/settings.json) are merged on top
+        _diag_file()
         self.settings = Settings(yaml.safe_load(Path(cfg_path).read_text()),
                                  os.environ.get("PW_SETTINGS", "data/settings.json"))
         self.cfg = self.settings.merged()
@@ -189,12 +229,9 @@ class App:
         v = self.cfg["video"]
         mux = self._make("nvstreammux", "mux", batch_size=n, width=self.W, height=self.H, live_source=1,
                          batched_push_timeout=40000, nvbuf_memory_type=3, attach_sys_ts=1)
-        g2r = self.cfg["go2rtc"]["rtsp"]
+        self.mux = mux
         for c in self.cams:
-            src = self._make("nvurisrcbin", f"src{c.idx}", uri=f"{g2r}/{c.stream}", rtsp_reconnect_interval=5,
-                             select_rtp_protocol=4, latency=v.get("jitter_ms", 100), cudadec_memtype=0,
-                             drop_frame_interval=v.get("drop_frame_interval", 0))
-            src.connect("pad-added", self._on_pad, mux.request_pad_simple(f"sink_{c.idx}"))
+            self._add_source(c, f"src{c.idx}", mux.request_pad_simple(f"sink_{c.idx}"))
         det = self._make("nvinfer", "det", config_file_path="/app/models/config_det.txt",
                          interval=int(v.get("det_interval", 0)))
         trk = self._make("nvtracker", "trk", tracker_width=960, tracker_height=544,
@@ -244,6 +281,15 @@ class App:
         bus.add_signal_watch()
         bus.connect("message", self._on_bus)
 
+    def _add_source(self, c, name: str, mux_pad):
+        v = self.cfg["video"]
+        src = self._make("nvurisrcbin", name, uri=f"{self.cfg['go2rtc']['rtsp']}/{c.stream}", rtsp_reconnect_interval=5,
+                         select_rtp_protocol=4, latency=v.get("jitter_ms", 100), cudadec_memtype=0,
+                         drop_frame_interval=v.get("drop_frame_interval", 0))
+        src.connect("pad-added", self._on_pad, mux_pad)
+        c.src_name = name
+        return src
+
     def _on_pad(self, src, pad, mux_pad):
         caps = pad.get_current_caps() or pad.query_caps()
         if caps.get_structure(0).get_name().startswith("video") and not mux_pad.is_linked():
@@ -259,11 +305,19 @@ class App:
             src = msg.src.get_name() if msg.src else "?"
             log.error("GST ERROR from %s: %s | %s", src, err, dbg)
             # a camera / go2rtc hiccup is handled by nvurisrcbin reconnect / the watchdog; anything else is fatal
-            if not src.startswith("src") and not src.startswith("sink"):
+            if not src.startswith("src") and not src.startswith("sink"):          # src1 / src1_r3 (rebuilt)
                 self.loop.quit()
         elif t == Gst.MessageType.WARNING:
             w, _ = msg.parse_warning()
-            log.warning("GST WARN from %s: %s", msg.src.get_name() if msg.src else "?", w)
+            name = msg.src.get_name() if msg.src else "?"
+            log.warning("GST WARN from %s: %s", name, w)
+            # nvurisrcbin reconnecting on its own: the next frame of that camera starts a new stream epoch
+            base = name.split("_")[0]
+            if "reconnection" in str(w).lower() and base.startswith("src") and base[3:].isdigit():
+                idx = int(base[3:])
+                if 0 <= idx < len(self.cams):
+                    self.cams[idx].reset_pending = True
+                    self.cams[idx].reconnect_warnings += 1
         elif t == Gst.MessageType.EOS:
             log.error("EOS - quitting so the container restarts")
             self.loop.quit()
@@ -321,17 +375,17 @@ class App:
     def _frame(self, buf, fm, cam: Camera):
         mono, wall = time.monotonic(), time.time()
         fnum = int(fm.frame_num)
-        if cam.last_frame_num >= 0 and (cam.reset_pending or fnum < cam.last_frame_num
-                                        or mono - cam.last_frame_mono > STREAM_GAP_S):
-            self._new_epoch(cam, "restart" if cam.reset_pending else "frame_num" if fnum < cam.last_frame_num else "gap")
+        why = epoch_change(reset_pending=cam.reset_pending, frame_num=fnum, last_frame_num=cam.last_frame_num,
+                           gap_s=mono - cam.last_frame_mono, gap_limit_s=STREAM_GAP_S)
+        if why:
+            self._new_epoch(cam, why)
         cam.last_frame_num = fnum
-        cam.frames += 1; cam._fps_n += 1
+        cam.frames += 1
+        cam._times.append(mono)
         if not cam.first_frame_mono:
             cam.first_frame_mono = mono
             log.info("%s: first frame", cam.name)
         cam.last_frame_mono, cam.last_frame_wall = mono, wall
-        if mono - cam._fps_t >= 2.0:
-            cam.fps = cam._fps_n / (mono - cam._fps_t); cam._fps_n = 0; cam._fps_t = mono
         frame_ts = fm.ntp_timestamp / 1e9 if fm.ntp_timestamp else None
         if frame_ts:
             self.lat["frame_age_ms"].add((wall - frame_ts) * 1000)
@@ -438,7 +492,9 @@ class App:
         """The camera's stream restarted: experimental layers must not carry tracker-id state across it."""
         cam.epoch += 1
         cam.reset_pending = False
+        cam.epoch_reasons[why] = cam.epoch_reasons.get(why, 0) + 1
         log.info("%s: stream epoch %d (%s)", cam.name, cam.epoch, why)
+        diag.info(json.dumps({"event": "stream_epoch", "camera": cam.name, "epoch": cam.epoch, "why": why}))
         for layer in (self.posture, getattr(self, "reid", None)):
             if layer is not None:
                 try:
@@ -808,12 +864,27 @@ class App:
         return True
 
     def _restart_source(self, c: Camera) -> bool:
-        src = self.pipeline.get_by_name(f"src{c.idx}")
+        src = self.pipeline.get_by_name(getattr(c, "src_name", f"src{c.idx}"))
         if src is None:
             return False
         log.error("WATCHDOG: restarting source of %s (attempt %d)", c.name, c.restarts + 1)
+        diag.info(json.dumps({"event": "source_restart", "t": time.time(), "camera": c.name, "attempt": c.restarts + 1,
+                              "frame_age_s": round(time.monotonic() - c.last_frame_mono, 1) if c.last_frame_mono else None}))
+        # REPLACE the source bin (DeepStream runtime source add/delete pattern). Restarting the same nvurisrcbin
+        # (NULL -> PLAYING) re-adds its ghost pad "vsrc_0" and fails ("Padname vsrc_0 is not unique"), so it never
+        # links to the muxer again - observed 2026-09-28 (office1: 13 restarts, no frames; office2: 179 earlier).
+        mux_pad = self.mux.get_static_pad(f"sink_{c.idx}")
         src.set_state(Gst.State.NULL)
-        ok = src.sync_state_with_parent()
+        if mux_pad is not None:
+            mux_pad.send_event(Gst.Event.new_flush_stop(False))
+            peer = mux_pad.get_peer()
+            if peer is not None:
+                peer.unlink(mux_pad)
+            self.mux.release_request_pad(mux_pad)
+        self.pipeline.remove(src)
+        c.rebuilds = getattr(c, "rebuilds", 0) + 1
+        new = self._add_source(c, f"src{c.idx}_r{c.rebuilds}", self.mux.request_pad_simple(f"sink_{c.idx}"))
+        ok = new.sync_state_with_parent()
         c.reset_pending = True                       # the next frame starts a new stream epoch
         c.restarts += 1
         c.restart_mono = time.monotonic()
@@ -835,6 +906,7 @@ class App:
             if now - ref <= limit:
                 if c.restarts and c.last_frame_mono > c.restart_mono:
                     log.info("WATCHDOG: %s recovered after %d source restart(s)", c.name, c.restarts)
+                    diag.info(json.dumps({"event": "source_recovered", "t": time.time(), "camera": c.name, "restarts": c.restarts}))
                     c.restarts = 0
                 continue
             dead.append(c)
@@ -861,7 +933,10 @@ class App:
         for c in self.cams:
             age = now - c.last_frame_mono if c.last_frame_mono else None
             cams.append({"name": c.name, "stream": c.stream, "out_stream": c.out_stream, "alerts": c.alerts,
-                         "vlm": c.vlm, "fps": round(c.fps, 1), "frames": c.frames, "people": c.people,
+                         "vlm": c.vlm, "fps": round(c.fps_now(now), 1), "fps_window_s": FPS_WINDOW_S,
+                         "state": c.state(now, self.cfg.get("watchdog", {}).get("stall_s", 20)),
+                         "epoch": c.epoch, "epoch_reasons": dict(c.epoch_reasons),
+                         "reconnect_warnings": c.reconnect_warnings, "frames": c.frames, "people": c.people,
                          "phones": c.phones, "first_frame": bool(c.first_frame_mono),
                          "last_frame_age_s": round(age, 2) if age is not None else None,
                          "source_restarts": c.restarts,
@@ -907,7 +982,11 @@ class App:
         """One compact line per minute: the numbers used to compare posture analysis off vs on (no names, no ids)."""
         try:
             vs = self.verifier.stats()
-            line = {"fps": {c.name: round(c.fps, 1) for c in self.cams},
+            now = time.monotonic()
+            stall = self.cfg.get("watchdog", {}).get("stall_s", 20)
+            line = {"fps": {c.name: round(c.fps_now(now), 1) for c in self.cams},
+                    "cameras": {c.name: {"state": c.state(now, stall), "age_s": round(now - c.last_frame_mono, 1)
+                                         if c.last_frame_mono else None, "epoch": c.epoch} for c in self.cams},
                     "frame_age_ms": self.lat["frame_age_ms"].summary(), "probe_ms": self.lat["probe_ms"].summary(),
                     "result_age_ms": self.lat["result_age_ms"].summary(),
                     "verifier": {k: vs.get(k) for k in ("rtt_ms", "vlm_ms", "wait_ms", "breaker") if k in vs},
@@ -919,7 +998,8 @@ class App:
                                "dropped_stale", "queue_age_ms_p95", "embed_ms_p50", "tracklets_active", "identities", "possible",
                                "appearance_links", "errors")} if self.reid else None),
                     "reid_copy_ms": self.lat["reid_copy_ms"].summary() if "reid_copy_ms" in self.lat else None}
-            log.info("pipeline.stats %s", __import__("json").dumps(line, sort_keys=True, default=str))
+            log.info("pipeline.stats %s", json.dumps(line, sort_keys=True, default=str))
+            diag.info(json.dumps({"event": "stats", "t": time.time(), **line}, sort_keys=True, default=str))
         except Exception:
             log.exception("stats line failed")
         return True

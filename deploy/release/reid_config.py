@@ -21,7 +21,7 @@ BLOCK = """reid:                           # EXPERIMENTAL anonymous same-day glo
   key_file: /app/data/reid_api_key
   model: osnet_x0_25_msmt17
   model_sha256: c973bbe02fb808ed1e2624e58c40ddaa6cbe1b608339a78030625e4e9fd83d8b
-  compare_encoders: true          # reid-service also runs osnet_x0_5 on the same crops (statistics only)
+  compare_encoders: false         # the continuous x0.25/x0.5 comparison ended 2026-09-28 (docs/REID.md §0a)
   max_embeds_per_s: 8
   max_pending: 16
   max_job_age_s: 3.0
@@ -31,6 +31,8 @@ BLOCK = """reid:                           # EXPERIMENTAL anonymous same-day glo
   engine:
     sync_measured: false          # no measured inter-camera time alignment yet -> geometry matching off
     appearance_auto_confirm: false  # possible matches only until tuning clips calibrate the thresholds
+    auto_reappear: false
+    short_gap_auto: false         # short-gap same-camera reassociation: recorded + counted only
 """
 STAGES = {"installed": (False, False), "shadow": (True, False), "dashboard": (True, True)}
 

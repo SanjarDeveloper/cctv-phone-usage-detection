@@ -386,7 +386,7 @@ def test_worker_stall_then_fresh_positive_does_not_bridge_the_stall():
     assert ep.state == E.CANDIDATE and ep.supported_s == pytest.approx(0.4) and ep.onset_t == pytest.approx(14.6)
 
 
-def test_event_ends_evidence_lost_vs_track_ended_without_inventing_time():
+def test_event_end_reasons_are_honest_and_never_invent_time():
     m, key = mk()
     drive(m, key, [(i * 0.4, F.POS) for i in range(27)])
     last_pos = 26 * 0.4
@@ -396,8 +396,14 @@ def test_event_ends_evidence_lost_vs_track_ended_without_inventing_time():
     assert trs[0].ep.ended_t == pytest.approx(last_pos) and trs[0].ep.discovered_t > last_pos + 8
     m2, k2 = mk()
     drive(m2, k2, [(i * 0.4, F.POS) for i in range(27)])
-    trs = m2.tick(26 * 0.4 + 4.5)                                 # no observation at all: the track is gone
-    assert trs[0].ep.end_reason == "track_ended" and trs[0].ep.ended_t == pytest.approx(26 * 0.4)
+    trs = m2.tick(26 * 0.4 + 4.5)                                 # no observation at all and no camera processing
+    assert trs[0].ep.end_reason == "processing_interrupted" and trs[0].ep.ended_t == pytest.approx(26 * 0.4)
+    m3, k3 = mk()
+    drive(m3, k3, [(i * 0.4, F.POS) for i in range(27)])
+    for i in range(12):
+        m3.camera_seen("office2", 26 * 0.4 + 0.4 * (i + 1))      # the camera keeps being processed, person absent
+    trs = m3.tick(26 * 0.4 + 4.9)
+    assert trs[0].ep.end_reason == "not_detected"                  # absent from detections - not "left"
 
 
 def test_exact_threshold_boundaries():
@@ -618,3 +624,36 @@ def test_probe_side_calls_never_block_on_the_worker_lock(tmp_path):
 def test_session_ids_are_collision_resistant():
     ids = {E.new_session() for _ in range(2000)}
     assert len(ids) == 2000 and all(len(x) == 12 for x in ids)
+
+
+def test_isolated_negatives_do_not_accumulate_through_unknown_periods():
+    m, key = mk()
+    drive(m, key, [(i * 0.4, F.POS) for i in range(10)])           # candidate, last positive 3.6
+    drive(m, key, [(4.0, F.NEG), (4.4, F.UNK), (5.0, F.UNK), (5.6, F.UNK)])
+    drive(m, key, [(6.5, F.NEG)])                                   # 2.5 s after the first: outside the window
+    assert m.episode(key).state == E.CANDIDATE and m.episode(key).negs == 1
+    drive(m, key, [(7.0, F.NEG)])                                   # two within 2 s -> reset
+    assert m.episode(key).state == E.OBSERVING
+
+
+def test_heartbeats_record_but_never_inflate_supported_time(tmp_path):
+    s, clk, _ = svc(tmp_path, heartbeat_s=1.0)
+    feed(s, clk, 12, head_dy=5)
+    ep = next(e for e in s.mgr.episodes() if e.state == E.POSTURE)
+    before = ep.supported_s
+    for _ in range(10):                                             # time passes, NO observations
+        clk.t += 0.5
+        s.step()
+    row = s.store.list()[0]
+    assert row["supported_s"] <= before + 1e-6
+    assert row["last_supported_at"] == pytest.approx(s._to_wall(ep.last_sup_t) if ep.last_sup_t else row["last_supported_at"], abs=0.01)
+
+
+def test_retention_failures_are_observable(tmp_path, monkeypatch):
+    st = PostureStore(str(tmp_path / "db.sqlite"), str(tmp_path / "img"))
+    i = st.create(camera="office2", session="s", track_id=1, gen=1, episode="e", onset_at=1.0, qualified_at=10.0,
+                  supported_s=10.0, category="head_down", reasons=[], quality=1.0, config={})
+    st.set_image(i, str(tmp_path / "locked.jpg"))
+    monkeypatch.setattr(os, "remove", lambda p: (_ for _ in ()).throw(PermissionError("busy")))
+    st.purge(14, now=10.0 + 15 * 86400)
+    assert st.retention_status()["image_delete_failures_pending"] == 1

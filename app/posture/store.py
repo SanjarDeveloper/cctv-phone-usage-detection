@@ -176,6 +176,12 @@ class PostureStore:
             self.db.commit()
         return True
 
+    def retention_status(self) -> dict:
+        """Observable retention backlog: rows kept only because their image could not be deleted yet."""
+        with self._lock:
+            n = self.db.execute("SELECT COUNT(*) FROM posture_events WHERE image_error IS NOT NULL").fetchone()[0]
+        return {"image_delete_failures_pending": n}
+
     def purge(self, retention_days: float, now: float | None = None) -> int:
         """Rows older than the retention are deleted only after their image is gone: a failed image deletion keeps
         the row (with image_error) so the next purge retries - no orphaned files, no lost cleanup tracking."""

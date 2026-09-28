@@ -87,6 +87,14 @@ class ReidConfig:
     min_quality: float = 0.25
     dup_iou: float = 0.85
     identity_expire_s: float = 1800.0       # an identity unseen this long shows as expired (same day)
+    # short-gap same-camera reassociation (tracker fragmentation: occlusion behind a monitor, a missed detection)
+    short_gap_s: float = 3.0                # the new track must start within this after the old one ended
+    short_gap_max_disp_h: float = 0.6       # centre displacement allowed, in box heights (plus speed allowance)
+    short_gap_size_ratio: float = 1.6       # box height ratio allowed
+    short_gap_min_sim: float = 0.70         # multi-view appearance support required (cosine, NOT a probability)
+    short_gap_margin: float = 0.10          # separation from every other spatially plausible candidate
+    short_gap_min_gallery: int = 2          # quality-controlled embeddings needed on EACH side
+    short_gap_auto: bool = False            # False: record possible edges + 'would link' counts only (evaluation)
 
 
 def _iou(a, b) -> float:
@@ -115,6 +123,8 @@ class Tracklet:
     box: tuple = (0, 0, 0, 0)
     identity: str | None = None
     closed: bool = False
+    first_box: tuple = (0, 0, 0, 0)
+    close_reason: str = ""
     duplicate_of: str | None = None
     floor: deque = field(default_factory=lambda: deque(maxlen=64))     # (t, (x, y))
     gallery: list = field(default_factory=list)
@@ -199,7 +209,9 @@ class ReidEngine:
         self._last_cam_t: dict[str, float] = {}
         self.stats = {"stale_obs": 0, "stale_embeddings": 0, "clock_jumps": 0, "duplicates": 0,
                       "overlap_links": 0, "appearance_links": 0, "reappear_links": 0, "possible": 0,
-                      "contradictions": 0, "camera_resets": 0}
+                      "contradictions": 0, "camera_resets": 0, "births": 0, "closed_expired": 0,
+                      "closed_reset": 0, "short_gap_candidates": 0, "short_gap_would_link": 0,
+                      "short_gap_links": 0, "short_gap_abstain": 0, "labels_allocated": 0}
 
     # ------------------------------------------------------------ geometry is usable only with measured time too
     def _geo(self, cam: str) -> bool:
@@ -225,7 +237,8 @@ class ReidEngine:
             tid = f"{day}|{camera}|{session}|{epoch}|{tracker_id}|{gen}"
             tr = self.tracklets.get(tid)
             if tr is None:
-                tr = self.tracklets[tid] = Tracklet(tid, day, camera, t, t, tuple(box))
+                tr = self.tracklets[tid] = Tracklet(tid, day, camera, t, t, tuple(box), first_box=tuple(box))
+                self.stats["births"] += 1
             if tr.closed or t < tr.last_t:              # closed (reset/expired) or out of order: never reopened
                 return tid if not tr.closed else None
             tr.last_t, tr.box, tr.obs = t, tuple(box), tr.obs + 1
@@ -240,8 +253,9 @@ class ReidEngine:
             n = 0
             for tr in self.tracklets.values():
                 if tr.camera == camera and not tr.closed:
-                    tr.closed = True
+                    tr.closed, tr.close_reason = True, "stream_reset"
                     n += 1
+            self.stats["closed_reset"] += n
             self._drop_pairs(camera)
             self._last_cam_t.pop(camera, None)
             self.stats["camera_resets"] += 1
@@ -274,7 +288,8 @@ class ReidEngine:
         with self.lock:
             for tr in [t for t in self.tracklets.values() if not t.closed]:
                 if now - tr.last_t > c.expire_s:
-                    tr.closed = True
+                    tr.closed, tr.close_reason = True, "unseen"
+                    self.stats["closed_expired"] += 1
                     continue
                 if tr.identity is None and tr.duplicate_of is None and tr.last_t - tr.first_t >= c.stable_s:
                     dup = self._duplicate(tr)
@@ -283,6 +298,7 @@ class ReidEngine:
                         self.stats["duplicates"] += 1
                         continue
                     self._found(tr)
+            self._short_gap_decisions(now)
             self._overlap_decisions(now)
             self._appearance_decisions(now)
             self._reappearance_decisions(now)
@@ -290,11 +306,30 @@ class ReidEngine:
 
     # ------------------------------------------------------------ identities
     def _new_identity(self, day: str, t: float) -> Identity:
-        n = self._label_n.get(day, 0) + 1
-        self._label_n[day] = n
-        ident = Identity(str(uuid.uuid4()), day, f"P-{n:04d}", t)
+        """A new identity starts WITHOUT a daily P-number: one local track is not evidence of a distinct person
+        (fragments, re-entries). The P-number is allocated when the identity gains a second accepted tracklet or a
+        human review (`_ensure_label`)."""
+        ident = Identity(str(uuid.uuid4()), day, "", t)
         self.identities[ident.uid] = ident
         return ident
+
+    def _ensure_label(self, ident: Identity) -> str:
+        if not ident.label:
+            n = self._label_n.get(ident.day, 0) + 1
+            self._label_n[ident.day] = n
+            ident.label = f"P-{n:04d}"
+            self.stats["labels_allocated"] += 1
+        return ident.label
+
+    def display_label(self, ident: Identity, tid: str | None = None) -> str:
+        """P-number when allocated, otherwise the LOCAL fallback (camera#tracker id) - never implies a person."""
+        if ident.label:
+            return ident.label
+        tr = self.tracklets.get(tid) if tid else None
+        if tr is None:
+            tr = next((self.tracklets[t] for t in ident.tracklets if t in self.tracklets), None)
+        return f"{tr.camera}#{tr.local.get('tracker_id', '?')}" if tr else "local"
+
 
     def _found(self, tr: Tracklet):
         ident = self._new_identity(tr.day, tr.first_t)
@@ -306,6 +341,8 @@ class ReidEngine:
         tr.identity = ident.uid
         ident.tracklets.add(tr.tid)
         ident.last_t = max(ident.last_t, tr.last_t)
+        if state == "human_confirmed" or (state in ACCEPTED and len(ident.tracklets) > 1):
+            self._ensure_label(ident)
         return self._edge(tr, ident, kind, state, comp, reasons, actor, alternatives)
 
     def _edge(self, tr, ident, kind, state, comp, reasons, actor, alternatives=()) -> Edge:
@@ -373,6 +410,72 @@ class ReidEngine:
                 if math.dist(a.floor[-1][1], b.floor[0][1]) / gap > c.max_speed_mps:
                     return "implausible_travel"
         return None
+
+    # ------------------------------------------------------------ 0. short-gap same-camera reassociation
+    def _short_gap_decisions(self, now: float):
+        """A new local track that starts right after another track of the SAME camera ended, at a compatible place
+        and size, with multi-view appearance support and a clear margin over every other plausible predecessor.
+        Separately configurable; with `short_gap_auto: false` it only records possible edges and counts what it
+        WOULD link (evaluation). Never merges on a cosine alone; abstains on competition or missing evidence."""
+        c = self.cfg
+        for t in [x for x in self.tracklets.values() if x.identity and not x.closed and x.duplicate_of is None
+                  and len(x.gallery) >= c.short_gap_min_gallery]:
+            cur = self._current_edge(t.tid)
+            if not cur or cur.state != "founder" or len(self.identities[t.identity].tracklets) > 1:
+                continue
+            if any(e.tracklet == t.tid and e.kind == "short_gap" for e in self.edges):
+                continue                                   # decided once
+            cands = []
+            for s_ in self.tracklets.values():
+                if s_.camera != t.camera or s_.tid == t.tid or s_.identity is None or s_.duplicate_of:
+                    continue
+                gap = t.first_t - s_.last_t
+                if not (0 <= gap <= c.short_gap_s):
+                    continue                               # overlapping in time = two people; too old = not short gap
+                h = max(1.0, (s_.box[3] - s_.box[1] + t.first_box[3] - t.first_box[1]) / 2)
+                ca = ((s_.box[0] + s_.box[2]) / 2, (s_.box[1] + s_.box[3]) / 2)
+                cb = ((t.first_box[0] + t.first_box[2]) / 2, (t.first_box[1] + t.first_box[3]) / 2)
+                disp = math.dist(ca, cb) / h
+                ratio = max(s_.box[3] - s_.box[1], 1) / max(t.first_box[3] - t.first_box[1], 1)
+                ratio = max(ratio, 1 / ratio)
+                if disp > c.short_gap_max_disp_h + 0.5 * gap or ratio > c.short_gap_size_ratio:
+                    continue                               # impossible motion / different size
+                cands.append((s_, gap, disp))
+            if not cands:
+                continue
+            self.stats["short_gap_candidates"] += 1
+            scored = []
+            for s_, gap, disp in cands:
+                sim = self._gsim(s_.gallery, t.gallery) if len(s_.gallery) >= c.short_gap_min_gallery else None
+                scored.append((-1.0 if sim is None else sim, s_, gap, disp))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            sim, best, gap, disp = scored[0]
+            second = scored[1][0] if len(scored) > 1 else None
+            comp = {"gap_s": round(gap, 2), "displacement_h": round(disp, 2), "appearance": round(sim, 3) if sim >= 0 else None,
+                    "second_best": None if second is None else round(second, 3), "candidates": len(scored)}
+            alts = [(self.display_label(self.identities[x[1].identity], x[1].tid), round(x[0], 3)) for x in scored[1:3]]
+            target = self.identities.get(best.identity)
+            why = None if target is None else self.contradiction(t, target)
+            separated = second is None or sim - second >= c.short_gap_margin
+            if sim >= c.short_gap_min_sim and separated and not why and target is not None \
+                    and not self._rejected(t.tid, target.uid):
+                self.stats["short_gap_would_link"] += 1
+                if c.short_gap_auto:
+                    self._supersede(t.tid)
+                    self._attach(t, target, "short_gap", "system", comp, ["same camera, short gap, compatible place/size, "
+                                                                          "appearance separated from competitors"], "system", alts)
+                    self.stats["short_gap_links"] += 1
+                    continue
+                reasons = ["short-gap reassociation is recorded only (automatic linking disabled until evaluated)"]
+            else:
+                self.stats["short_gap_abstain"] += 1
+                reasons = [why or ("competing predecessor" if not separated else
+                                   "not enough appearance evidence" if sim < 0 else "appearance below the required level")]
+            if target is not None and not why:
+                self._edge(t, target, "short_gap", "possible", comp, reasons, "system", alts)
+                self.stats["possible"] += 1
+            else:
+                self._edge(t, target or self.identities[t.identity], "short_gap", "rejected", comp, reasons, "system", alts)
 
     # ------------------------------------------------------------ A. simultaneous overlap: geometry
     def _pair_evidence(self, tr: Tracklet, t: float):
@@ -507,7 +610,7 @@ class ReidEngine:
                 continue
             ev.decided = True
             ta, tb = by[x], by[y]
-            alts = [(self.identities[by[z].identity].label, round(v, 3)) for v, z in (cands[1:3] + other[1:3])
+            alts = [(self.display_label(self.identities[by[z].identity], z), round(v, 3)) for v, z in (cands[1:3] + other[1:3])
                     if z in by and by[z].identity in self.identities]
             comp = {"appearance_mean": round(float(np.mean(ev.sims)), 3), "appearance_min": round(min(ev.sims), 3),
                     "margin": None if margin is None else round(margin, 3), "updates": ev.streak,
@@ -553,7 +656,7 @@ class ReidEngine:
             thr = min(c.reappear_max, c.reappear_base + c.reappear_per_hour * gap_h)
             comp = {"appearance": round(sim, 3), "second_best": None if second is None else round(second, 3),
                     "threshold": round(thr, 3), "absence_h": round(gap_h, 3), "gallery": len(tr.gallery)}
-            alts = [(i.label, round(s, 3)) for s, _, i in cands[1:3]]
+            alts = [(self.display_label(i), round(s, 3)) for s, _, i in cands[1:3]]
             separated = second is None or sim - second >= c.reappear_margin
             why = self.contradiction(tr, best)
             if sim >= thr and separated and not why and c.auto_reappear and not self._rejected(tr.tid, best.uid):
@@ -638,8 +741,8 @@ class ReidEngine:
             self._supersede(tid)
             self._edge(tr, old, "manual", "split", {}, [reason], actor)
             ident = self._new_identity(tr.day, tr.first_t)
-            new = self._attach(tr, ident, "manual", "human_confirmed", {}, [f"split from {old.label}"], actor)
-            self._log(actor, "split", tracklet=tid, from_label=old.label, to_label=ident.label)
+            new = self._attach(tr, ident, "manual", "human_confirmed", {}, [f"split from {self.display_label(old)}"], actor)
+            self._log(actor, "split", tracklet=tid, from_label=self.display_label(old), to_label=ident.label)
             return new
 
     def merge(self, keep_uid: str, other_uid: str, actor: str) -> list[Edge]:
@@ -656,8 +759,9 @@ class ReidEngine:
                     raise ValueError(f"{why}: {tr.tid}")
             for tr in self.accepted_members(other):
                 self._supersede(tr.tid)
-                out.append(self._attach(tr, keep, "manual", "human_confirmed", {}, [f"merged {other.label} into {keep.label}"], actor))
-            self._log(actor, "merge", keep=keep.label, other=other.label, edges=[e.id for e in out])
+                out.append(self._attach(tr, keep, "manual", "human_confirmed", {},
+                                        [f"merged {self.display_label(other)} into {self.display_label(keep)}"], actor))
+            self._log(actor, "merge", keep=self.display_label(keep), other=self.display_label(other), edges=[e.id for e in out])
             return out
 
     # ------------------------------------------------------------ views
@@ -682,11 +786,12 @@ class ReidEngine:
             if tr is None or tr.identity is None:
                 return None
             ident = self.identities[tr.identity]
-            possible = sorted({self.identities[x.identity].label for x in self.edges
+            possible = sorted({self.display_label(self.identities[x.identity]) for x in self.edges
                                if x.tracklet == tid and x.state == "possible" and not x.superseded
                                and x.identity in self.identities and x.identity != tr.identity})
-            return {"pid": ident.label, "uid": ident.uid, "day": ident.day, "state": self.display_state(tid),
-                    "possible": possible, "shared": len(self.accepted_members(ident)) > 1}
+            return {"pid": self.display_label(ident, tid), "numbered": bool(ident.label), "uid": ident.uid,
+                    "day": ident.day, "state": self.display_state(tid), "possible": possible,
+                    "shared": len(self.accepted_members(ident)) > 1}
 
     def active_identities(self, now: float, cameras=None) -> list[dict]:
         """Dashboard list (no embeddings, no paths). `cameras`: the cameras the viewer may see - an identity is
@@ -706,12 +811,13 @@ class ReidEngine:
                 state = ("expired" if not active else "manually_corrected" if "manually_corrected" in states else
                          "confirmed" if "confirmed" in states else "possible_match" if "possible_match" in states
                          else "provisional")
-                poss = sorted({self.identities[x.identity].label for x in self.edges if x.state == "possible"
+                poss = sorted({self.display_label(self.identities[x.identity]) for x in self.edges if x.state == "possible"
                                and not x.superseded and x.tracklet in ident.tracklets and x.identity in self.identities
                                and x.identity != ident.uid})
                 edge = next((e for e in reversed(self.edges) if e.identity == ident.uid and not e.superseded
                              and e.kind != "founder"), None)
-                out.append({"pid": ident.label, "day": ident.day, "state": state,
+                out.append({"pid": self.display_label(ident), "numbered": bool(ident.label), "day": ident.day,
+                            "tracklets": len(members), "state": state,
                             "cameras_now": sorted({m.camera for m in active}),
                             "last_seen": last, "possible": poss,
                             "evidence": None if edge is None else {"kind": edge.kind, "state": edge.state,
@@ -719,6 +825,30 @@ class ReidEngine:
                             "local": [{**m.local, "active": not m.closed} for m in vis][-6:]})
             out.sort(key=lambda d: -d["last_seen"])
             return out
+
+    def lifecycle(self, since: float = 0.0) -> dict:
+        """Fragmentation breakdown (no ids): births, lifetimes, close reasons, identity composition."""
+        with self.lock:
+            trs = [t for t in self.tracklets.values() if t.first_t >= since]
+            life = sorted(t.last_t - t.first_t for t in trs)
+            q = (lambda p: round(life[min(len(life) - 1, int(p * len(life)))], 1) if life else None)
+            ids = [i for i in self.identities.values() if any(self.tracklets.get(x) and self.tracklets[x].first_t >= since
+                                                              for x in i.tracklets)]
+            per_cam = {}
+            for t in trs:
+                d = per_cam.setdefault(t.camera, {"births": 0, "under_1s": 0, "no_identity": 0})
+                d["births"] += 1
+                d["under_1s"] += (t.last_t - t.first_t) < 1.0
+                d["no_identity"] += t.identity is None
+            return {"tracklets": len(trs), "lifetime_s": {"p10": q(.1), "p50": q(.5), "p90": q(.9)}, "cameras": per_cam,
+                    "closed": {"unseen": sum(t.close_reason == "unseen" for t in trs),
+                               "stream_reset": sum(t.close_reason == "stream_reset" for t in trs)},
+                    "identities": {"provisional_single_track": sum(1 for i in ids if len(i.tracklets) == 1 and not i.label),
+                                   "numbered": sum(1 for i in ids if i.label),
+                                   "multi_tracklet": sum(1 for i in ids if len(i.tracklets) > 1)},
+                    "gallery_median": (sorted(len(t.gallery) for t in trs)[len(trs) // 2] if trs else None),
+                    **{k: self.stats[k] for k in ("short_gap_candidates", "short_gap_would_link", "short_gap_abstain",
+                                                  "short_gap_links", "possible", "camera_resets")}}
 
     def health(self) -> dict:
         with self.lock:

@@ -183,8 +183,8 @@ def test_day_boundary_uses_asia_tashkent_not_the_host_timezone():
         see(e, "office1", 1, midnight_utc - 1 + i * 0.01)
         see(e, "office1", 2, midnight_utc + 1 + i * 0.1)
     e.step(midnight_utc + 3)
-    labels = {t.day: e.identities[t.identity].label for t in e.tracklets.values() if t.identity}
-    assert labels.get("2026-09-29") == "P-0001"                     # a new daily label space
+    labels = {t.day: e._ensure_label(e.identities[t.identity]) for t in sorted(e.tracklets.values(), key=lambda x: x.first_t) if t.identity}
+    assert labels.get("2026-09-29") == "P-0001"                     # a new daily label space                     # a new daily label space
 
 
 # ---------------------------------------------------------------- queue / worker / service failures

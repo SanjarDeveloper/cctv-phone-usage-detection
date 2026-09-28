@@ -1,8 +1,12 @@
 """Camera geometry for same-day re-identification (docs/REID.md §4) - pure numpy, no DeepStream.
 
 A calibration maps ONE camera's image (pixels of the processed frame) to a shared floor plane (metres) with a
-planar homography fitted from manually selected corresponding floor points. It is only trusted when:
-  - it was fitted from >= 4 points and validated on >= 2 HELD-OUT points (reprojection error in metres reported),
+planar homography fitted from manually measured floor points. Each camera is fitted on ITS OWN points; the points do
+not have to be visible in both cameras, but all are measured in the SAME office coordinate system. It is only
+trusted when:
+  - it was fitted from >= 4 well-spread, non-collinear points (checked: spread + conditioning) and validated on
+    >= 2 independent HELD-OUT points (reprojection error in metres reported),
+  - the processed-frame size it was made for is the size the pipeline uses now (otherwise: `transform_changed`),
   - the camera has not moved since (background-structure check against the calibration reference image),
   - the projected point is a visible ground contact (ankles), never a seated person's box bottom.
 Lens distortion: the Xiaomi C302 is a moderate wide-angle lens; `undistort` coefficients are optional and the
@@ -39,6 +43,44 @@ def fit_homography(img_pts, floor_pts) -> np.ndarray:
         raise ValueError("degenerate point set (collinear?)")
     H = np.linalg.inv(Tb) @ vt[-1].reshape(3, 3) @ Ta
     return H / H[2, 2]
+
+
+def _hull_area(pts) -> float:
+    p = sorted(map(tuple, np.asarray(pts, float)))
+    if len(p) < 3:
+        return 0.0
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, hi = [], []
+    for q in p:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0:
+            lo.pop()
+        lo.append(q)
+    for q in reversed(p):
+        while len(hi) >= 2 and cross(hi[-2], hi[-1], q) <= 0:
+            hi.pop()
+        hi.append(q)
+    h = lo[:-1] + hi[:-1]
+    return 0.5 * abs(sum(h[i][0] * h[(i + 1) % len(h)][1] - h[(i + 1) % len(h)][0] * h[i][1] for i in range(len(h))))
+
+
+def degenerate(img_pts, floor_pts, frame_size, min_spread=0.10) -> str | None:
+    """Why a point set cannot give a trustworthy homography, or None."""
+    a, b = np.asarray(img_pts, float), np.asarray(floor_pts, float)
+    if len(a) < 4 or len(a) != len(b):
+        return "need_4_points"
+    if len({tuple(x) for x in a.round(1)}) < len(a):
+        return "duplicate_points"
+    W, H = frame_size
+    if _hull_area(a) < min_spread * W * H:
+        return "points_not_spread"                  # clustered points extrapolate badly
+    for pts in (a, b):
+        c = pts - pts.mean(0)
+        sv = np.linalg.svd(c, compute_uv=False)
+        if sv[-1] < 1e-3 * sv[0]:
+            return "collinear_points"
+    return None
 
 
 def project(H: np.ndarray, pts) -> np.ndarray:
@@ -91,7 +133,13 @@ class Calibration:
     floor_pts: list                    # metres on the shared floor plan
     holdout_img: list = field(default_factory=list)
     holdout_floor: list = field(default_factory=list)
-    frame_size: tuple = (2304, 1296)
+    frame_size: tuple = (2304, 1296)               # processed frame the pixel coordinates refer to
+    source_size: tuple = ()                        # snapshot / camera resolution the points were read on
+    transform: str = "scale (nvstreammux, no padding): processed = source * frame_size / source_size"
+    distortion: str = "not modelled - held-out error decides whether the plain homography is adequate"
+    created: float = 0.0
+    measured_by: str = ""                          # who took the tape measurements (free text, no personal data)
+    min_spread: float = 0.10                       # fit points must span >= 10 % of the frame area
     overlap: list = field(default_factory=list)       # floor polygon seen by both cameras (metres)
     exclusions: list = field(default_factory=list)    # floor polygons never used (occluders, mirrors, doors)
     zones: dict = field(default_factory=dict)         # name -> floor polygon (entry/exit)
@@ -102,6 +150,10 @@ class Calibration:
     status: str = "unvalidated"        # unvalidated | valid | invalid_fit | moved
 
     def fit(self) -> "Calibration":
+        why = degenerate(self.img_pts, self.floor_pts, self.frame_size, self.min_spread)
+        if why:
+            self.status, self.H, self.holdout_error_m = f"invalid_fit:{why}", None, []
+            return self
         H = fit_homography(self.img_pts, self.floor_pts)
         self.H = H.tolist()
         if len(self.holdout_img) < 2:
@@ -114,6 +166,12 @@ class Calibration:
     @property
     def usable(self) -> bool:
         return self.status == "valid" and self.H is not None
+
+    def check_transform(self, frame_w: int, frame_h: int) -> "Calibration":
+        """The pipeline's processed frame must be the one the points refer to (resolution / crop changes)."""
+        if tuple(self.frame_size) != (frame_w, frame_h) and self.status == "valid":
+            self.status = "transform_changed"
+        return self
 
     def to_floor(self, px) -> tuple | None:
         if not self.usable:

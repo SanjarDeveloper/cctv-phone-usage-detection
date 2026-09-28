@@ -57,6 +57,47 @@ winner is claimed.
 `docker restart phonewatch-ds`. Service: `systemctl --user disable --now reid-service`. Code rollback:
 `bash deploy/release/rollback.sh <backup_release_dir> --go` + restart (schema changes are additive).
 
+## 0a. Iteration 2 findings (2026-09-28, verified on egox)
+
+**Office1 stall - root cause (verified):** the app's watchdog restarted a stalled source IN PLACE (NULL -> PLAYING).
+nvurisrcbin then fails to re-add its ghost pad ("Padname vsrc_0 is not unique"), so the source never links to the
+muxer again: office1 got 13 restarts from 08:03 without a frame while go2rtc was decoding it at ~20 fps. An isolated
+test on the same image and stream: in-place restart 0 frames / 15 s, source rebuild 300 frames / 15 s (twice).
+The watchdog now rebuilds the source (release mux pad, remove bin, fresh nvurisrcbin). The trigger at 08:03 was on
+the camera side (go2rtc: Xiaomi P2P "pop buffer is full" / EOF). Health now reports measured fps over 5 s (0 when
+frames stop), last-frame age and a state (starting / healthy / degraded / reconnecting / stalled); the old stats
+line kept printing 9.8 fps for office1 while it had no frames.
+
+**Fragmentation (office2, 44 min, from reid.db):** 230 local track births (5.2/min); lifetime p10 0.1 s, p50 4.5 s,
+p90 115 s; 64 tracks < 1 s never got an identity; 103 births started within 3 s after another track of the same
+camera ended (tracker fragmentation, not new people); 2 stream epochs; 342 identities, all single-tracklet
+(founder) because automatic reappearance / short-gap linking were off, 183 possible edges, 0 automatic links.
+So the identity count mostly counted TRACK FRAGMENTS. Changes: provisional identities no longer get a P-number
+(local fallback label camera#tracker); P-numbers only for identities with > 1 accepted tracklet or a review;
+short-gap same-camera reassociation implemented (`short_gap_auto: false` = records and counts only).
+
+**Encoder comparison audit:** the x0.25 / x0.5 numbers were a TRACKER-DERIVED diagnostic, not identity accuracy.
+Positives = two crops of the same local tracklet >= 2 s apart; negatives = crops of two tracklets of the same
+camera visible at the same time. No manual labels; office1 had almost no frames, so effectively one camera and
+no cross-camera pairs; one 10-minute window (one session); unknown number of distinct people; many pairs share
+tracklets and nearby frames (correlated); the FAR-1% threshold was computed on the same samples it was reported
+on. Fragmentation and ID switches contaminate both sides. It ranks encoders only loosely and must not set
+production thresholds. The continuous comparison is stopped; x0.25 stays provisional. A reproducible evaluation
+with manual labels, session splits and person-level bootstrap is `scripts/identity_trial.py` (docs/IDENTITY_TRIAL.md).
+
+**Checkpoint provenance / licence (primary sources, no legal conclusion):**
+- source: https://huggingface.co/kaiyangzhou/osnet at revision a5c5cc037c24235cda3b21085b93ad77c9616224; files
+  `osnet_x0_25_msmt17_combineall_...pth` (sha256 cf55163d78fc44c6...) and `osnet_x0_5_msmt17_combineall_...pth`
+  (sha256 e96cbd20ee9cc3c6...); ONNX exports c973bbe0... / 416433f9...
+- model card metadata: `license: mit`; code (deep-person-reid, commit f8cd150): MIT.
+- training data per file name: MSMT17 ("combineall" = all MSMT17 splits). MSMT17 release agreement
+  (https://www.pkuvmc.com/agreement/RELEASE_AGREEMENT-MSMT17.pdf): the dataset is "available for the academic purpose
+  only"; clause 3: used "for the purpose of scientific researches only" and not "for any commercial purpose in any
+  form"; clause 2: no further distribution.
+- UNRESOLVED: whether the agreement's restrictions extend to models trained on the data; whether the checkpoint
+  publisher's MIT label can grant rights for such models; whether this internal office use is "commercial". Until
+  answered by counsel, operational identity deployment is not expanded (it stays admin-only shadow).
+
 ## 1. Integration decision (Phase 1 findings)
 
 | Question | Finding on the deployed code (release 7d5a646) |

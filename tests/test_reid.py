@@ -61,7 +61,7 @@ def test_camera_movement_invalidates_geometry():
     yy, xx = np.mgrid[0:540, 0:960]
     scene = ((xx // 60 + yy // 45) % 2) * 120.0 + (xx > 500) * 60
     cal = G.Calibration("office2", 1, [[0, 0], [1, 0], [1, 1], [0, 1]], [[0, 0], [1, 0], [1, 1], [0, 1]],
-                        [[0.5, 0.5], [0.2, 0.8]], [[0.5, 0.5], [0.2, 0.8]]).fit()
+                        [[0.5, 0.5], [0.2, 0.8]], [[0.5, 0.5], [0.2, 0.8]], frame_size=(1, 1)).fit()
     h = G.CalibrationHealth(cal, G.structure_signature(scene))
     assert h.check(scene * 0.7 + 20) == "valid" and h.geometry_ok       # lighting change only
     moved = np.roll(scene, (40, 90), axis=(0, 1))
@@ -338,7 +338,7 @@ def test_midnight_starts_a_new_namespace_without_linking():
     a = walk(e, "office1", 1, line(1, 1, 0, 0, t_mid - 3), t_mid - 3, 6)       # crosses midnight
     days = sorted({t.day for t in e.tracklets.values()})
     assert days == ["2026-09-25", "2026-09-26"]
-    labels = {t.day: e.identities[t.identity].label for t in e.tracklets.values() if t.identity}
+    labels = {t.day: e._ensure_label(e.identities[t.identity]) for t in sorted(e.tracklets.values(), key=lambda x: x.first_t) if t.identity}
     assert labels.get("2026-09-26") == "P-0001"                          # new daily label space
     today = [t for t in e.tracklets.values() if t.day == "2026-09-26"][0]
     ident_old = next(i for i in e.identities.values() if i.day == "2026-09-25")

@@ -46,7 +46,7 @@ class ReidRuntime:
         self.W, self.H = frame_w, frame_h
         ecfg = ReidConfig(**{k: v for k, v in (r.get("engine") or {}).items() if k in ReidConfig.__dataclass_fields__})
         self.dashboard = bool(r.get("dashboard", False))
-        self.cals = load_calibrations(r.get("calibration_file"))
+        self.cals = {c: cal.check_transform(frame_w, frame_h) for c, cal in load_calibrations(r.get("calibration_file")).items()}
         refs = {}
         for cam in self.cals:
             ref = Path(str(r.get("calibration_file"))).with_name(f"reid_ref_{cam}.npy")
@@ -117,6 +117,10 @@ class ReidRuntime:
 
     def camera_reset(self, camera: str) -> None:
         n = self.engine.camera_reset(camera)
+        if self.engine.cfg.sync_measured:
+            # a reconnect changes buffering: the measured inter-camera offset is no longer trustworthy
+            self.engine.cfg.sync_measured = False
+            log.warning("identity: %s reconnected - time alignment must be re-measured; geometry matching off", camera)
         self.queue.drop_camera(camera)
         log.info("identity: %s stream restarted - %d tracklet(s) closed", camera, n)
 

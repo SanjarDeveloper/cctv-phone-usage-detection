@@ -92,7 +92,7 @@ class ReidStore:
                 for g in t.gallery:
                     g._saved = True
         with self._lock, self._db() as db:
-            db.executemany("INSERT OR IGNORE INTO identities VALUES (?,?,?,?)", idents)
+            db.executemany("INSERT OR REPLACE INTO identities VALUES (?,?,?,?)", idents)   # the P-number may arrive later
             db.executemany("INSERT OR REPLACE INTO tracklets VALUES (?,?,?,?,?)", trks)
             db.executemany("UPDATE edges SET superseded=1 WHERE day=? AND id=?", sup)
             db.executemany("INSERT INTO gallery VALUES (?,?,?,?,?,?,?)", gal)

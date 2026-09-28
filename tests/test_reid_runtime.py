@@ -73,6 +73,8 @@ def test_store_restore_same_day_without_collisions(tmp_path):
             e.step(t0 + i / 10)
     e.add_embedding(tid, np.ones(512), 0.9, "full", t0 + 1)
     e.step(t0 + 3.5)
+    assert e.label_of(tid)["pid"] == "office1#4" and not e.label_of(tid)["numbered"]   # one track = local fallback
+    e._ensure_label(e.identities[e.tracklets[tid].identity])                           # e.g. after a review
     st.sync(e)
     e2 = ReidEngine(ReidConfig(), store=st)
     info = st.restore(e2, local_day(t0, 5))
@@ -82,7 +84,8 @@ def test_store_restore_same_day_without_collisions(tmp_path):
         t = time.time() + i / 10
         new = e2.observe("office1", "s2", 0, 4, 1, t, (0, 0, 1, 1), None, now_wall=t)
         e2.step(t)
-    assert new != tid and e2.label_of(new)["pid"] == "P-0002"
+    assert new != tid and e2.label_of(new)["pid"] == "office1#4"
+    assert e2._ensure_label(e2.identities[e2.tracklets[new].identity]) == "P-0002"       # counter restored, no reuse
 
 
 def test_gallery_expires_after_the_day_plus_grace(tmp_path):
@@ -116,7 +119,7 @@ def test_runtime_frame_is_cheap_and_needs_no_embedder(tmp_path):
     per_frame_ms = (time.perf_counter() - t_start) * 1000 / 50
     rt.engine.step(t0 + 5)
     labels, want = rt.frame("office1", "s1", 0, t0 + 5, t0 + 5, [(3, 1, (450, 300, 560, 910), kps)])
-    assert labels[3]["pid"] == "P-0001" and want == []                  # no embedder -> never asks for crops
+    assert labels[3]["pid"] == "office1#3" and want == []                  # no embedder -> never asks for crops
     tr = next(iter(rt.engine.tracklets.values()))
     assert tr.floor and abs(tr.floor[-1][1][0] - 2.21) < 0.05          # ankle point projected
     assert per_frame_ms < 5

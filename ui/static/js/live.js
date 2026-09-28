@@ -526,7 +526,8 @@ const POSTURE_SHOWN = new Set(['candidate', 'possible_sleeping_posture', 'recove
 const CATEGORY = {head_down: 'Head down', head_resting_candidate: 'Head resting', reclined_or_lying_candidate: 'Reclined / lying',
   upright: 'Upright', moving: 'Moving', insufficient_visibility: 'Low visibility', confounded_phone_in_hand: 'Phone in hand (not counted)',
   frozen_frame: 'Video frozen (not counted)'};
-const END_TXT = {posture_changed: 'posture changed', evidence_lost: 'evidence lost', track_ended: 'person left view',
+const END_TXT = {posture_changed: 'posture changed', evidence_lost: 'evidence lost', not_detected: 'person no longer detected',
+  processing_interrupted: 'analysis interrupted', track_ended: 'track ended',
   disabled: 'analysis switched off', restart: 'interrupted by a restart (end time unknown)', camera_reconnected: 'camera reconnected',
   configuration_changed: 'rules changed'};
 const HEALTH_TXT = {ok: 'Running', starting: 'Starting', degraded: 'Degraded - posture unknown', disabled: 'Off', unavailable: 'Unavailable'};

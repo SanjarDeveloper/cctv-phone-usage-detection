@@ -163,17 +163,56 @@ def admin(req: Request) -> Principal:
 
 
 def cameras_for(p) -> set | None:
-    """THE camera-access policy (one place). `auth.camera_access` maps a username or "role:<role>" to the cameras it
-    may see; no entry = every configured camera (the behaviour before this setting existed). Read per request, so a
-    changed permission applies to the next request and the next live message."""
+    """THE camera-access policy (one place). None = every configured camera.
+      - no `auth.camera_access` configured: None for everyone (the behaviour before this setting existed)
+      - superadmin: None, always (explicit: administrators configure the system and see everything)
+      - a user: rules[username], else rules["role:<role>"], else None (unlisted users are unrestricted)
+      - a machine key: rules["machine_keys"] if present, else None
+    Read per request, so a changed permission applies to the next request and the next live message."""
     rules = (_auth_cfg().get("camera_access") or {}) if _core else {}
-    s = getattr(p, "session", None) if p is not None else None
-    if not rules or s is None:
+    if not rules or p is None:
+        return None
+    s = getattr(p, "session", None)
+    if s is None:
+        return {str(c) for c in rules["machine_keys"]} if "machine_keys" in rules else None
+    if s.role == "superadmin":
         return None
     for k in (s.username, f"role:{s.role}"):
         if k in rules:
             return {str(c) for c in (rules[k] or [])}
     return None
+
+
+def _restricted(p) -> bool:
+    a = cameras_for(p)
+    return a is not None and not ({c.name for c in _core.cams} <= a)
+
+
+def _event_camera_ok(eid: int, p) -> dict:
+    """An incident only exists for a viewer who may see its camera (guessed ids -> 404)."""
+    ev = _core.store.get(eid)
+    if not ev or not _camera_ok(p, ev["camera"]):
+        raise HTTPException(404)
+    return ev
+
+
+def _health_for(p, h: dict) -> dict:
+    a = cameras_for(p)
+    if a is None:
+        return h
+    h = dict(h)
+    h["cameras"] = [c for c in h.get("cameras", []) if c.get("name") in a]
+    if isinstance(h.get("video"), dict):
+        h["video"] = {**h["video"], "cameras": [c for c in h["video"].get("cameras", []) if c.get("name") in a]}
+    return h
+
+
+def no_camera_restriction(req: Request):
+    """Features that aggregate across cameras or keep saved answers (assistant, people directory) are NOT yet
+    scoped per camera: they fail closed for a camera-restricted account instead of leaking other cameras."""
+    s = _session(req)
+    if s is not None and _restricted(Principal(s)):
+        raise HTTPException(403, "not available for accounts limited to some cameras")
 
 
 def _camera_ok(p, camera: str) -> bool:
@@ -486,7 +525,8 @@ def incidents(date_from: str | None = None, date_to: str | None = None, camera: 
             raise HTTPException(400, "ids must be comma-separated numbers")
     r = _core.store.search(since=_day(date_from), until=_day(date_to, True), camera=camera or None,
                            review=review or None, delivery=delivery or None, status=status or None,
-                           judges=judges, offset=max(0, offset), limit=max(1, min(limit, 100)), ids=id_list)
+                           judges=judges, offset=max(0, offset), limit=max(1, min(limit, 100)), ids=id_list,
+                           cameras=cameras_for(p))
     for it in r["items"]:
         it["has_image"] = bool(it.pop("image_path", None))
         it.pop("feedback_by", None) if p.key else None
@@ -495,9 +535,7 @@ def incidents(date_from: str | None = None, date_to: str | None = None, camera: 
 
 @app.get("/api/incidents/{eid}")
 def incident(eid: int, p: Principal = Depends(reader)):
-    ev = _core.store.get(eid)
-    if not ev:
-        raise HTTPException(404)
+    ev = _event_camera_ok(eid, p)
     ev["has_image"] = bool(ev.pop("image_path", None) and True)
     rec = _core.store.recipients(eid)
     for r in rec:
@@ -518,8 +556,7 @@ def incident_feedback(eid: int, body: dict = Body(...), p: Principal = Depends(w
     kind = body.get("kind")
     if kind not in ("correct", "false_alarm"):
         raise HTTPException(400, "kind must be correct or false_alarm")
-    if not _core.store.get(eid):
-        raise HTTPException(404)
+    _event_camera_ok(eid, p)
     who = f"console:{p.session.username}"
     _core.store.set_feedback(eid, kind, who)
     return {"ok": True, "crops_labelled": _core.on_feedback(eid, kind, who)}
@@ -533,10 +570,11 @@ def event_feedback(eid: int, body: dict = Body(...), p: Principal = Depends(writ
 
 @app.get("/api/events/{eid}/image")
 def event_image(eid: int, p: Principal = Depends(viewer)):
-    ev = _core.store.get(eid)
-    if not ev or not ev.get("image_path") or not Path(ev["image_path"]).exists():
+    ev = _event_camera_ok(eid, p)
+    if not ev.get("image_path") or not Path(ev["image_path"]).exists():
         raise HTTPException(404)
-    return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    # no-store: a shared browser must not show one user's cached image to the next user
+    return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 # ---------------------------------------------------------------- EXPERIMENTAL possible sleeping posture (dashboard only)
@@ -582,7 +620,7 @@ def posture_image(eid: int, p: Principal = Depends(viewer)):
     path = _posture().store.image_path(eid)
     if not path or not Path(path).exists():
         raise HTTPException(404)
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @app.post("/api/posture/events/{eid}/review")
@@ -599,7 +637,7 @@ def posture_review(eid: int, body: dict = Body(...), p: Principal = Depends(writ
 
 @app.get("/api/events")
 def events(limit: int = 50, judge: str | None = None, p: Principal = Depends(reader)):
-    rows = _core.store.recent(min(limit, 200), judge=judge)
+    rows = _core.store.recent(min(limit, 200), judge=judge, cameras=cameras_for(p))
     for r in rows:
         r["has_image"] = bool(r.pop("image_path", None))
     return rows
@@ -607,19 +645,20 @@ def events(limit: int = 50, judge: str | None = None, p: Principal = Depends(rea
 
 @app.get("/api/stats")
 def stats(hours: float = 24, judge: str | None = None, p: Principal = Depends(reader)):
-    return _core.store.stats(time.time() - min(hours, 24 * 90) * 3600, judge or _core.judge_mode)
+    return _core.store.stats(time.time() - min(hours, 24 * 90) * 3600, judge or _core.judge_mode, cameras=cameras_for(p))
 
 
 # ---------------------------------------------------------------- health / config
 @app.get("/health")
 def health(p: Principal = Depends(reader)):
-    return _core.health()
+    return _health_for(p, _core.health())
 
 
 @app.get("/api/config")
 def config(req: Request, p: Principal = Depends(viewer)):
     return {"remote": _via_public(req),      # came in over the public Funnel address: WebRTC media can't follow
-            "cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams],
+            "cameras": [{"name": c.name, "alerts": c.alerts, "vlm": c.vlm} for c in _core.cams if _camera_ok(p, c.name)],
+            "camera_scope": "restricted" if _restricted(p) else "all",
             "usage_seconds": _core.cfg["episode"]["usage_s"],
             "judge": _core.judge_mode,
             "coverage": "screen_use_only",
@@ -723,7 +762,7 @@ async def ws(sock: WebSocket):
         hub.allowed[q] = a
     hub.clients.add(q)
     try:
-        await sock.send_text(json.dumps({"type": "hello", "health": _core.health()}))
+        await sock.send_text(json.dumps({"type": "hello", "health": _health_for(Principal(s), _core.health())}))
         while True:
             try:
                 msg = await asyncio.wait_for(q.get(), timeout=30)
@@ -783,7 +822,7 @@ app.include_router(build_reid_router(viewer=viewer, admin=admin, get_runtime=lam
                                      cameras_for=cameras_for))
 from app.chat.routes import build_router  # noqa: E402
 app.include_router(build_router(viewer=viewer, writer=writer, get_assistant=_assistant_obj,
-                                get_identity=_identity_obj))
+                                get_identity=_identity_obj), dependencies=[Depends(no_camera_restriction)])
 
 
 def start(core, port: int):
