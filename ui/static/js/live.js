@@ -189,8 +189,8 @@ export async function mount(el) {
           <span class="pill" title="Heuristic from body pose only: 10 s of supported evidence with short, bounded interruptions. It does not show that anyone is asleep and eye closure is not measured.">Experimental</span>
           <div class="spacer"></div><span class="faint" id="posture-health" style="font-size:12px"></span></div>
           <div id="posture-now"></div><div id="posture-events"></div></div>
-        <div class="panel" id="ident-panel" hidden><div class="panel-h"><h2>People today · Experimental</h2>
-          <span class="pill" title="Anonymous, same-day IDs from appearance. Not a real-world identity. A possible match is NOT treated as the same person.">Anonymous</span>
+        <div class="panel" id="ident-panel" hidden><div class="panel-h"><h2>Tracked today · Experimental</h2>
+          <span class="pill" title="Anonymous, same-day records from appearance. A track is NOT a person: one person usually produces several tracks. Only confirmed identities join tracks; a possible match is NOT treated as the same person.">Anonymous</span>
           <div class="spacer"></div><span class="faint" id="ident-health" style="font-size:12px"></span></div>
           <div id="ident-list"></div></div>
       </aside>
@@ -603,15 +603,20 @@ async function loadIdentities() {
   $('#ident-health', root).textContent = `${({ok: 'Running', degraded: 'Degraded', absent: 'No embedder'})[h.state] || h.state || ''}${h.time_alignment === 'not measured' ? ' · appearance only' : ''}`
     + (h.drop_rate ? ` · drop ${Math.round(h.drop_rate * 100)}%` : '');
   $('#ident-health', root).style.color = h.state === 'degraded' ? 'var(--warn)' : '';
-  const rows = (r.identities || []).filter(x => x.state !== 'expired').slice(0, 12);
-  $('#ident-list', root).innerHTML = (rows.length ? rows.map(x => {
+  const all = (r.identities || []).filter(x => x.state !== 'expired');
+  const groups = [['Confirmed identities (several tracks joined)', all.filter(x => x.numbered)],
+                  ['Possible matches (kept separate)', all.filter(x => !x.numbered && x.state === 'possible_match')],
+                  ['Unmatched tracks (not people counts)', all.filter(x => !x.numbered && x.state !== 'possible_match')]];
+  const row = x => {
     const loc = (x.local || []).map(l => `${l.camera} #${l.tracker_id}${l.gen > 1 ? ' g' + l.gen : ''}${l.active ? '' : ' (ended)'}`).join(', ');
     return `<div class="now-row" title="${esc('Local tracks: ' + loc)}">
       ${icon('person', 'sm')}
-      <div style="min-width:0"><div><b>${esc(x.pid)}</b> <span class="faint">· ${esc(x.cameras_now.join(' + ') || 'not visible')}</span></div>
+      <div style="min-width:0"><div><b>${esc(x.pid)}</b> <span class="faint">· ${esc(x.cameras_now.join(' + ') || 'not visible')} · ${x.tracklets} track${x.tracklets === 1 ? '' : 's'}</span></div>
         <div class="faint" style="font-size:12px">${esc(ID_STATE[x.state] || x.state)}${x.possible.length ? ` · maybe ${esc(x.possible.join(', '))}` : ''} · ${ago(x.last_seen)}</div>
         ${x.evidence ? `<div class="faint" style="font-size:12px">${esc((x.evidence.reasons || [])[0] || '')}</div>` : ''}</div>
-    </div>`; }).join('')
+    </div>`; };
+  $('#ident-list', root).innerHTML = (all.length ? groups.map(([title, xs]) => `<div class="faint" style="font-size:12px;padding:8px 16px 2px"><b>${title}</b> · ${xs.length}</div>`
+      + xs.slice(0, 6).map(row).join('')).join('')
     : `<div class="empty" style="padding:14px 16px">${icon('person')}<span>No one tracked right now.</span></div>`)
-    + `<div class="faint" style="font-size:12px;padding:4px 16px 10px">IDs are anonymous and reset every day (Asia/Tashkent). They never change phone incidents or alerts.${r.dashboard ? '' : ' Shadow mode: visible to administrators only.'} <a href="/identities">Review</a></div>`;
+    + `<div class="faint" style="font-size:12px;padding:4px 16px 10px">IDs are anonymous and reset every day (Asia/Tashkent). A track count is not a head count. They never change phone incidents or alerts.${r.dashboard ? '' : ' Shadow mode: visible to administrators only.'} <a href="/identities">Review</a></div>`;
 }
