@@ -3,52 +3,305 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Identity review · Numenor</title>
+<meta name="color-scheme" content="dark">
+<title>Identity Review · Numenor</title>
+<link rel="icon" href="/static/img/mark.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/barlow-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/css/numenor.css">
 <style>
-  :root { --bg:#0f1115; --card:#171a21; --line:#272b35; --fg:#e7e9ee; --muted:#9aa1ad; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
-  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
-  h1 { font-size:18px; margin:0; } main { padding:16px 20px; max-width:1200px; }
-  .scope { color:var(--warn); font-size:13px; } .muted { color:var(--muted); }
-  .pill { display:inline-block; padding:1px 8px; border-radius:10px; border:1px solid var(--line); font-size:12px; }
-  .state-possible { color:var(--warn); border-color:var(--warn); } .state-system { color:var(--acc); border-color:var(--acc); }
-  .state-human_confirmed { color:var(--ok); border-color:var(--ok); } .state-rejected, .state-split { color:var(--bad); border-color:var(--bad); }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; margin:10px 0; display:flex; gap:14px; flex-wrap:wrap; align-items:flex-start; }
-  .pair { display:flex; gap:8px; } .pair figure { margin:0; text-align:center; font-size:12px; color:var(--muted); }
-  .pair img, .noimg { width:64px; height:128px; border-radius:4px; background:#000; object-fit:cover; display:block; }
-  .noimg { display:flex; align-items:center; justify-content:center; font-size:11px; }
-  .info { flex:1; min-width:260px; } .info code { color:var(--muted); font-size:12px; }
-  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; margin-right:6px; }
-  button.ok { border-color:var(--ok); } button.bad { border-color:var(--bad); }
-  table { border-collapse:collapse; width:100%; font-size:13px; } td, th { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; }
-  #err { color:var(--bad); }
+:root {
+  --panel: var(--surface);
+  --panel2: var(--surface-2);
+  --panel3: var(--surface-3);
+  --line: var(--border);
+  --line-strong: var(--border-strong);
+  --muted: var(--text-2);
+  --faint: var(--text-3);
+  --radius: var(--r-lg);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(--font); }
+
+/* Header matching Numenor tools & console */
+.top-header {
+  position: sticky; top: 0; z-index: 20; height: var(--head); display: flex; align-items: center;
+  gap: var(--s4); padding: 0 var(--s6); background: rgba(20,20,20,.96); border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 17px; }
+.brand-mark { width: 30px; height: 30px; flex: none; }
+.brand-sub { font-size: 11px; color: var(--faint); letter-spacing: .06em; text-transform: uppercase; margin-top: 1px; }
+.spacer { flex: 1; }
+
+.tabs { display: flex; gap: 4px; background: var(--surface); padding: 3px; border-radius: var(--r); border: 1px solid var(--border); }
+.tabs button {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0; border-radius: var(--r-sm);
+  background: transparent; color: var(--muted); cursor: pointer; font: 500 13px var(--font); transition: all .15s;
+}
+.tabs button.on { background: var(--surface-3); color: var(--text); }
+.tabs button .badge {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px;
+  padding: 0 5px; border-radius: 9px; background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 600;
+}
+.tabs button.on .badge { background: var(--accent); color: var(--accent-ink); }
+
+main { max-width: 1500px; margin: 0 auto; padding: 20px var(--s6); }
+
+/* Banner notice */
+.notice-box {
+  display: flex; gap: 14px; align-items: center; padding: 12px 18px; border-radius: var(--r);
+  background: var(--surface); border: 1px solid var(--border); margin-bottom: 20px;
+}
+.notice-box .icon { color: var(--accent); width: 22px; height: 22px; flex: none; }
+.notice-text { flex: 1; font-size: 13.5px; line-height: 1.45; }
+.notice-text b { color: var(--text); font-weight: 600; }
+.notice-meta { font-family: var(--mono); font-size: 12px; color: var(--faint); white-space: nowrap; }
+
+/* Filter & controls toolbar */
+.ctrl-bar {
+  display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 18px;
+  padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r);
+}
+.ctrl-group { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.ctrl-group label { font-weight: 500; }
+.chk-label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; user-select: none; }
+.chk-label input { accent-color: var(--accent); width: 16px; height: 16px; cursor: pointer; }
+
+/* Cards list */
+.cards-grid { display: flex; flex-direction: column; gap: 14px; }
+.reid-card {
+  display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg);
+  padding: 16px 18px; transition: border-color .15s;
+}
+.reid-card:hover { border-color: var(--border-strong); }
+
+/* Person photo pairs */
+.pair-view { display: flex; gap: 12px; align-items: center; flex: none; }
+.crop-fig { margin: 0; text-align: center; }
+.crop-box {
+  width: 76px; height: 144px; border-radius: var(--r); background: #0c0e12;
+  border: 1px solid var(--border); position: relative; overflow: hidden; display: flex;
+  flex-direction: column; align-items: center; justify-content: center; cursor: zoom-in;
+}
+.crop-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.crop-fallback {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; padding: 8px; text-align: center; color: var(--faint); height: 100%;
+}
+.crop-fallback .icon { width: 22px; height: 22px; opacity: .6; }
+.crop-fallback .cam-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+.crop-fallback .hint { font-size: 10px; line-height: 1.2; }
+.crop-cap { font-size: 12px; font-weight: 500; color: var(--muted); margin-top: 6px; white-space: nowrap; }
+.crop-cap .cam-tag { color: var(--text); }
+.pair-sym {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  font-size: 18px; font-weight: 600; color: var(--faint); padding: 0 4px;
+}
+.pair-sym .kind-chip { font-size: 10px; font-weight: 600; text-transform: uppercase; color: var(--accent); margin-top: 2px; }
+
+/* Details & info */
+.match-info { flex: 1; min-width: 300px; display: flex; flex-direction: column; gap: 8px; }
+.match-top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.match-title { font-size: 16px; font-weight: 600; color: var(--text); }
+.match-times { font-size: 12.5px; color: var(--faint); font-family: var(--mono); }
+.match-reasons { font-size: 13.5px; color: var(--text-2); line-height: 1.4; }
+.metrics-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+.metric-chip {
+  padding: 3px 8px; border-radius: var(--r-sm); background: var(--surface-2);
+  border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+}
+.metric-chip b { color: var(--text); font-weight: 600; }
+.actions-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+
+/* Tables */
+.table-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th, td { padding: 10px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+th { background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .5px; }
+tr:last-child td { border-bottom: 0; }
+tr:hover td { background: rgba(255,255,255,.02); }
+
+/* Zoom dialog */
+dialog#zoom-dlg {
+  border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface);
+  color: var(--text); padding: 0; max-width: 90vw; max-height: 90vh; overflow: hidden;
+}
+dialog#zoom-dlg::backdrop { background: rgba(0,0,0,.75); backdrop-filter: blur(4px); }
+.zoom-body { display: flex; flex-direction: column; align-items: center; padding: 16px; position: relative; }
+.zoom-body img { max-width: 80vw; max-height: 75vh; object-fit: contain; border-radius: var(--r); }
+.zoom-caption { margin-top: 10px; font-size: 13px; color: var(--muted); font-family: var(--mono); text-align: center; }
+.zoom-close { position: absolute; top: 10px; right: 10px; z-index: 5; }
+
+/* Status pill */
+.pill.state-possible { color: var(--warn); border-color: rgba(255,176,32,.4); background: var(--warn-soft); }
+.pill.state-system { color: var(--info); border-color: rgba(122,167,255,.4); background: rgba(122,167,255,.1); }
+.pill.state-human_confirmed { color: var(--ok); border-color: rgba(95,212,168,.35); background: var(--ok-soft); }
+.pill.state-rejected, .pill.state-split { color: var(--danger); border-color: rgba(255,77,79,.45); background: var(--danger-soft); }
+
+#err-banner { padding: 10px 14px; border-radius: var(--r); background: var(--danger-soft); border: 1px solid rgba(255,77,79,.4); color: #ffb3b4; margin-bottom: 16px; font-size: 13.5px; }
+.empty-box { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 60px 20px; color: var(--faint); text-align: center; }
 </style>
 </head>
 <body>
-<header>
-  <h1>Identity review</h1>
-  <label>Day <input id="day" type="date"></label>
-  <span class="scope">Anonymous IDs (P-0001…) are valid for ONE local day only (Asia/Tashkent). No names, no face recognition.
-    Shadow mode: associations never change alerts, episodes or reports.</span>
-  <span id="health" class="muted"></span>
+
+<header class="top-header">
+  <div class="brand">
+    <img class="brand-mark" src="/static/img/mark.svg" alt="">
+    <div>NUMENOR<div class="brand-sub">Identity Review</div></div>
+  </div>
+
+  <div class="tabs" id="main-tabs" role="tablist">
+    <button class="on" data-tab="possible" role="tab" aria-selected="true">
+      Possible Matches <span class="badge" id="count-possible">0</span>
+    </button>
+    <button data-tab="system" role="tab" aria-selected="false">
+      Automatic Links <span class="badge" id="count-system">0</span>
+    </button>
+    <button data-tab="tracklets" role="tab" aria-selected="false">
+      Tracklets <span class="badge" id="count-tracklets">0</span>
+    </button>
+    <button data-tab="audit" role="tab" aria-selected="false">
+      Audit Trail
+    </button>
+  </div>
+
+  <div class="spacer"></div>
+
+  <div class="toolbar" style="gap:10px">
+    <div class="ctrl-group">
+      <label for="day">Day</label>
+      <input id="day" type="date" class="input sm" style="width:145px">
+    </div>
+    <button id="refresh-btn" class="btn sm ghost icon-only" title="Refresh data">
+      <svg class="icon sm"><use href="/static/img/icons.svg#i-refresh"/></svg>
+    </button>
+  </div>
+
+  <div id="embed-pill" class="pill sm ok">
+    <span class="dot"></span><span id="embed-text">Embedder active</span>
+  </div>
+
+  <a class="btn sm ghost" href="/#/settings">Settings</a>
+  <a class="btn sm" href="/">← Live dashboard</a>
 </header>
+
 <main>
-  <p id="err"></p>
-  <h2>Possible matches <span class="muted">(identities kept separate until you confirm)</span></h2>
-  <div id="possible"></div>
-  <h2>Automatic associations</h2>
-  <div id="system"></div>
-  <h2>Audit</h2>
-  <table><thead><tr><th>Who</th><th>Action</th><th>Details</th></tr></thead><tbody id="audit"></tbody></table>
+  <div id="err-banner" hidden></div>
+
+  <div class="notice-box">
+    <svg class="icon"><use href="/static/img/icons.svg#i-shield-check"/></svg>
+    <div class="notice-text">
+      <b>Same-Day Anonymous Global Identity (Shadow Mode)</b>:
+      Identities are computed for this local day only (Asia/Tashkent). No biometric profiles, names, or face images are stored.
+      Associations remain isolated and do not alter phone episode detection, alerts, or analytics reports.
+    </div>
+    <div class="notice-meta" id="health-meta">Checking status…</div>
+  </div>
+
+  <!-- Filter & Controls Toolbar -->
+  <div class="ctrl-bar">
+    <div class="ctrl-group">
+      <label for="search-box">Search</label>
+      <input id="search-box" type="search" class="input sm" placeholder="Filter by ID (e.g. P-0012, office1#5)" style="width:240px">
+    </div>
+
+    <div class="ctrl-group">
+      <label for="cam-filter">Camera</label>
+      <select id="cam-filter" class="input sm" style="width:130px">
+        <option value="">All cameras</option>
+        <option value="office1">office1</option>
+        <option value="office2">office2</option>
+      </select>
+    </div>
+
+    <div class="ctrl-group">
+      <label for="sort-order">Sort</label>
+      <select id="sort-order" class="input sm" style="width:140px">
+        <option value="newest" selected>Newest first</option>
+        <option value="oldest">Oldest first</option>
+      </select>
+    </div>
+
+    <label class="chk-label" style="margin-left:auto">
+      <input type="checkbox" id="chk-photos-only" checked>
+      <span>Only show pairs with photos</span>
+    </label>
+  </div>
+
+  <!-- Tab Section: Possible Matches -->
+  <section id="tab-possible">
+    <div class="cards-grid" id="list-possible"></div>
+  </section>
+
+  <!-- Tab Section: Automatic Links -->
+  <section id="tab-system" hidden>
+    <div class="cards-grid" id="list-system"></div>
+  </section>
+
+  <!-- Tab Section: All Tracklets -->
+  <section id="tab-tracklets" hidden>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:60px">Crop</th>
+            <th>Tracklet ID</th>
+            <th>Camera</th>
+            <th>Identity</th>
+            <th>First Seen</th>
+            <th>Last Seen</th>
+            <th>Duration</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="tracklets-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab Section: Audit Log -->
+  <section id="tab-audit" hidden>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:160px">Timestamp</th>
+            <th>Actor</th>
+            <th>Action</th>
+            <th>Details</th>
+          </tr>
+        </thead>
+        <tbody id="audit-tbody"></tbody>
+      </table>
+    </div>
+  </section>
 </main>
+
+<!-- Zoom Modal Dialog -->
+<dialog id="zoom-dlg">
+  <div class="zoom-body">
+    <button class="btn sm ghost icon-only zoom-close" onclick="document.getElementById('zoom-dlg').close()">
+      <svg class="icon sm"><use href="/static/img/icons.svg#i-x"/></svg>
+    </button>
+    <img id="zoom-img" src="" alt="Person crop">
+    <div class="zoom-caption" id="zoom-caption"></div>
+  </div>
+</dialog>
+
 <script>
 const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+
 let CSRF = '';
+let CURRENT_DATA = null;
+let ACTIVE_TAB = 'possible';
+
 const ready = fetch('/api/auth/me', {credentials: 'same-origin'}).then(r => {
   if (r.status === 401) location.replace('/login');
   return r.json();
 }).then(me => { CSRF = me.csrf || ''; });
+
 const api = async (url, opt = {}) => {
   await ready;
   const method = (opt.method || 'GET').toUpperCase();
@@ -58,61 +311,354 @@ const api = async (url, opt = {}) => {
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
 };
-const el = (tag, attrs = {}, ...kids) => {       // text only: nothing from the server is parsed as HTML
+
+const el = (tag, attrs = {}, ...kids) => {
   const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) k === 'text' ? n.textContent = v : k.startsWith('on') ? n[k] = v : n.setAttribute(k, v);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'text') n.textContent = v;
+    else if (k.startsWith('on')) n[k] = v;
+    else n.setAttribute(k, v);
+  }
   for (const k of kids) if (k != null) n.append(k);
   return n;
 };
-const hm = t => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
-const thumb = (tr, caption) => el('figure', {},
-  tr && tr.has_thumb ? el('img', {src: `/api/reid/thumb/${encodeURIComponent(tr.tid)}`, alt: ''}) : el('div', {class: 'noimg', text: 'no crop'}),
-  el('figcaption', {text: caption}));
 
-async function act(url) {
-  try { await api(url, {method: 'POST'}); load(); } catch (e) { $('#err').textContent = e.message; }
+const hm = t => t ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}) : '—';
+const dur = (a, b) => a && b ? ((b - a)).toFixed(1) + 's' : '—';
+
+function zoomImage(src, caption) {
+  const dlg = $('#zoom-dlg');
+  $('#zoom-img').src = src;
+  $('#zoom-caption').textContent = caption;
+  dlg.showModal();
 }
 
-async function load() {
-  $('#err').textContent = '';
+/**
+ * Robust thumbnail resolver:
+ * 1. If direct tracklet has thumbnail in memory buffer -> return its TID.
+ * 2. If direct tracklet thumb is missing, check if its daily identity has any other tracklet with a thumb!
+ */
+function resolveThumb(tracklet, uid, trkMap, identsMap) {
+  if (tracklet && tracklet.has_thumb) {
+    return { tid: tracklet.tid, direct: true };
+  }
+  if (uid && identsMap[uid]) {
+    const list = (identsMap[uid].tracklets || []).map(x => trkMap[x]).filter(Boolean);
+    const withThumb = list.slice().reverse().find(x => x.has_thumb);
+    if (withThumb) return { tid: withThumb.tid, direct: false };
+  }
+  return null;
+}
+
+function renderCropFigure(tracklet, identityUid, caption, trkMap, identsMap) {
+  const resolved = resolveThumb(tracklet, identityUid, trkMap, identsMap);
+  const cam = tracklet ? tracklet.camera : '?';
+  const label = tracklet ? (tracklet.identity || 'local') : '?';
+
+  let cropBox;
+  if (resolved) {
+    const imgUrl = `/api/reid/thumb/${encodeURIComponent(resolved.tid)}`;
+    const fullCaption = `${cam} · ${label} (${resolved.direct ? 'observed' : 'identity match'})`;
+    const img = el('img', {
+      src: imgUrl,
+      alt: label,
+      loading: 'lazy',
+      onerror: function() {
+        this.replaceWith(el('div', {class: 'crop-fallback'},
+          el('svg', {class: 'icon'}, el('use', {href: '/static/img/icons.svg#i-camera'})),
+          el('div', {class: 'cam-label', text: cam}),
+          el('div', {class: 'hint', text: 'Expired'})
+        ));
+      }
+    });
+    cropBox = el('div', {
+      class: 'crop-box',
+      title: 'Click to zoom',
+      onclick: () => zoomImage(imgUrl, fullCaption)
+    }, img);
+  } else {
+    cropBox = el('div', {class: 'crop-box', style: 'cursor:default'},
+      el('div', {class: 'crop-fallback'},
+        el('svg', {class: 'icon'}, el('use', {href: '/static/img/icons.svg#i-camera'})),
+        el('div', {class: 'cam-label', text: cam}),
+        el('div', {class: 'hint', text: 'No crop in buffer'})
+      )
+    );
+  }
+
+  return el('figure', {class: 'crop-fig'},
+    cropBox,
+    el('figcaption', {class: 'crop-cap'},
+      el('span', {class: 'cam-tag', text: cam + ' '}),
+      el('span', {text: caption})
+    )
+  );
+}
+
+function renderCard(edge, trkMap, identsMap) {
+  const t = trkMap[edge.tracklet] || {};
+  const ident = identsMap[edge.identity] || {};
+
+  // Find best representation for the matched identity
+  const idTrks = (ident.tracklets || []).map(x => trkMap[x]).filter(Boolean);
+  const otherTrk = idTrks.slice().reverse().find(x => x && x.has_thumb) || idTrks[idTrks.length - 1] || null;
+
+  const tThumb = resolveThumb(t, t.identity, trkMap, identsMap);
+  const otherThumb = resolveThumb(otherTrk, edge.identity, trkMap, identsMap);
+  const hasAnyPhoto = Boolean(tThumb || otherThumb);
+
+  const card = el('div', {class: 'reid-card', 'data-has-photo': hasAnyPhoto ? '1' : '0'});
+
+  // Left side: Person Crops
+  const pairView = el('div', {class: 'pair-view'},
+    renderCropFigure(t, t.identity, t.identity || 'unassigned', trkMap, identsMap),
+    el('div', {class: 'pair-sym'},
+      el('div', {text: '↔'}),
+      el('div', {class: 'kind-chip', text: edge.kind})
+    ),
+    renderCropFigure(otherTrk, edge.identity, edge.label || 'target', trkMap, identsMap)
+  );
+
+  // Right side: Match Information & Details
+  const infoView = el('div', {class: 'match-info'});
+
+  // Top header in info
+  const stateClass = `state-${edge.state}`;
+  const topHeader = el('div', {class: 'match-top'},
+    el('span', {class: `pill ${stateClass}`, text: edge.state.replace('_', ' ')}),
+    el('span', {class: 'match-title', text: `${t.identity || t.camera + '#' + (t.tracker_id ?? '?')} ↔ ${edge.label || 'Identity'}`}),
+    el('span', {class: 'match-times', text: `Edge ${edge.id} · ${hm(edge.t)} (span ${t.first_t ? hm(t.first_t) + '–' + hm(t.last_t) : '—'})`})
+  );
+
+  // Reasons
+  const reasonsDiv = el('div', {class: 'match-reasons'},
+    el('span', {text: (edge.reasons || []).join('; ') || 'Candidate association'})
+  );
+
+  // Components breakdown chips
+  const metricsRow = el('div', {class: 'metrics-row'});
+  if (edge.components) {
+    for (const [k, v] of Object.entries(edge.components)) {
+      if (v === null || v === undefined) continue;
+      metricsRow.append(el('div', {class: 'metric-chip'},
+        el('span', {text: k.replace('_', ' ') + ': '}),
+        el('b', {text: String(v)})
+      ));
+    }
+  }
+
+  // Actions
+  const actionsRow = el('div', {class: 'actions-row'});
+  if (edge.state === 'possible') {
+    actionsRow.append(
+      el('button', {
+        class: 'btn sm primary',
+        text: 'Confirm same person',
+        onclick: () => executeAction(`/api/reid/edges/${edge.id}/confirm`)
+      }),
+      el('button', {
+        class: 'btn sm danger-outline',
+        text: 'Reject match',
+        onclick: () => executeAction(`/api/reid/edges/${edge.id}/reject`)
+      })
+    );
+  } else if (['system', 'human_confirmed'].includes(edge.state)) {
+    actionsRow.append(
+      el('button', {
+        class: 'btn sm danger-outline',
+        text: edge.state === 'system' ? 'Split (Reject link)' : 'Revoke confirmation',
+        onclick: () => executeAction(`/api/reid/edges/${edge.id}/reject`)
+      })
+    );
+  }
+
+  infoView.append(topHeader, reasonsDiv, metricsRow, actionsRow);
+  card.append(pairView, infoView);
+  return card;
+}
+
+function renderTrackletRow(t) {
+  const imgUrl = t.has_thumb ? `/api/reid/thumb/${encodeURIComponent(t.tid)}` : '';
+  const cropCell = t.has_thumb
+    ? el('img', {
+        src: imgUrl,
+        style: 'width:36px;height:72px;object-fit:cover;border-radius:4px;cursor:zoom-in;display:block',
+        onclick: () => zoomImage(imgUrl, `${t.camera} · ${t.identity || t.tid}`)
+      })
+    : el('div', {style: 'width:36px;height:72px;background:var(--surface-2);border-radius:4px;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:10px'}, '—');
+
+  return el('tr', {},
+    el('td', {}, cropCell),
+    el('td', {class: 'mono', text: t.tid.split('|').slice(1).join(' | ')}),
+    el('td', {text: t.camera}),
+    el('td', {style: 'font-weight:600', text: t.identity || 'provisional'}),
+    el('td', {class: 'mono', text: hm(t.first_t)}),
+    el('td', {class: 'mono', text: hm(t.last_t)}),
+    el('td', {class: 'mono', text: dur(t.first_t, t.last_t)}),
+    el('td', {}, el('span', {class: `pill sm ${t.closed ? '' : 'ok'}`, text: t.closed ? 'closed' : 'active'}))
+  );
+}
+
+function applyFiltersAndRender() {
+  if (!CURRENT_DATA) return;
+  const data = CURRENT_DATA;
+
+  const trkMap = Object.fromEntries(data.tracklets.map(t => [t.tid, t]));
+  const identsMap = Object.fromEntries(data.identities.map(i => [i.uid, i]));
+
+  const query = ($('#search-box').value || '').trim().toLowerCase();
+  const camFilter = $('#cam-filter').value;
+  const sortOrder = $('#sort-order').value;
+  const photosOnly = $('#chk-photos-only').checked;
+
+  let edges = data.edges.filter(e => !e.superseded);
+
+  // Sorting
+  if (sortOrder === 'newest') {
+    edges.sort((a, b) => (b.t || 0) - (a.t || 0));
+  } else {
+    edges.sort((a, b) => (a.t || 0) - (b.t || 0));
+  }
+
+  // Camera filter
+  if (camFilter) {
+    edges = edges.filter(e => {
+      const t = trkMap[e.tracklet];
+      return t && t.camera === camFilter;
+    });
+  }
+
+  // Text search
+  if (query) {
+    edges = edges.filter(e => {
+      const t = trkMap[e.tracklet];
+      const matchLabel = (edge_label) => edge_label && edge_label.toLowerCase().includes(query);
+      return matchLabel(e.label) || (t && (matchLabel(t.identity) || matchLabel(t.tid) || matchLabel(t.camera)));
+    });
+  }
+
+  // Filter for photos
+  if (photosOnly) {
+    edges = edges.filter(e => {
+      const t = trkMap[e.tracklet];
+      const ident = identsMap[e.identity];
+      const otherTrk = ident ? (ident.tracklets || []).map(x => trkMap[x]).find(x => x && x.has_thumb) : null;
+      return (t && t.has_thumb) || (otherTrk && otherTrk.has_thumb);
+    });
+  }
+
+  const possibleEdges = edges.filter(e => e.state === 'possible');
+  const systemEdges = edges.filter(e => ['system', 'human_confirmed'].includes(e.state));
+
+  // Render possible matches
+  const listPoss = $('#list-possible');
+  listPoss.replaceChildren(...possibleEdges.map(e => renderCard(e, trkMap, identsMap)));
+  if (!possibleEdges.length) {
+    listPoss.append(el('div', {class: 'empty-box'},
+      el('svg', {class: 'icon lg'}, el('use', {href: '/static/img/icons.svg#i-check-circle'})),
+      el('div', {text: photosOnly ? 'No possible matches with photos found matching filters.' : 'No possible matches recorded for this day.'})
+    ));
+  }
+
+  // Render automatic links
+  const listSys = $('#list-system');
+  listSys.replaceChildren(...systemEdges.map(e => renderCard(e, trkMap, identsMap)));
+  if (!systemEdges.length) {
+    listSys.append(el('div', {class: 'empty-box'},
+      el('svg', {class: 'icon lg'}, el('use', {href: '/static/img/icons.svg#i-layers'})),
+      el('div', {text: 'No automatic links active for this day.'})
+    ));
+  }
+
+  // Render Tracklets
+  let trackletsList = data.tracklets.slice();
+  if (sortOrder === 'newest') trackletsList.sort((a, b) => b.last_t - a.last_t);
+  if (camFilter) trackletsList = trackletsList.filter(t => t.camera === camFilter);
+  if (photosOnly) trackletsList = trackletsList.filter(t => t.has_thumb);
+  if (query) trackletsList = trackletsList.filter(t => (t.identity || '').toLowerCase().includes(query) || t.tid.toLowerCase().includes(query));
+
+  $('#tracklets-tbody').replaceChildren(...trackletsList.slice(0, 100).map(renderTrackletRow));
+
+  // Update count badges
+  const totalPoss = data.edges.filter(e => !e.superseded && e.state === 'possible').length;
+  const totalSys = data.edges.filter(e => !e.superseded && ['system', 'human_confirmed'].includes(e.state)).length;
+  $('#count-possible').textContent = totalPoss;
+  $('#count-system').textContent = totalSys;
+  $('#count-tracklets').textContent = data.tracklets.length;
+}
+
+async function executeAction(url) {
   try {
-    const h = await api('/api/reid/health');
-    $('#health').textContent = h.enabled === false ? 'Re-identification is disabled.'
-      : `Embedder ${h.embedder} · backlog ${h.queue} · calibration ${Object.entries(h.calibration || {}).map(([c, v]) => c + ' ' + v.state).join(', ') || 'none'}`;
-    const day = $('#day').value;
-    const r = await api('/api/reid/review' + (day ? `?day=${day}` : ''));
-    if (!$('#day').value) $('#day').value = r.day;
-    const trk = Object.fromEntries(r.tracklets.map(t => [t.tid, t]));
-    const idents = Object.fromEntries(r.identities.map(i => [i.uid, i]));
-    const repr = uid => (idents[uid]?.tracklets || []).map(t => trk[t]).find(t => t && t.has_thumb) || trk[(idents[uid]?.tracklets || [])[0]];
-    const card = e => {
-      const t = trk[e.tracklet] || {}, other = repr(e.identity);
-      const comp = Object.entries(e.components || {}).map(([k, v]) => `${k}=${v}`).join('  ');
-      return el('div', {class: 'card'},
-        el('div', {class: 'pair'}, thumb(t, `${t.camera || '?'} · ${t.identity || '?'}`), thumb(other, `→ ${e.label} (${other ? other.camera : '?'})`)),
-        el('div', {class: 'info'},
-          el('div', {}, el('span', {class: `pill state-${e.state}`, text: e.state}), ' ', el('b', {text: `${t.identity || '?'} ↔ ${e.label}`}),
-             el('span', {class: 'muted', text: `  ${e.kind} · ${hm(e.t)} · seen ${t.first_t ? hm(t.first_t) + '–' + hm(t.last_t) : '?'}`})),
-          el('div', {class: 'muted', text: (e.reasons || []).join('; ')}),
-          el('code', {text: comp}),
-          el('div', {style: 'margin-top:8px'},
-            e.state === 'possible' ? el('button', {class: 'ok', text: 'Confirm same person', onclick: () => act(`/api/reid/edges/${e.id}/confirm`)}) : null,
-            ['possible', 'system'].includes(e.state) ? el('button', {class: 'bad', text: e.state === 'system' ? 'Reject (split)' : 'Reject',
-              onclick: () => act(`/api/reid/edges/${e.id}/reject`)}) : null)));
-    };
-    const live = r.edges.filter(e => !e.superseded);
-    $('#possible').replaceChildren(...live.filter(e => e.state === 'possible').map(card));
-    $('#system').replaceChildren(...live.filter(e => ['system', 'human_confirmed'].includes(e.state)).map(card));
-    if (!$('#possible').children.length) $('#possible').append(el('p', {class: 'muted', text: 'None.'}));
-    if (!$('#system').children.length) $('#system').append(el('p', {class: 'muted', text: 'None.'}));
-    const a = await api('/api/reid/audit');
-    $('#audit').replaceChildren(...a.audit.slice().reverse().map(x => el('tr', {},
-      el('td', {text: x.actor}), el('td', {text: x.action}), el('td', {text: JSON.stringify(Object.fromEntries(Object.entries(x).filter(([k]) => !['actor', 'action'].includes(k))))}))));
-  } catch (e) { $('#err').textContent = e.message; }
+    $('#err-banner').hidden = true;
+    await api(url, {method: 'POST'});
+    await loadData();
+  } catch (e) {
+    $('#err-banner').textContent = e.message;
+    $('#err-banner').hidden = false;
+  }
 }
-$('#day').onchange = load;
-load();
-setInterval(load, 15000);
+
+async function loadData() {
+  $('#err-banner').hidden = true;
+  try {
+    const health = await api('/api/reid/health');
+    if (health.enabled === false) {
+      $('#embed-pill').className = 'pill sm danger';
+      $('#embed-text').textContent = 'Re-ID disabled';
+      $('#health-meta').textContent = 'Service disabled';
+    } else {
+      $('#embed-pill').className = 'pill sm ok';
+      $('#embed-text').textContent = `Embedder: ${health.embedder || 'OK'}`;
+      const calInfo = Object.entries(health.calibration || {}).map(([c, v]) => `${c}: ${v.state}`).join(', ') || 'Uncalibrated';
+      $('#health-meta').textContent = `Backlog: ${health.queue || 0} · Age p95: ${health.queue_age_ms_p95 || 0}ms · ${calInfo}`;
+    }
+
+    const day = $('#day').value;
+    const reviewData = await api('/api/reid/review' + (day ? `?day=${day}` : ''));
+    if (!$('#day').value) $('#day').value = reviewData.day;
+
+    CURRENT_DATA = reviewData;
+    applyFiltersAndRender();
+
+    // Audit log
+    const auditData = await api('/api/reid/audit').catch(() => ({audit: []}));
+    const tbody = $('#audit-tbody');
+    tbody.replaceChildren(...(auditData.audit || []).slice().reverse().map(x => el('tr', {},
+      el('td', {class: 'mono', text: hm(x.at)}),
+      el('td', {style: 'font-weight:600', text: x.actor || 'system'}),
+      el('td', {}, el('span', {class: 'pill sm', text: x.action || 'action'})),
+      el('td', {class: 'mono faint', text: JSON.stringify(Object.fromEntries(Object.entries(x).filter(([k]) => !['actor', 'action', 'at'].includes(k))))})
+    )));
+  } catch (e) {
+    $('#err-banner').textContent = e.message;
+    $('#err-banner').hidden = false;
+  }
+}
+
+// Tab navigation
+$$('#main-tabs button').forEach(btn => {
+  btn.onclick = () => {
+    $$('#main-tabs button').forEach(b => { b.classList.remove('on'); b.setAttribute('aria-selected', 'false'); });
+    btn.classList.add('on');
+    btn.setAttribute('aria-selected', 'true');
+    ACTIVE_TAB = btn.dataset.tab;
+    ['possible', 'system', 'tracklets', 'audit'].forEach(t => {
+      const sec = $(`#tab-${t}`);
+      if (sec) sec.hidden = (t !== ACTIVE_TAB);
+    });
+  };
+});
+
+// Filter events
+$('#day').onchange = loadData;
+$('#refresh-btn').onclick = loadData;
+$('#search-box').oninput = applyFiltersAndRender;
+$('#cam-filter').onchange = applyFiltersAndRender;
+$('#sort-order').onchange = applyFiltersAndRender;
+$('#chk-photos-only').onchange = applyFiltersAndRender;
+
+loadData();
+setInterval(loadData, 15000);
 </script>
 </body>
 </html>

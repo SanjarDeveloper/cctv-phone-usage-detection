@@ -204,6 +204,15 @@ class App:
                 self.posture.configure(self.cfg.get("sleep_posture", {}))
             except Exception as e:
                 log.error("sleep_posture settings rejected: %s", e)
+        reid = getattr(self, "reid", None)
+        if reid is not None:                         # live identity switches (Settings); read by the next step()
+            eng = (self.cfg.get("reid") or {}).get("engine") or {}
+            with reid.engine.lock:
+                reid.engine.cfg.appearance_auto_confirm = bool(eng.get("appearance_auto_confirm", False))
+                reid.engine.cfg.app_confirm = min(0.95, max(0.6, float(eng.get("app_confirm", 0.75))))
+            log.info("identity: automatic cross-camera merge %s (min similarity %.2f)",
+                     "ON (experimental)" if reid.engine.cfg.appearance_auto_confirm else "off",
+                     reid.engine.cfg.app_confirm)
 
     def update_settings(self, changes: dict) -> dict:
         clean, restart = self.settings.update(changes)

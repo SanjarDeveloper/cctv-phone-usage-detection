@@ -67,6 +67,14 @@ SCHEMA = [
      "bool", {}, True, "off = no posture analysis at all; person tracking and phone detection are not affected"),
     ("Possible sleeping posture (experimental)", "sleep_posture.episode.threshold_s", "Show after supported evidence of (s)",
      "float", {"min": 3, "max": 120, "step": 1}, True, "experimental heuristic, not a sleep measurement"),
+    # ---- EXPERIMENTAL anonymous identity (admin-only shadow; never changes phone incidents or alerts)
+    ("Identity across cameras (experimental)", "reid.engine.appearance_auto_confirm",
+     "Automatically merge cross-camera matches into one ID", "bool", {}, True,
+     "EXPERIMENTAL and not validated: appearance only (no calibration), so two similarly dressed people can be "
+     "merged. Undo a wrong merge with 'Split' on the Identities page. Off = possible matches wait for review"),
+    ("Identity across cameras (experimental)", "reid.engine.app_confirm", "Minimum appearance similarity to merge",
+     "float", {"min": 0.6, "max": 0.95, "step": 0.01}, True,
+     "higher = fewer wrong merges, more people left unmerged. Not a probability"),
     # ---- alerts
     ("Alerts", "alerting.telegram_enabled", "Send Telegram alerts", "bool", {}, True, "off = still logged + shown in the UI"),
     ("Alerts", "alerting.send_end_message", "Send 'resolved' message", "bool", {}, True, ""),

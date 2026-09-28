@@ -71,7 +71,7 @@ class ReidRuntime:
         self.errors = 0
         self.thumbs: "OrderedDict[str, bytes]" = OrderedDict()     # review thumbnails: MEMORY ONLY, bounded
         self._thumb_q: dict[str, float] = {}
-        self.max_thumbs = int(r.get("max_thumbs", 300))
+        self.max_thumbs = int(r.get("max_thumbs", 2000))
         if self.worker is not None:
             self.worker.on_done = self._keep_thumb
         self._stop = threading.Event()
