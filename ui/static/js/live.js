@@ -453,6 +453,13 @@ function renderOverlays() {
       if (small && p.state === 'idle') label(g, String(p.id), X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
       else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
                  p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
+      if (p.person && p.person.pid) {
+        // same-day ANONYMOUS person label (shadow re-identification) - separate from the local track id and from
+        // phone state; a shared colour only for an ACCEPTED shared identity, never for a possible match
+        const pp = p.person, poss = (pp.possible || []).length ? ` ≈ ${pp.possible.join('/')}?` : '';
+        const hue = [...(pp.uid || '')].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 0);
+        label(g, pp.pid + poss, X, Y + H + 12, pp.shared ? `hsla(${hue},70%,38%,.92)` : 'rgba(60,60,60,.85)', '#fff', box.width);
+      }
     }
     // EXPERIMENTAL possible sleeping posture: its own colour (violet), dotted inset outline, label at the BOTTOM of
     // the box - independent of the phone state drawn above (a person can have both)
