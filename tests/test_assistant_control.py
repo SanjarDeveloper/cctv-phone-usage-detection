@@ -65,3 +65,20 @@ def test_status_lists_every_switch(env, tmp_path):  # noqa: F811
     c = login("ops")
     a = ask(c, conv(c), "status of services")
     assert a["kind"] == "control" and any(n.startswith("Phone detection: ON") for n in a["notes"])
+
+
+def test_replies_in_the_language_of_the_message(env, tmp_path):  # noqa: F811
+    with_settings(env, tmp_path)
+    c = login()
+    ru = ask(c, conv(c), "выключи обнаружение телефона")
+    assert ru["headline"] == "Подтвердить изменение?" and ru["control"]["items"] == ["Обнаружение телефона → ВЫКЛ"]
+    uz = ask(c, conv(c), "telefon aniqlashni o'chir")
+    assert uz["headline"] == "O'zgarishni tasdiqlaysizmi?" and uz["lang"]["response"] == "uz"
+    uzc = ask(c, conv(c), "телефон аниқлашни ўчир")
+    assert uzc["headline"].startswith("Ўзгаришни") and "ЎЧИҚ" in uzc["control"]["items"][0]
+    en = ask(c, conv(c), "turn off phone detection")
+    assert en["headline"] == "Confirm this change?"
+    st = ask(c, conv(c), "статус сервисов")
+    assert st["headline"] == "Статус сервисов" and st["notes"][0].startswith("Обнаружение телефона")
+    ops = login("ops")
+    assert ask(ops, conv(ops), "выключи обнаружение телефона")["headline"].startswith("Включать и выключать")

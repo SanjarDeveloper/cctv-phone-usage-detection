@@ -267,27 +267,34 @@ function suggestionButtons(s) {
 }
 
 // service switch proposed by the server (admins only): nothing changes until Confirm
-function controlBox(c) {
+const CTL = {ru: {Confirm: 'Подтвердить', Cancel: 'Отмена', Done: 'Готово', 'Applying…': 'Применяю…',
+  'Cancelled - nothing changed.': 'Отменено — ничего не изменено.', 'This request expired - ask again.': 'Запрос устарел — спросите ещё раз.',
+  'Not applied': 'Не применено', 'restart needed': 'нужен перезапуск'},
+  uz: {Confirm: 'Tasdiqlash', Cancel: 'Bekor qilish', Done: 'Bajarildi', 'Applying…': 'Qo'llanmoqda…',
+  'Cancelled - nothing changed.': 'Bekor qilindi — hech narsa o'zgarmadi.', 'This request expired - ask again.': 'So'rov eskirgan — qayta so'rang.',
+  'Not applied': 'Qo'llanmadi', 'restart needed': 'qayta ishga tushirish kerak'}};
+function controlBox(c, lg) {
+  const tt = k => (CTL[lg && lg.response] || {})[k] || t(k);
   const box = el('div', {class: 'asst-control', role: 'group', 'aria-label': t('Confirm change')});
   box.append(el('ul', {class: 'asst-control-items'}, c.items.map(x => el('li', {text: x}))));
   const status = el('span', {class: 'faint asst-control-status', role: 'status'});
   const act = async confirm => {
-    yes.disabled = no.disabled = true; status.textContent = confirm ? t('Applying…') : '';
+    yes.disabled = no.disabled = true; status.textContent = confirm ? tt('Applying…') : '';
     try {
       const r = await api(`/api/assistant/control/${encodeURIComponent(c.token)}`, {method: 'POST', body: {confirm}});
-      if (r.cancelled) { status.textContent = t('Cancelled - nothing changed.'); return; }
+      if (r.cancelled) { status.textContent = tt('Cancelled - nothing changed.'); return; }
       for (const [k, v] of Object.entries((r.client && r.client.overlay) || {})) {
         try { localStorage.setItem('nm.live.ov.' + k, v ? '1' : '0'); } catch {}
       }
-      status.textContent = `${t('Done')}: ${r.applied.join('; ')}${r.restart_needed ? ' · ' + t('restart needed') : ''}`;
+      status.textContent = `${tt('Done')}: ${r.applied.join('; ')}${r.restart_needed ? ' · ' + tt('restart needed') : ''}`;
       status.classList.remove('faint'); status.style.color = 'var(--ok)';
     } catch (e) {
-      status.textContent = e.status === 410 ? t('This request expired - ask again.') : `${t('Not applied')}: ${e.message}`;
+      status.textContent = e.status === 410 ? tt('This request expired - ask again.') : `${tt('Not applied')}: ${e.message}`;
       status.style.color = 'var(--err, #ff4d4f)';
     }
   };
-  const yes = el('button', {class: 'btn sm primary', type: 'button', onclick: () => act(true)}, t('Confirm'));
-  const no = el('button', {class: 'btn sm ghost', type: 'button', onclick: () => act(false)}, t('Cancel'));
+  const yes = el('button', {class: 'btn sm primary', type: 'button', onclick: () => act(true)}, tt('Confirm'));
+  const no = el('button', {class: 'btn sm ghost', type: 'button', onclick: () => act(false)}, tt('Cancel'));
   box.append(el('div', {class: 'asst-control-actions'}, yes, no, status));
   return box;
 }
@@ -339,7 +346,7 @@ function answerCard(a) {
     card.append(el('div', {class: 'asst-sugg'}, a.options.map(o => el('button', {class: 'asst-chip', type: 'button',
       onclick: () => send({question: o})}, o))));
   }
-  if (a.control && a.control.token) card.append(controlBox(a.control));
+  if (a.control && a.control.token) card.append(controlBox(a.control, a.lang));
   for (const n of a.notes || []) card.append(el('p', {class: 'asst-note', text: n}));
   for (const b of a.blocks || []) card.append(block(primaryReply && b.type === 'heading' && b.section
                                                     ? {...b, text: b.section} : b));

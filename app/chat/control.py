@@ -89,3 +89,85 @@ def describe(changes: dict, client: dict | None) -> list[str]:
     for k, v in ((client or {}).get("overlay") or {}).items():
         out.append(f"{LAYER_LABELS[k]} (this browser) → {'ON' if v else 'OFF'}")
     return out
+
+
+# ---------------------------------------------------------------- replies in the user's language (en / ru / uz)
+TR = {
+    "Phone detection": ("Обнаружение телефона", "Telefonni aniqlash"),
+    "Sleep / posture detection": ("Обнаружение сна / позы", "Uyqu / holatni aniqlash"),
+    "Danger-zone monitoring": ("Мониторинг опасных зон", "Xavfli zonalarni kuzatish"),
+    "Telegram alerts for phone use": ("Telegram-оповещения об использовании телефона", "Telefon ishlatilishi haqida Telegram xabarlari"),
+    "Danger-zone entry notifications in Telegram": ("Уведомления о входе в опасную зону в Telegram", "Xavfli zonaga kirish haqida Telegram xabarlari"),
+    "3D office view (Digital twin)": ("3D-вид офиса (цифровой двойник)", "Ofisning 3D ko'rinishi (raqamli egizak)"),
+    "Phone overlay": ("Слой «Телефон»", "«Telefon» qatlami"),
+    "Sleep overlay": ("Слой «Сон»", "«Uyqu» qatlami"),
+    "IDs overlay": ("Слой «ID»", "«ID» qatlami"),
+    "Danger-zone overlay": ("Слой «Опасная зона»", "«Xavfli zona» qatlami"),
+    "(this browser)": ("(этот браузер)", "(shu brauzer)"),
+    "ON": ("ВКЛ", "YONIQ"), "OFF": ("ВЫКЛ", "O'CHIQ"),
+    "Confirm this change?": ("Подтвердить изменение?", "O'zgarishni tasdiqlaysizmi?"),
+    "Service status": ("Статус сервисов", "Xizmatlar holati"),
+    "Nothing to change - already set": ("Менять нечего — уже установлено", "O'zgartirish shart emas — allaqachon shunday"),
+    "Only administrators can turn services on or off. Ask an administrator.":
+        ("Включать и выключать сервисы могут только администраторы. Обратитесь к администратору.",
+         "Xizmatlarni faqat administratorlar yoqib-o'chira oladi. Administratorga murojaat qiling."),
+    "Please ask for one thing at a time: turn something on OR off.":
+        ("Пожалуйста, одна команда за раз: включить ИЛИ выключить.",
+         "Iltimos, bir vaqtda bitta buyruq: yoqish YOKI o'chirish."),
+    "Which overlay? Phone, sleep, IDs or danger zone.":
+        ("Какой слой? Телефон, сон, ID или опасная зона.", "Qaysi qatlam? Telefon, uyqu, ID yoki xavfli zona."),
+    "Which service? Phone detection, sleep/posture detection, danger-zone monitoring, Telegram alerts (phone or danger zone), overlays or the 3D view.":
+        ("Какой сервис? Обнаружение телефона, обнаружение сна/позы, мониторинг опасных зон, Telegram-оповещения "
+         "(телефон или опасная зона), слои или 3D-вид.",
+         "Qaysi xizmat? Telefonni aniqlash, uyqu/holatni aniqlash, xavfli zonalarni kuzatish, Telegram xabarlari "
+         "(telefon yoki xavfli zona), qatlamlar yoki 3D ko'rinish."),
+    "Sleep / posture detection is experimental and dashboard-only; it never sends Telegram messages. I can turn the detection itself on or off.":
+        ("Обнаружение сна/позы — экспериментальная функция только для панели, она не отправляет сообщения в Telegram. "
+         "Могу включить или выключить само обнаружение.",
+         "Uyqu/holatni aniqlash tajribaviy va faqat panelda ko'rinadi, Telegramga xabar yubormaydi. "
+         "Aniqlashning o'zini yoqib yoki o'chirib bera olaman."),
+    "Danger-zone Telegram also needs zones.notifications_approved: true in config.yaml; until then events stay on the dashboard.":
+        ("Для Telegram по опасным зонам также нужно zones.notifications_approved: true в config.yaml; до этого события "
+         "остаются только на панели.",
+         "Xavfli zona Telegram xabarlari uchun config.yaml da zones.notifications_approved: true ham kerak; ungacha "
+         "hodisalar faqat panelda qoladi."),
+    "Only zones whose notification policy is 'telegram' send messages.":
+        ("Сообщения отправляют только зоны с политикой уведомлений «telegram».",
+         "Faqat bildirishnoma siyosati «telegram» bo'lgan zonalar xabar yuboradi."),
+    "No phone incidents or phone alerts will be created while it is off. Tracking, posture, identity and danger zones keep running.":
+        ("Пока выключено, инциденты и оповещения о телефоне не создаются. Трекинг, поза, идентификация и опасные зоны "
+         "продолжают работать.",
+         "O'chiq paytda telefon hodisalari va ogohlantirishlari yaratilmaydi. Kuzatish, holat, identifikatsiya va "
+         "xavfli zonalar ishlashda davom etadi."),
+}
+
+
+def lang_of(question: str) -> tuple[str, str | None]:
+    """-> (en|ru|uz, 'cyrl' for Uzbek Cyrillic). Falls back on the script: Cyrillic -> ru, otherwise en."""
+    try:
+        from app.chat import language as L
+        lang, script, _ = L.detect(question)
+    except Exception:
+        lang, script = None, None
+    if lang is None:
+        cyr = sum(1 for ch in question if "Ѐ" <= ch <= "ӿ")
+        lang = "ru" if cyr > len(question) / 4 else "en"
+    return lang, script
+
+
+def tr(text: str, lang: str, script: str | None = None) -> str:
+    if lang == "en" or text not in TR:
+        out = text
+    else:
+        out = TR[text][0 if lang == "ru" else 1]
+    if lang == "uz" and script == "cyrl":
+        from app.chat import language as L
+        out = L.to_cyrillic(out)
+    return out
+
+
+def describe_l(changes: dict, client: dict | None, lang: str, script: str | None = None) -> list[str]:
+    out = [f"{tr(LABELS.get(k, k), lang, script)} → {tr('ON' if v else 'OFF', lang, script)}" for k, v in changes.items()]
+    for k, v in ((client or {}).get("overlay") or {}).items():
+        out.append(f"{tr(LAYER_LABELS[k], lang, script)} {tr('(this browser)', lang, script)} → {tr('ON' if v else 'OFF', lang, script)}")
+    return out

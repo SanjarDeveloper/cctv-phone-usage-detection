@@ -212,8 +212,15 @@ select.input { appearance: none; padding-right: 30px; background-image:
 
 /* ---------------------------------------------------------------- live: camera grid */
 .live { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s5); align-items: start; }
-@media (min-width: 1680px) { .live:not(.no-panel) { grid-template-columns: minmax(0, 1fr) 340px; }
-  .live:not(.no-panel) .side-panel { position: sticky; top: calc(var(--head) + 24px); grid-template-columns: 1fr; } }
+/* activity column: always fits the window - every block keeps its header visible and scrolls its own list */
+@media (min-width: 1200px) { .live:not(.no-panel) { grid-template-columns: minmax(0, 1fr) 320px; }
+  .live:not(.no-panel) .side-panel { position: sticky; top: calc(var(--head) + 24px); display: flex; flex-direction: column;
+    max-height: calc(100vh - var(--head) - 48px); overflow: hidden; }
+  .live:not(.no-panel) .side-panel > .panel { display: flex; flex-direction: column; min-height: 92px; flex: 0 1 auto; overflow: hidden; }
+  .live:not(.no-panel) .side-panel > .panel[hidden] { display: none; }
+  .live:not(.no-panel) .side-panel > .panel > .panel-h { flex: none; }
+  .live:not(.no-panel) .side-panel > .panel > :not(.panel-h) { overflow-y: auto; min-height: 0; flex: 0 1 auto; scrollbar-width: thin; } }
+@media (min-width: 1680px) { .live:not(.no-panel) { grid-template-columns: minmax(0, 1fr) 360px; } }
 .grid { display: grid; gap: var(--s4); grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); }
 .cam { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; display: flex;
   flex-direction: column; min-width: 0; container: cam / inline-size; }

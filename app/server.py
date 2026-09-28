@@ -1036,35 +1036,40 @@ def _control_answer(p: Principal, question: str) -> dict | None:
     c = control.parse(question)
     if c is None:
         return None
+    lg, sc = control.lang_of(question)                   # reply in the language of the message
+    T = lambda x: control.tr(x, lg, sc)                  # noqa: E731
+    meta = {"lang": {"response": lg, "script": sc or ("cyrl" if lg == "ru" else "latn")}}
     if c["kind"] == "status":
-        lines = [f"{lab}: {'ON' if get_path(_core.cfg, k) else 'OFF'}" for k, lab in control.LABELS.items()]
-        return simple("control", "Service status", notes=lines)
+        lines = [f"{T(lab)}: {T('ON' if get_path(_core.cfg, k) else 'OFF')}" for k, lab in control.LABELS.items()]
+        return simple("control", T("Service status"), notes=lines, **meta)
     if c["kind"] in ("clarify", "unsupported"):
-        return simple("clarify", c["text"])
+        return simple("clarify", T(c["text"]), **meta)
     if p.session.role != "superadmin":
-        return simple("denied", "Only administrators can turn services on or off. Ask an administrator.")
+        return simple("denied", T("Only administrators can turn services on or off. Ask an administrator."), **meta)
     changes = {k: v for k, v in c["changes"].items() if get_path(_core.cfg, k) != v}
     client = c.get("client")
     if not changes and not client:
-        now = "; ".join(control.describe(c["changes"], None))
-        return simple("control", f"Nothing to change - already set: {now}.")
+        now = "; ".join(control.describe_l(c["changes"], None, lg, sc))
+        return simple("control", f"{T('Nothing to change - already set')}: {now}.", **meta)
     notes = []
     if changes.get("zones.telegram_enabled") and not (_core.cfg.get("zones") or {}).get("notifications_approved"):
-        notes.append("Danger-zone Telegram also needs zones.notifications_approved: true in config.yaml; until then "
-                     "events stay on the dashboard.")
+        notes.append(T("Danger-zone Telegram also needs zones.notifications_approved: true in config.yaml; until then "
+                       "events stay on the dashboard."))
     if changes.get("zones.telegram_enabled"):
-        notes.append("Only zones whose notification policy is 'telegram' send messages.")
+        notes.append(T("Only zones whose notification policy is 'telegram' send messages."))
     if changes.get("phone.enabled") is False:
-        notes.append("No phone incidents or phone alerts will be created while it is off. Tracking, posture, identity "
-                     "and danger zones keep running.")
+        notes.append(T("No phone incidents or phone alerts will be created while it is off. Tracking, posture, identity "
+                       "and danger zones keep running."))
     import secrets as _s
     now = time.time()
     for k in [k for k, v in _PROPOSALS.items() if v["exp"] < now]:
         _PROPOSALS.pop(k, None)
     tok = _s.token_urlsafe(12)
-    _PROPOSALS[tok] = {"user": p.session.username, "changes": changes, "client": client, "exp": now + PROPOSAL_TTL_S}
-    return simple("control", "Confirm this change?", notes=notes,
-                  control={"token": tok, "items": control.describe(changes, client), "expires_in_s": PROPOSAL_TTL_S})
+    items = control.describe_l(changes, client, lg, sc)
+    _PROPOSALS[tok] = {"user": p.session.username, "changes": changes, "client": client, "exp": now + PROPOSAL_TTL_S,
+                       "items": items}
+    return simple("control", T("Confirm this change?"), notes=notes, **meta,
+                  control={"token": tok, "items": items, "expires_in_s": PROPOSAL_TTL_S})
 
 
 @app.post("/api/assistant/control/{token}")
@@ -1075,7 +1080,7 @@ def assistant_control(token: str, body: dict = Body(...), p: Principal = Depends
     if pr is None or pr["exp"] < time.time() or pr["user"] != p.session.username:
         raise HTTPException(410, "this request expired - ask again")
     from app.chat import control
-    items = control.describe(pr["changes"], pr["client"])
+    items = pr.get("items") or control.describe(pr["changes"], pr["client"])
     if not body.get("confirm"):
         return {"ok": True, "cancelled": True, "items": items}
     res = _core.update_settings(pr["changes"]) if pr["changes"] else {"applied": {}, "restart_needed": False}
