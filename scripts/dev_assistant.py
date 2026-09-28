@@ -46,6 +46,17 @@ class Core:
         self.mgr = types.SimpleNamespace(session="s1")
         self.tg = types.SimpleNamespace(token="")
         self.judge_mode = "vlm"
+        from app.settings import Settings           # real Settings (temp file): the Settings page works in dev
+        self.settings = Settings(cfg, str(data / "settings.json"))
+        self.cfg = self.settings.merged()
+
+    def update_settings(self, changes):
+        clean, restart = self.settings.update(changes)
+        self.cfg = self.settings.merged()
+        return {"applied": clean, "restart_needed": restart}
+
+    def apply_live(self):
+        pass
 
     def health(self):
         cams = [{"name": c.name, "ok": True, "alerts": c.alerts, "vlm": c.vlm, "fps": 10.0, "people": 0} for c in self.cams]

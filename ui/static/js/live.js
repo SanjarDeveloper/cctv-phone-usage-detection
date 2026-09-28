@@ -7,6 +7,10 @@ let CFG = null, root = null, unsub = [], players = new Map(), cams = new Map(), 
 const pref = (k, d) => { try { return localStorage.getItem('nm.live.' + k) ?? d; } catch { return d; } };
 const setPref = (k, v) => { try { localStorage.setItem('nm.live.' + k, v); } catch {} };
 let layout = pref('layout', 'auto'), overlay = pref('overlay', '1') === '1', panel = pref('panel', '1') === '1', focused = null;
+// overlay layers, each switchable (per browser): phone use, sleep posture, anonymous IDs (superadmin data only),
+// danger zone (placeholder - the feature is not built yet)
+const LAYERS = [['phone', 'Phone', 'phone'], ['sleep', 'Sleep', 'eye-off'], ['ids', 'IDs', 'person'], ['danger', 'Danger zone', 'warn']];
+const layers = Object.fromEntries(LAYERS.map(([k]) => [k, k !== 'danger' && pref('ov.' + k, '1') === '1']));
 
 // ------------------------------------------------------------------ WebRTC player (signaling via our authenticated API)
 class Player {
@@ -173,7 +177,12 @@ export async function mount(el) {
             ${[['auto', 'grid-auto', 'Automatic'], ['1', 'grid-1', 'One per row'], ['2', 'grid-2', 'Two per row'], ['3', 'grid-3', 'Three per row']]
               .map(([v, ic, l]) => `<button data-layout="${v}" aria-pressed="${layout === v}" title="${l}" aria-label="${l}">${icon(ic, 'sm')}</button>`).join('')}
           </div>
-          <button class="btn sm" id="ov-toggle" aria-pressed="${overlay}">${icon('layers', 'sm')}Overlays</button>
+          <button class="btn sm" id="ov-toggle" aria-pressed="${overlay}" title="Show or hide all overlays">${icon('layers', 'sm')}Overlays</button>
+          <div class="seg" role="group" aria-label="Overlay layers">
+            ${LAYERS.map(([k, l, ic]) => k === 'danger'
+              ? `<button data-layer="danger" aria-pressed="false" disabled title="Danger zones - coming soon">${icon(ic, 'sm')}${l} <span class="faint" style="font-size:11px">soon</span></button>`
+              : `<button data-layer="${k}" aria-pressed="${layers[k]}" title="Show ${l.toLowerCase()} overlay">${icon(ic, 'sm')}${l}</button>`).join('')}
+          </div>
           <div style="flex:1"></div>
           <span class="faint" id="cam-count" style="font-size:12px"></span>
           <button class="btn sm" id="panel-toggle" aria-pressed="${panel}">${icon('panel', 'sm')}<span>Activity</span></button>
@@ -207,6 +216,10 @@ export async function mount(el) {
   $$('[data-layout]', el).forEach(b => b.addEventListener('click', () => {
     layout = b.dataset.layout; setPref('layout', layout);
     $$('[data-layout]', el).forEach(x => x.setAttribute('aria-pressed', String(x === b))); applyLayout();
+  }));
+  $$('[data-layer]', el).forEach(b => b.addEventListener('click', () => {
+    const k = b.dataset.layer; if (k === 'danger') return;
+    layers[k] = !layers[k]; setPref('ov.' + k, layers[k] ? '1' : '0'); b.setAttribute('aria-pressed', String(layers[k]));
   }));
   $('#ov-toggle', el).addEventListener('click', e => {
     overlay = !overlay; setPref('overlay', overlay ? '1' : '0'); e.currentTarget.setAttribute('aria-pressed', String(overlay));
@@ -446,6 +459,11 @@ function renderOverlays() {
     for (const p of [...tracks].sort((a, b) => (a.state === 'idle') - (b.state === 'idle')).reverse()) {
       const [X, Y, W, H] = map(p.box);
       const col = COL[p.state] || COL.idle;
+      const pp0 = layers.ids && p.person && p.person.pid ? p.person : null;
+      if (!layers.phone) {                    // phone layer off: only an identity tag, no phone boxes / states
+        if (pp0 && pp0.numbered) label(g, pp0.pid, X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
+        continue;
+      }
       g.save();
       g.shadowColor = 'rgba(0,0,0,.65)'; g.shadowBlur = 3;                       // readable on bright footage
       g.lineWidth = p.state === 'active' ? 3 : 2; g.strokeStyle = col;
@@ -456,7 +474,7 @@ function renderOverlays() {
       // same-day ANONYMOUS id (superadmins only; stripped server-side for others). It travels in THIS frame's own
       // track list (same timestamp, tracker id + generation), so it expires with the frame. A merged identity
       // (numbered, confirmed/reviewed) REPLACES the local "Person N" and shares its colour across cameras.
-      const pp = p.person && p.person.pid && (p.person.epoch == null || d.epoch == null || p.person.epoch === d.epoch) ? p.person : null;
+      const pp = layers.ids && p.person && p.person.pid && (p.person.epoch == null || d.epoch == null || p.person.epoch === d.epoch) ? p.person : null;
       const merged = pp && pp.numbered && (pp.state === 'confirmed' || pp.state === 'manually_corrected');
       const who = merged ? pp.pid : `Person ${p.id}`;
       const hue = pp ? [...(pp.uid || '')].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 0) : 0;
@@ -472,7 +490,7 @@ function renderOverlays() {
     // the box - independent of the phone state drawn above (a person can have both)
     // same stream epoch only: after a reconnect tracker ids restart, so an older message could name a new person
     const pm = c.posture, pmFresh = pm && now - pm.t <= 2.5 && (pm.epoch == null || d.epoch == null || pm.epoch === d.epoch);
-    if (pmFresh) for (const q of pm.tracks) {
+    if (pmFresh && layers.sleep) for (const q of pm.tracks) {
       if (!POSTURE_SHOWN.has(q.state)) continue;
       const p = tracks.find(x => x.id === q.id); if (!p) continue;
       const [X, Y, W, H] = map(p.box);
