@@ -2,6 +2,7 @@
 // approximate camera markers, anonymous articulated avatars. Everything is placed in WORLD metres through spatial.js.
 import * as THREE from 'three';
 import {OrbitControls} from '/static/vendor/three-0.170.0/addons/OrbitControls.js';
+import {TransformControls} from '/static/vendor/three-0.170.0/addons/TransformControls.js';
 import {worldToRender} from './spatial.js';
 
 const MAT = {};
@@ -128,7 +129,7 @@ export function disposeTree(root) {
   });
 }
 
-export function createViewer(host, {onPick} = {}) {
+export function createViewer(host, {onPick, onEdit} = {}) {
   let renderer;
   try { renderer = new THREE.WebGLRenderer({antialias: true, powerPreference: 'low-power'}); }
   catch (e) { return null; }                                 // caller falls back to 2D
@@ -181,12 +182,52 @@ export function createViewer(host, {onPick} = {}) {
   }
   function setTopDown(on) {
     cam = on ? ortho : persp;
-    controls.object = cam; controls.enableRotate = !on; resetView(); resize();
+    controls.object = cam; controls.enableRotate = !on; tc.camera = cam; resetView(); resize();
   }
   function setLayout(objs) {
+    const sel = tc.object && tc.object.userData.obj ? tc.object.userData.obj.id : null;
+    tc.detach();
     disposeTree(groups.furniture); groups.furniture.clear(); disposeTree(groups.cameras); groups.cameras.clear();
     for (const o of objs) (o.type === 'camera' ? groups.cameras : groups.furniture).add(buildObject(o));
+    if (sel) select(sel);
   }
+  // ---- direct manipulation (layout editing): TransformControls on the selected object
+  const tc = new TransformControls(persp, renderer.domElement);
+  tc.setTranslationSnap(0.05); tc.setRotationSnap(THREE.MathUtils.degToRad(5)); tc.setScaleSnap(0.05);
+  tc.setSize(0.9);
+  scene.add(tc.getHelper());
+  let editable = false;
+  tc.addEventListener('dragging-changed', e => { controls.enabled = !e.value; if (!e.value) commit(); });
+  tc.addEventListener('objectChange', () => {
+    const g = tc.object; if (!g) return;
+    if (tc.getMode() === 'translate') g.position.y = 0;               // furniture stays on the floor
+    if (onEdit) onEdit(readBack(g, false));
+  });
+  function readBack(g, final) {                                          // group -> world object fields
+    const o = g.userData.obj;
+    const r = {id: o.id, x: +g.position.x.toFixed(3), y: +(-g.position.z).toFixed(3),
+               rot: +(((THREE.MathUtils.radToDeg(g.rotation.y) % 360) + 360) % 360).toFixed(1)};
+    if (tc.getMode() === 'scale' || final) {
+      r.w = +Math.max(0.05, o.w * g.scale.x).toFixed(3); r.h = +Math.max(0.02, o.h * g.scale.y).toFixed(3);
+      r.d = +Math.max(0.05, o.d * g.scale.z).toFixed(3);
+    }
+    return r;
+  }
+  function commit() {                                                    // end of a drag: bake size into the model
+    const g = tc.object; if (!g || !onEdit) return;
+    const r = readBack(g, true);
+    onEdit({...r, final: true});
+  }
+  function select(id) {
+    const g = [...groups.furniture.children, ...groups.cameras.children].find(x => x.userData.obj && x.userData.obj.id === id);
+    if (g && editable) tc.attach(g); else tc.detach();
+    return g;
+  }
+  function setMode(m) {
+    tc.setMode(m);
+    tc.showX = m !== 'rotate'; tc.showZ = m !== 'rotate'; tc.showY = m !== 'translate';   // floor moves, Y-axis turns
+  }
+  setMode('translate');
   function setZones(zones, statusById) {
     disposeTree(groups.zones); groups.zones.clear();
     for (const z of zones) {
@@ -215,6 +256,7 @@ export function createViewer(host, {onPick} = {}) {
     ortho.left = -span * a; ortho.right = span * a; ortho.top = span; ortho.bottom = -span; ortho.updateProjectionMatrix();
   }
   const ro = new ResizeObserver(resize); ro.observe(host);
+  resize();                                   // size now: observers do not run while the page is hidden
   let cutaway = true;
   function updateCutaway() {             // cutaway: hide every wall the viewer is outside of; top-down: no walls
     const [wx, wy] = [cam.position.x, -cam.position.z];                 // render -> world (x, y)
@@ -227,12 +269,18 @@ export function createViewer(host, {onPick} = {}) {
   function pick(ev) {
     const r = renderer.domElement.getBoundingClientRect();
     ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+    scene.updateMatrixWorld(); cam.updateMatrixWorld();          // correct even before / without a rendered frame
     ray.setFromCamera(ndc, cam);
     const hits = ray.intersectObjects([groups.people, groups.furniture, groups.zones, groups.cameras, groups.room], true);
     for (const h of hits) { let n = h.object; while (n && !n.userData.kind) n = n.parent; if (n) return {hit: n, point: h.point}; }
     return null;
   }
-  renderer.domElement.addEventListener('click', ev => { const p = pick(ev); if (p && onPick) onPick(p); });
+  let down = null;
+  renderer.domElement.addEventListener('pointerdown', ev => { down = [ev.clientX, ev.clientY]; });
+  renderer.domElement.addEventListener('click', ev => {                   // a click, not the end of an orbit or a gizmo drag
+    if (tc.dragging || (down && Math.hypot(ev.clientX - down[0], ev.clientY - down[1]) > 5)) return;
+    const p = pick(ev); if (p && onPick) onPick(p);
+  });
   let raf = 0, running = true, frameCb = null, frames = 0, fpsT = performance.now(), fps = 0;
   function loop() {
     raf = requestAnimationFrame(loop);
@@ -249,8 +297,11 @@ export function createViewer(host, {onPick} = {}) {
     THREE, scene, groups, controls, setRoom, setLayout, setZones, setTopDown, resetView, pick,
     get fps() { return fps; }, get camera() { return cam; },
     setCutaway(on) { cutaway = on; }, onFrame(fn) { frameCb = fn; },
+    select, setMode, deselect() { tc.detach(); }, setEditable(on) { editable = on; if (!on) tc.detach(); },
+    get gizmoMode() { return tc.getMode(); },
     dispose() {
       cancelAnimationFrame(raf); ro.disconnect(); document.removeEventListener('visibilitychange', onVis); controls.dispose();
+      tc.detach(); tc.dispose();
       for (const g of Object.values(groups)) disposeTree(g);
       for (const m of Object.values(MAT)) m.dispose(); for (const k of Object.keys(MAT)) delete MAT[k];
       renderer.dispose(); renderer.domElement.remove();

@@ -24,7 +24,9 @@ export async function mount(el) {
     try {
       const mod = await import('./scene3d.js');
       THREEmod = mod;
-      viewer = mod.createViewer($('#v3d', root), {onPick});
+      viewer = mod.createViewer($('#v3d', root), {onPick, onEdit});
+      if (viewer) viewer.setEditable(canEdit);
+      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected};   // test hook (like live.js __nmDebug)
     } catch (e) { viewer = null; }
   }
   if (!viewer) { fallback = true; $('#v3d', root).innerHTML = `<canvas id="c2d" style="width:100%;height:100%;cursor:crosshair"></canvas>`;
@@ -73,7 +75,14 @@ function render() {
           `<button data-layer="${k}" aria-pressed="${layers[k]}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
         <div class="seg" role="group" aria-label="View"><button id="vPersp" aria-pressed="true">3D</button><button id="vTop" aria-pressed="false">Top</button>
           <button id="vCut" aria-pressed="true" title="Hide walls between you and the room">Cutaway</button><button id="vReset">Reset</button></div></div>
-      <div id="v3d" style="height:520px;position:relative;background:#14171a" tabindex="0" aria-label="3D office view. Drag to orbit, right-drag to pan, wheel to zoom."></div>
+      ${canEdit ? `<div id="edbar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--line, #2a2d31)">
+        <span class="faint" style="font-size:12px">Edit furniture:</span>
+        <div class="seg" role="group" aria-label="Transform"><button data-gz="translate" aria-pressed="true" title="Move (M)">Move</button>
+          <button data-gz="rotate" aria-pressed="false" title="Rotate (R)">Rotate</button><button data-gz="scale" aria-pressed="false" title="Resize (S)">Resize</button></div>
+        <button class="btn sm" id="edDup" title="Duplicate (D)">Duplicate</button><button class="btn sm ghost" id="edDel" title="Delete (Del)">${icon('trash', 'sm')}Delete</button>
+        <button class="btn sm ghost" id="edUndo" title="Undo (Ctrl+Z)">Undo</button><div style="flex:1"></div>
+        <span id="edState" class="faint" style="font-size:12px"></span><button class="btn sm primary" id="edSave">${icon('save', 'sm')}Save layout</button></div>` : ''}
+      <div id="v3d" style="height:520px;position:relative;background:#14171a" tabindex="0" aria-label="3D office view. Drag to orbit, right-drag to pan, wheel to zoom. Click furniture to select; M move, R rotate, S resize, D duplicate, Delete, arrows nudge, Q/E turn, Esc deselect."></div>
       <div class="faint" id="vmsg" style="font-size:12px;padding:6px 12px"></div>
     </div>
     <div class="panel" style="min-width:0"><div class="panel-h"><div class="seg" role="tablist">
@@ -87,7 +96,13 @@ function render() {
   $('#vCut', root).addEventListener('click', e => { const on = e.currentTarget.getAttribute('aria-pressed') !== 'true';
     e.currentTarget.setAttribute('aria-pressed', on); if (viewer) viewer.setCutaway(on); });
   $('#vReset', root).addEventListener('click', () => viewer && viewer.resetView());
-  paintSide();
+  if (canEdit) {
+    $$('[data-gz]', root).forEach(b => b.addEventListener('click', () => setGizmo(b.dataset.gz)));
+    $('#edDup', root).addEventListener('click', duplicateSel); $('#edDel', root).addEventListener('click', deleteSel);
+    $('#edUndo', root).addEventListener('click', undo); $('#edSave', root).addEventListener('click', saveLayout);
+    $('#v3d', root).addEventListener('keydown', onKey);
+  }
+  paintSide(); paintEdState();
 }
 
 function setView(top) {
@@ -176,6 +191,75 @@ function animate() {
   }
 }
 
+// ------------------------------------------------------------------ direct 3D editing of furniture
+const undoStack = [];
+let baseline = null;                         // layout JSON at the last committed change
+function snapshot() { return JSON.stringify(layout); }
+function beginChange() { if (baseline === null) baseline = snapshot(); }
+function endChange() { if (baseline !== null && baseline !== snapshot()) { undoStack.push(baseline); if (undoStack.length > 50) undoStack.shift(); dirtyLayout = true; } baseline = null; paintEdState(); }
+function selObj() { return selected && selected.kind === 'object' ? layout.find(x => x.id === selected.id) : null; }
+
+function onEdit(r) {                          // from the gizmo (live) and at drag end (final, with baked size)
+  const o = layout.find(x => x.id === r.id); if (!o) return;
+  beginChange();
+  Object.assign(o, {x: r.x, y: r.y, rot: r.rot}, r.w != null && r.final ? {w: r.w, d: r.d, h: r.h} : {});
+  if (r.final) { if (r.w != null && viewer) viewer.setLayout(layout); endChange(); }
+  if (tab === 'layout') refreshLayoutFields(o);
+}
+
+function refreshLayoutFields(o) {
+  for (const k of ['x', 'y', 'rot', 'w', 'd', 'h']) { const i = $(`[data-lo="${k}"]`, root); if (i && document.activeElement !== i) i.value = o[k]; }
+}
+
+function applyChange(fn) { beginChange(); fn(); if (viewer) viewer.setLayout(layout); endChange(); if (tab === 'layout') paintLayout(); }
+
+function setGizmo(m) {
+  if (!viewer) return;
+  viewer.setMode(m); $$('[data-gz]', root).forEach(b => b.setAttribute('aria-pressed', b.dataset.gz === m));
+}
+function duplicateSel() {
+  const o = selObj(); if (!o) { toast('Select an object first.', 'warn'); return; }
+  const n = {...o, id: o.type + Date.now().toString(36), x: +(o.x + 0.5).toFixed(2), y: +(o.y + 0.5).toFixed(2), measured: false};
+  applyChange(() => layout.push(n)); selected = {kind: 'object', id: n.id}; if (viewer) viewer.select(n.id); paintSide();
+}
+function deleteSel() {
+  const o = selObj(); if (!o) { toast('Select an object first.', 'warn'); return; }
+  applyChange(() => { layout = layout.filter(x => x !== o); }); selected = null; if (viewer) viewer.deselect(); paintSide();
+}
+function undo() {
+  const prev = undoStack.pop(); if (!prev) { toast('Nothing to undo.'); return; }
+  layout = JSON.parse(prev); dirtyLayout = true; if (viewer) viewer.setLayout(layout); paintEdState(); paintSide();
+}
+async function saveLayout() {
+  try { const r = await api('/api/scene', {method: 'PUT', body: {objects: layout, revision: layoutRev, provenance: DEFAULT_LAYOUT_PROVENANCE}});
+    layoutRev = r.revision; dirtyLayout = false; undoStack.length = 0; toast('Layout saved.', 'ok'); paintEdState(); if (tab === 'layout') paintLayout();
+  } catch (e) { toast(`Not saved: ${e.message}`, 'err', 7000); }
+}
+function paintEdState() {
+  const el = $('#edState', root); if (!el) return;
+  const o = selObj();
+  el.textContent = `${o ? `${o.label || o.type} selected · ` : 'Click furniture to select · '}${dirtyLayout ? 'unsaved changes' : `saved (rev ${layoutRev})`}`;
+  el.style.color = dirtyLayout ? 'var(--warn)' : '';
+}
+function onKey(e) {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const k = e.key.toLowerCase(), o = selObj();
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); undo(); return; }
+  if (k === 'm') setGizmo('translate'); else if (k === 'r') setGizmo('rotate'); else if (k === 's') setGizmo('scale');
+  else if (k === 'escape') { selected = null; if (viewer) viewer.deselect(); paintSide(); paintEdState(); }
+  else if (!o) return;
+  else if (k === 'delete' || k === 'backspace') deleteSel();
+  else if (k === 'd') duplicateSel();
+  else if (k === 'q' || k === 'e') applyChange(() => { o.rot = ((o.rot || 0) + (k === 'q' ? 15 : -15) + 360) % 360; });
+  else if (k.startsWith('arrow')) {
+    e.preventDefault(); const st = e.shiftKey ? 0.5 : 0.05;
+    applyChange(() => { if (k === 'arrowleft') o.x -= st; if (k === 'arrowright') o.x += st; if (k === 'arrowup') o.y += st; if (k === 'arrowdown') o.y -= st;
+      o.x = +o.x.toFixed(3); o.y = +o.y.toFixed(3); });
+  }
+  else return;
+  e.preventDefault();
+}
+
 // ------------------------------------------------------------------ picking + drawing
 function onPick({hit, point}) {
   const u = hit.userData;
@@ -197,6 +281,8 @@ function onPick({hit, point}) {
   }
   selected = u.kind === 'person' ? {kind: 'person', key: hit.userData.key} : u.kind === 'object' ? {kind: 'object', id: u.obj.id}
     : u.kind === 'zone' ? {kind: 'zone', id: u.zone.id} : null;
+  if (viewer) { if (selected && selected.kind === 'object') viewer.select(selected.id); else viewer.deselect(); }
+  $('#v3d', root).focus({preventScroll: true}); paintEdState();
   tab = selected && selected.kind === 'object' ? 'layout' : selected && selected.kind === 'zone' ? 'zones' : 'status';
   $$('[data-tab]', root).forEach(x => x.setAttribute('aria-pressed', x.dataset.tab === tab));
   paintSide();
@@ -354,7 +440,7 @@ function paintLayout() {
       <div style="display:flex;gap:8px;margin-top:10px"><button class="btn ghost" id="lreset">Reset to approximate default</button><div style="flex:1"></div>
       <button class="btn primary" id="lsave">${icon('save', 'sm')}Save layout</button></div>` : ''}
     <div class="faint" style="font-size:12px;margin-top:8px">${layout.filter(x => x.measured).length} measured / ${layout.length} objects · revision ${layoutRev}</div>`;
-  if (o) $$('[data-lo]', el).forEach(i => i.addEventListener('change', () => { o[i.dataset.lo] = i.type === 'checkbox' ? i.checked : Number(i.value); dirtyLayout = true; viewer && viewer.setLayout(layout); }));
+  if (o) $$('[data-lo]', el).forEach(i => i.addEventListener('change', () => applyChange(() => { o[i.dataset.lo] = i.type === 'checkbox' ? i.checked : Number(i.value); })));
   if (!canEdit) return;
   if (o) { $('#lmove', el).addEventListener('click', () => { layoutMove = o.id; setView(true); toast('Click the new position on the floor.'); });
     $('#ldel', el).addEventListener('click', () => { layout = layout.filter(x => x !== o); selected = null; dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); }); }
@@ -362,11 +448,7 @@ function paintLayout() {
     const n = {id: t + Date.now().toString(36), type: t, label: t, x: zs.room.width_m / 2, y: zs.room.depth_m / 2, w: 1, d: 0.6, h: 1, rot: 0, measured: false};
     layout.push(n); selected = {kind: 'object', id: n.id}; dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); });
   $('#lreset', el).addEventListener('click', () => { layout = DEFAULT_LAYOUT.map(x => ({...x})); dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); });
-  $('#lsave', el).addEventListener('click', async () => {
-    try { const r = await api('/api/scene', {method: 'PUT', body: {objects: layout, revision: layoutRev, provenance: DEFAULT_LAYOUT_PROVENANCE}});
-      layoutRev = r.revision; dirtyLayout = false; toast('Layout saved.', 'ok'); rebuild(); paintLayout();
-    } catch (e) { toast(`Not saved: ${e.message}`, 'err', 7000); }
-  });
+  $('#lsave', el).addEventListener('click', saveLayout);
 }
 
 // ------------------------------------------------------------------ side-by-side cameras (admin: fresh stills)
