@@ -1,0 +1,19 @@
+[Unit]
+Description=PhoneWatch VLM judge - moondream2 2024-08-26 + PhoneWatch LoRA (transformers)
+After=network-online.target
+RequiresMountsFor=/media/egox/42
+Conflicts=vlm-service.service
+
+[Service]
+Type=simple
+WorkingDirectory=/media/egox/42/VLM_LORA
+Environment=HF_HOME=/media/egox/42/VLM_LORA/hf_home
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+ExecStart=/media/egox/42/VLM_LORA/.venv/bin/python /media/egox/42/VLM_LORA/vlm_service_lora.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
