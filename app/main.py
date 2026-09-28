@@ -1092,7 +1092,8 @@ class App:
         stall = self.cfg.get("watchdog", {}).get("stall_s", 20)
         cams = {c.name: (c.state(now, stall) == "healthy" and self.spatial.calibration_status(c.name)["monitoring"])
                 for c in self.cams if cameras is None or c.name in cameras}
-        return {"enabled": self.zones.enabled, "zones": self.zones.status(cams),
+        fresh = {c.name: c.state(now, stall) == "healthy" for c in self.cams if cameras is None or c.name in cameras}
+        return {"enabled": self.zones.enabled, "zones": self.zones.status(cams, fresh),
                 "cameras": {c: self.spatial.calibration_status(c) | {"fresh_and_calibrated": ok} for c, ok in cams.items()},
                 "engine": dict(self.zones.stats), "worker": self.zone_worker.health() if self.zone_worker else None,
                 "spatial": dict(self.spatial.stats), "notifications": {

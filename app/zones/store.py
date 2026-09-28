@@ -110,7 +110,7 @@ class ZoneStore:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,'open','pending')",
                 (e["event_key"], e["zone_id"], e["zone"], e["camera"], e["track_id"], e["session"], e["epoch"], e["gen"],
                  e.get("global_uid"), e["qualified_at"], e["first_inside_at"], e["qualified_at"], e["last_supported_at"],
-                 e["dwell_s"], e["floor"][0], e["floor"][1], e["zone_version"], e["calibration"],
+                 e["dwell_s"], *(e["floor"] or (None, None))[:2], e["zone_version"], e["calibration"],
                  json.dumps(e["zone_polygon"]), e["position_source"], e["sigma_m"], e["evidence_ts"]))
             self.db.commit()
             return cur.lastrowid

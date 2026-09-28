@@ -23,7 +23,7 @@ LIMITS = {"confirm_s": (0.0, 30.0), "exit_s": (0.2, 30.0), "max_gap_s": (0.1, 2.
 class Zone:
     id: str
     name: str
-    polygon: list                          # world metres, simple polygon
+    polygon: list                          # world metres (space=world) or normalised 0..1 image coords (space=image)
     enabled: bool = True
     cameras: list = field(default_factory=list)   # [] = every camera with a validated calibration
     confirm_s: float = 2.0                 # DWELL TEST setting for the office trial - not a factory hazard threshold
@@ -34,6 +34,7 @@ class Zone:
     max_sigma_m: float = 0.4               # observations less certain than this are never authoritative evidence
     notify: str = "dashboard"              # dashboard | telegram (telegram needs explicit approval + global switch)
     allow_outside_room: bool = False
+    space: str = "world"                   # world | image (one camera's picture; needs no calibration)
     version: int = 1
     updated_at: float = 0.0
     updated_by: str = ""
@@ -90,7 +91,7 @@ def migrate(d: dict) -> dict:
     d = dict(d or {})
     return {"room": {"width_m": d.get("width_m", 12.0), "depth_m": d.get("depth_m", 8.0), "height_m": d.get("height_m", 3.0),
                      "measured": False},
-            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras") if k in z} for z in d.get("zones") or []],
+            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras", "space") if k in z} for z in d.get("zones") or []],
             "version": d.get("version", 0)}
 
 
@@ -118,12 +119,21 @@ def validate(d: dict, cameras: list, prev: ZoneSet | None = None, who: str = "")
             raise ValueError(f"{z.name}: polygon needs 3..32 points")
         if not np.isfinite(pts).all():
             raise ValueError(f"{z.name}: coordinates must be finite")
-        poly = pts.round(3).tolist()
+        poly = pts.round(4).tolist()
         if not simple_polygon(poly):
             raise ValueError(f"{z.name}: edges must not cross (self-intersecting polygon)")
-        if polygon_area(poly) < 0.04:
+        if z.space not in ("world", "image"):
+            raise ValueError(f"{z.name}: space must be world or image")
+        if z.space == "image":
+            if not all(0 <= x <= 1 and 0 <= y <= 1 for x, y in poly):
+                raise ValueError(f"{z.name}: image-zone points must be normalised 0..1")
+            if len(z.cameras or []) != 1:
+                raise ValueError(f"{z.name}: an image zone belongs to exactly one camera")
+            if polygon_area(poly) < 0.0005:
+                raise ValueError(f"{z.name}: image zone too small")
+        elif polygon_area(poly) < 0.04:
             raise ValueError(f"{z.name}: area must be at least 0.04 m2")
-        if not z.allow_outside_room and not all(-1e-6 <= x <= room.width_m + 1e-6 and -1e-6 <= y <= room.depth_m + 1e-6
+        if z.space == "world" and not z.allow_outside_room and not all(-1e-6 <= x <= room.width_m + 1e-6 and -1e-6 <= y <= room.depth_m + 1e-6
                                                 for x, y in poly):
             raise ValueError(f"{z.name}: outside the room ({room.width_m} x {room.depth_m} m)")
         z.polygon = poly
@@ -139,7 +149,7 @@ def validate(d: dict, cameras: list, prev: ZoneSet | None = None, who: str = "")
             raise ValueError(f"{z.name}: notify must be one of {NOTIFY}")
         old = prev_by.get(z.id)
         rule = lambda x: (x.polygon, x.enabled, x.cameras, x.confirm_s, x.exit_s, x.max_gap_s, x.min_obs,  # noqa: E731
-                          x.margin_m, x.max_sigma_m, x.notify)
+                          x.margin_m, x.max_sigma_m, x.notify, x.space)
         if old is None:
             z.version, z.updated_at, z.updated_by = 1, time.time(), who[:80]
         elif rule(old) != rule(z) or old.name != z.name:

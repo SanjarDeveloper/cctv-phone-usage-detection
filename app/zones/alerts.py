@@ -23,12 +23,13 @@ log = logging.getLogger("phonewatch.zones")
 TZ = ZoneInfo("Asia/Tashkent")
 
 
-def snapshot(rgba_half, Hinv, polygon, box) -> bytes | None:
+def snapshot(rgba_half, Hinv, polygon, box, space="world") -> bytes | None:
     import cv2
     img = cv2.cvtColor(rgba_half, cv2.COLOR_RGBA2BGR)
-    if Hinv is not None and polygon:
+    if polygon and (Hinv is not None or space == "image"):
         from app.reid.geometry import project
-        poly = (project(np.asarray(Hinv), polygon) / 2).astype(np.int32)
+        poly = ((np.asarray(polygon, float) * [img.shape[1], img.shape[0]]) if space == "image"
+                else project(np.asarray(Hinv), polygon) / 2).astype(np.int32)
         over = img.copy()
         cv2.fillPoly(over, [poly], (0, 0, 255))
         img = cv2.addWeighted(over, 0.25, img, 0.75, 0)
@@ -102,7 +103,7 @@ class ZoneWorker:
         path = None
         if rgba_half is not None:
             try:
-                jpg = snapshot(rgba_half, e.get("Hinv"), e["zone_polygon"], e["box"])
+                jpg = snapshot(rgba_half, e.get("Hinv"), e["zone_polygon"], e["box"], e.get("space", "world"))
                 if jpg:
                     d = Path(self.store.image_dir)
                     d.mkdir(parents=True, exist_ok=True)
@@ -136,6 +137,7 @@ def event_from_visit(v, zone, cal, session_info: dict) -> dict:
             "zone_polygon": zone.polygon, "notify": zone.notify, "camera": o.camera, "session": o.session,
             "epoch": o.epoch, "track_id": o.tracker_id, "gen": o.gen, "global_uid": v.uid,
             "first_inside_at": v.first_in_wall, "qualified_at": v.qualified_wall, "last_supported_at": o.wall,
-            "dwell_s": round(v.credit, 2), "floor": o.world, "calibration": o.calibration,
-            "Hinv": None if cal is None else cal.Hinv, "position_source": o.source, "sigma_m": o.sigma_m,
+            "dwell_s": round(v.credit, 2), "floor": o.world if zone.space == "world" else None, "image_point": o.foot,
+            "space": zone.space, "calibration": o.calibration if zone.space == "world" else "image_zone",
+            "Hinv": None if cal is None or zone.space == "image" else cal.Hinv, "position_source": o.source, "sigma_m": o.sigma_m,
             "evidence_ts": o.wall, "box": o.box, **session_info}

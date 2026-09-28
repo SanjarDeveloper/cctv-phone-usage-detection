@@ -465,8 +465,18 @@ function renderOverlays() {
     // danger zones (floor polygons projected into this camera through its alignment)
     const cc = layers.danger && zoneTwin && zoneTwin.cal[c.name];
     const al = cc && ((cc.validated && cc.validated.Hinv && cc.validated) || (cc.approximate && cc.approximate.Hinv && cc.approximate));
+    if (layers.danger && zoneTwin) for (const z of zoneTwin.zones) {        // camera-image zones: drawn straight on the picture
+      if (!z.enabled || z.space !== 'image' || !(z.cameras || []).includes(c.name)) continue;
+      const mon = (zoneTwin.status[z.id] || {}).coverage === 'monitoring';
+      const pts = z.polygon.map(([x, y]) => [ox + x * vw * s, oy + y * vh * s]);
+      g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
+      g.fillStyle = mon ? 'rgba(255,77,79,.14)' : 'rgba(160,160,160,.12)'; g.fill();
+      g.strokeStyle = mon ? 'rgba(255,77,79,.9)' : 'rgba(180,180,180,.9)'; g.lineWidth = 2; g.stroke();
+      label(g, `${z.name}${mon ? '' : ' · camera not healthy - not monitoring'}`, pts[0][0], pts[0][1],
+            mon ? 'rgba(255,77,79,.9)' : 'rgba(90,90,90,.9)', '#fff', box.width);
+    }
     if (al) for (const z of zoneTwin.zones) {
-      if (!z.enabled) continue;
+      if (!z.enabled || z.space === 'image') continue;
       const mon = (zoneTwin.status[z.id] || {}).coverage === 'monitoring';
       const pts = z.polygon.map(p => projectInv(al.Hinv, p)).map(([x, y]) => [ox + x / 2304 * vw * s, oy + y / 1296 * vh * s]);
       g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();

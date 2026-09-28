@@ -108,6 +108,8 @@ class Observation:
     global_uid: str | None = None     # only a CONFIRMED / reviewed identity
     identity_rev: int | None = None
     box: tuple = ()
+    foot: tuple | None = None         # ground point in NORMALISED image coords (0..1) - for camera-image zones
+    foot_sigma: float = 0.0           # its uncertainty, normalised by frame width
 
     @property
     def key(self):

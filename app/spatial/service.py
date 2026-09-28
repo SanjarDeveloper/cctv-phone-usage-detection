@@ -90,7 +90,8 @@ class SpatialService:
             lab = (labels or {}).get(tid) or {}
             uid = lab.get("uid") if lab.get("state") in ("confirmed", "manually_corrected") else None
             o = Observation(camera, session, epoch, tid, gen, frame_num, t, wall, bool(det), ge.source,
-                            world, sig, calib, auth, reasons, ge.visibility, ge.posture_hint, uid, None, tuple(box))
+                            world, sig, calib, auth, reasons, ge.visibility, ge.posture_hint, uid, None, tuple(box),
+                            None if ge.px is None else (ge.px[0] / self.W, ge.px[1] / self.H), ge.sigma_px / self.W)
             self.stats["observations"] += 1
             self.stats["authoritative" if auth else ("unknown" if world is None else "estimated")] += 1
             if auth:

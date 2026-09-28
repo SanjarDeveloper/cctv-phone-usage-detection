@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 from app.spatial.calibration import signed_distance
 
+IMAGE_MARGIN = 0.01         # image-zone exit hysteresis, fraction of frame width
 UNKNOWN_GRACE_S = 0.5      # candidate survives an unknown stretch up to max_gap_s + this; longer restarts it
 STATES = ("outside", "candidate_inside", "inside", "candidate_exit", "unknown", "interrupted", "disabled")
 
@@ -135,8 +136,9 @@ class ZoneEngine:
                     self._expire(k, v, obs.t, obs.wall)
                     v = self.visits.get(k)
                 ev = self._evidence(obs, z)
+                pt = obs.foot if z.space == "image" else obs.world
                 if ev is None:
-                    if obs.world is not None and z.contains(obs.world):
+                    if pt is not None and z.contains(pt):
                         self.possible[k] = {"zone": z.id, "cam": obs.camera, "tid": obs.tracker_id,
                                             "t": obs.wall, "src": obs.source}
                         self.stats["possible_estimated"] += 1
@@ -161,6 +163,11 @@ class ZoneEngine:
         return out
 
     def _evidence(self, obs, z):
+        if z.space == "image":            # camera-image zone: standing foot contact + a fresh detector box
+            if obs.foot is None or obs.source != "ground_contact" or not obs.detection_backed:
+                return None
+            d = signed_distance(obs.foot, z.polygon)
+            return "in" if d + obs.foot_sigma < 0 else ("out" if d - obs.foot_sigma > IMAGE_MARGIN else None)
         if not obs.authoritative or obs.world is None or obs.sigma_m is None or obs.sigma_m > z.max_sigma_m:
             return None
         d = signed_distance(obs.world, z.polygon)
@@ -233,18 +240,19 @@ class ZoneEngine:
             out, self.ended = self.ended, []
             return out
 
-    def status(self, cameras_ok: dict) -> list:
-        """Per zone: coverage + occupancy (observations, not people)."""
+    def status(self, cameras_ok: dict, cameras_fresh: dict | None = None) -> list:
+        """Per zone: coverage + occupancy (observations, not people). Image zones need only a fresh camera."""
         with self.lock:
             out = []
             for z in self.zs.zones:
-                cams = [c for c in (z.cameras or cameras_ok.keys())]
-                covered = [c for c in cams if cameras_ok.get(c)]
+                ok = (cameras_fresh if cameras_fresh is not None else cameras_ok) if z.space == "image" else cameras_ok
+                cams = [c for c in (z.cameras or ok.keys())]
+                covered = [c for c in cams if ok.get(c)]
                 inside = [v for v in self.visits.values() if v.zone_id == z.id and v.state in ("inside", "candidate_exit")]
                 cand = [v for v in self.visits.values() if v.zone_id == z.id and v.state == "candidate_inside"]
                 poss = [p for p in self.possible.values() if p["zone"] == z.id]
                 uids = {v.uid for v in inside if v.uid}
-                out.append({"id": z.id, "name": z.name, "version": z.version, "enabled": z.enabled,
+                out.append({"id": z.id, "name": z.name, "version": z.version, "enabled": z.enabled, "space": z.space,
                             "coverage": ("disabled" if not z.enabled or not self.enabled else
                                          "monitoring" if covered else "uncalibrated"),
                             "covered_by": covered, "inside_observations": len(inside),

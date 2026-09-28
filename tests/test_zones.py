@@ -394,3 +394,65 @@ def test_repeated_short_bursts_separated_by_unobservable_gaps_restart_the_candid
     for _ in range(6):                           # 0.5 s inside, then 1.5 s with NO usable observation
         walk(r, 7, lambda _: (3, 3), t, 0.5); t += 2.0
     assert r.qual == []
+
+
+# ---------------------------------------------------------------- camera-image zones (no calibration needed)
+IMG_POLY = [[0.0625, 0.1111], [0.375, 0.1111], [0.375, 0.4444], [0.3125, 0.4444], [0.3125, 0.5556], [0.25, 0.5556],
+            [0.25, 0.6667], [0.0, 0.6667], [0.0, 0.2222], [0.0625, 0.2222]]
+
+
+def img_rig(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    st = CalibrationStore(str(tmp_path / "db.sqlite"), str(tmp_path / "calib"))      # NO calibration at all
+    sp = SpatialService(st, W, H)
+    zs = validate({"room": {"width_m": 12, "depth_m": 8},
+                   "zones": [{"id": "img", "name": "Image zone", "polygon": IMG_POLY, "space": "image", "cameras": ["office1"]}]}, CAMS)
+    return sp, ZoneEngine(zs)
+
+
+def img_step(sp, eng, t, foot, cam="office1", sitting=False):
+    k = standing_kps(foot)
+    if sitting:
+        k[13:15, 1] = k[11:13, 1]                    # thighs horizontal -> not standing geometry
+    box = (foot[0] - 40, foot[1] - 420, foot[0] + 40, foot[1] + 3)
+    q = []
+    for o in sp.frame(cam, "s1", 0, int(t * 10), t, 1_790_000_000 + t, [(1, 1, box, k, True)], True):
+        q += eng.observe(o, t)
+    return q
+
+
+def test_image_zone_qualifies_without_calibration_and_exits(tmp_path):
+    sp, eng = img_rig(tmp_path)
+    inside = (0.15 * W, 0.5 * H)
+    q = []
+    for i in range(25):
+        q += img_step(sp, eng, i / 10, inside)
+    assert len(q) == 1 and q[0].state == "inside"
+    e = event_from_visit(q[0], eng.zs.zones[0], None, {})
+    assert e["floor"] is None and e["image_point"] and e["space"] == "image" and e["Hinv"] is None
+    for i in range(25, 50):
+        img_step(sp, eng, i / 10, (0.6 * W, 0.8 * H))
+    assert not eng.visits                                       # left (never emitted -> no ended event needed)
+    assert eng.status({"office1": False}, {"office1": True})[0]["coverage"] == "monitoring"
+    assert eng.status({"office1": False}, {"office1": False})[0]["coverage"] == "uncalibrated"
+
+
+def test_image_zone_other_camera_and_non_standing_are_not_evidence(tmp_path):
+    sp, eng = img_rig(tmp_path)
+    inside = (0.15 * W, 0.5 * H)
+    q = []
+    for i in range(30):
+        q += img_step(sp, eng, i / 10, inside, cam="office2")
+    assert q == []
+    sp2, eng2 = img_rig(tmp_path / "b")
+    for i in range(30):
+        q += img_step(sp2, eng2, i / 10, inside, sitting=True)
+    assert q == [] and eng2.possible                            # display-only "possible entry"
+
+
+def test_image_zone_validation():
+    base = {"id": "i", "name": "I", "polygon": IMG_POLY, "space": "image"}
+    with pytest.raises(ValueError, match="exactly one camera"):
+        validate({"zones": [base]}, CAMS)
+    with pytest.raises(ValueError, match="normalised"):
+        validate({"zones": [{**base, "cameras": ["office1"], "polygon": [[0, 0], [2, 0], [2, 2]]}]}, CAMS)

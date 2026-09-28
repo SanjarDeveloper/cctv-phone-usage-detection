@@ -39,7 +39,7 @@ export async function mount(el) {
       : '2D floor plan (the 3D view is switched off in Settings).'; }
   rebuild();
   unsub.push(live.on(onMsg));
-  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(zs.zones, statusById()); }).catch(() => {}); }, 10000),
+  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(worldZones(), statusById()); }).catch(() => {}); }, 10000),
               setInterval(prunePeople, 500));
   if (viewer) viewer.onFrame(animate); else timers.push(setInterval(draw2d, 200));
 }
@@ -112,7 +112,7 @@ function setView(top) {
 
 function rebuild() {
   if (!viewer) { draw2d(); return; }
-  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(zs.zones, statusById()); applyLayers();
+  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(worldZones(), statusById()); applyLayers();
   $('#vmsg', root).textContent = `Layout revision ${layoutRev} · ${layout.filter(o => !o.measured).length} of ${layout.length} objects approximate · ` +
     `camera frustums not drawn (no camera intrinsics/extrinsics)`;
 }
@@ -190,6 +190,8 @@ function animate() {
     }
   }
 }
+
+const worldZones = () => zs.zones.filter(z => (z.space || 'world') === 'world');   // image zones live on one camera's picture
 
 // ------------------------------------------------------------------ direct 3D editing of furniture
 const undoStack = [];
@@ -272,7 +274,7 @@ function onPick({hit, point}) {
     zs.zones.push({id: 'z' + Date.now().toString(36), name: `Zone ${zs.zones.length + 1}`, enabled: true, cameras: [],
       polygon: [[lx, ly], [hx, ly], [hx, hy], [lx, hy]].map(p => p.map(v => +v.toFixed(2))), confirm_s: 2.0, exit_s: 1.5,
       max_gap_s: 0.6, min_obs: 3, margin_m: 0.15, max_sigma_m: 0.4, notify: 'dashboard'});
-    dirtyZones = true; if (viewer) viewer.setZones(zs.zones, statusById()); tab = 'zones'; paintSide(); return;
+    dirtyZones = true; if (viewer) viewer.setZones(worldZones(), statusById()); tab = 'zones'; paintSide(); return;
   }
   if (layoutMove && canEdit && u.kind === 'floor') {
     const o = layout.find(x => x.id === layoutMove); layoutMove = null;
@@ -312,7 +314,7 @@ function paintStatus() {
       <div class="faint" style="font-size:12px">${s.validated ? `validated v${s.validated.version}: ${esc(s.validated.status)}, validation error ${s.validated.val_error_m} m` : 'no validated calibration'}${s.approximate ? ` · preview v${s.approximate.version}` : ''}</div></div></div>`).join('')}
     <h3 style="margin:12px 0 6px">Zones</h3>
     ${(h.zones || []).map(z => `<div class="now-row"><div style="min-width:0"><b>${esc(z.name)}</b> v${z.version} ·
-      ${z.coverage === 'monitoring' ? `monitoring via ${esc(z.covered_by.join(', '))}` : z.coverage === 'disabled' ? 'off' : 'Uncalibrated - not monitoring this world-space zone'}
+      ${z.coverage === 'monitoring' ? `monitoring via ${esc(z.covered_by.join(', '))}` : z.coverage === 'disabled' ? 'off' : z.space === 'image' ? 'camera not healthy - not monitoring' : 'Uncalibrated - not monitoring this world-space zone'}${z.space === 'image' ? ' · camera-image zone' : ''}
       <div class="faint" style="font-size:12px">${z.inside_observations} inside (observations, not a head count) · ${z.candidates} possible entr${z.candidates === 1 ? 'y' : 'ies'}
       ${z.possible_estimated ? ` · ${z.possible_estimated} estimated position(s) inside (display only)` : ''}</div></div></div>`).join('') || '<div class="faint">No zones.</div>'}
     <div class="faint" style="font-size:12px;margin-top:10px">Worker queue ${h.worker ? `${h.worker.queue}/${h.worker.queue_max}, overflow ${h.worker.overflow}, persist failures ${h.worker.persist_failed}` : 'n/a'}
@@ -326,7 +328,7 @@ function zoneRow(z, i) {
     <div style="display:flex;gap:6px;align-items:center"><input class="input sm" data-zf="${i}|name" value="${esc(z.name)}" maxlength="60" style="flex:1" ${canEdit ? '' : 'disabled'}>
       <label class="switch" title="Enabled"><input type="checkbox" data-zf="${i}|enabled" ${z.enabled ? 'checked' : ''} ${canEdit ? '' : 'disabled'}><span></span></label>
       ${canEdit ? `<button class="btn sm ghost" data-zdel="${i}" title="Delete">${icon('trash', 'sm')}</button>` : ''}</div>
-    <div class="faint" style="font-size:12px;margin:4px 0">v${z.version || 1} · ${z.polygon.map(p => `(${p[0]}, ${p[1]})`).join(' ')} m · rule: floor-position occupancy</div>
+    <div class="faint" style="font-size:12px;margin:4px 0">v${z.version || 1} · ${z.space === 'image' ? `camera-image zone on ${esc((z.cameras || []).join(', '))} (${z.polygon.length} points on the picture; not shown in 3D) · rule: standing foot point inside the area` : `${z.polygon.map(p => `(${p[0]}, ${p[1]})`).join(' ')} m · rule: floor-position occupancy`}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
       ${f('confirm_s', 'Confirm after (s) - dwell TEST value', 0.1, 0, 30)}${f('exit_s', 'Exit after outside (s)', 0.1, 0.2, 30)}
       ${f('margin_m', 'Boundary hysteresis (m)', 0.05, 0, 2)}${f('max_sigma_m', 'Max position uncertainty (m)', 0.05, 0.05, 3)}
@@ -356,9 +358,9 @@ function paintZones() {
   $$('[data-zf]', el).forEach(i => i.addEventListener('change', () => {
     const [idx, k] = i.dataset.zf.split('|'); const z = zs.zones[+idx];
     z[k] = i.type === 'checkbox' ? i.checked : k === 'cameras' ? (i.value ? [i.value] : []) : ['name', 'notify'].includes(k) ? i.value : Number(i.value);
-    dirtyZones = true; if (viewer) viewer.setZones(zs.zones, statusById());
+    dirtyZones = true; if (viewer) viewer.setZones(worldZones(), statusById());
   }));
-  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones(zs.zones, statusById()); paintZones(); }));
+  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones(worldZones(), statusById()); paintZones(); }));
   if (!canEdit) return;
   $('#zdraw', el).addEventListener('click', () => { drawing = {}; setView(true); toast('Click the first corner on the floor.'); });
   for (const [id, k] of [['#rw', 'width_m'], ['#rd', 'depth_m'], ['#rh', 'height_m']]) $(id, el).addEventListener('change', e => { zs.room[k] = Number(e.target.value); dirtyZones = true; viewer && viewer.setRoom(zs.room); });
@@ -463,7 +465,7 @@ function paintCameras() {
         const cal = ((data.calibration || {})[cam] || {});
         const use = cal.validated && cal.validated.Hinv ? cal.validated : cal.approximate && cal.approximate.Hinv ? cal.approximate : null;
         const sx = s.source_size[0] / s.processed_size[0], sy = s.source_size[1] / s.processed_size[1];
-        const zp = use ? zs.zones.filter(z => z.enabled).map(z => z.polygon.map(([x, y]) => projectH(use.Hinv, x, y)).map(([u, v]) => `${u * sx},${v * sy}`).join(' ')) : [];
+        const zp = use ? worldZones().filter(z => z.enabled).map(z => z.polygon.map(([x, y]) => projectH(use.Hinv, x, y)).map(([u, v]) => `${u * sx},${v * sy}`).join(' ')) : [];
         out.push(`<div style="margin-bottom:8px"><b>${esc(cam)}</b> <span class="faint" style="font-size:12px">${fmtT(s.captured_at)} · ${use ? use.tier + ' zones overlay' : 'no calibration: zones cannot be drawn'}</span>
           <div style="position:relative"><img src="${s.url}" style="width:100%;display:block" alt="${esc(cam)}">
           <svg viewBox="0 0 ${s.source_size[0]} ${s.source_size[1]}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%">
@@ -500,6 +502,6 @@ function draw2d() {
   const P = (x, y) => [20 + x * s, r.height - 20 - y * s];
   g.fillStyle = '#c9a67a'; g.fillRect(...P(0, zs.room.depth_m), zs.room.width_m * s, zs.room.depth_m * s);
   for (const o of layout) { const [x, y] = P(o.x - o.w / 2, o.y + o.d / 2); g.fillStyle = '#2a2c30'; g.fillRect(x, y, o.w * s, o.d * s); }
-  for (const z of zs.zones) { g.beginPath(); z.polygon.forEach((p, i) => i ? g.lineTo(...P(...p)) : g.moveTo(...P(...p))); g.closePath(); g.fillStyle = 'rgba(255,77,79,.3)'; g.fill(); }
+  for (const z of worldZones()) { g.beginPath(); z.polygon.forEach((p, i) => i ? g.lineTo(...P(...p)) : g.moveTo(...P(...p))); g.closePath(); g.fillStyle = 'rgba(255,77,79,.3)'; g.fill(); }
   for (const e of people.values()) { const [x, y] = P(...e.target); g.fillStyle = e.data.auth ? '#fff' : '#9aa4b2'; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill(); }
 }
