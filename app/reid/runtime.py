@@ -162,6 +162,7 @@ class ReidRuntime:
 
     def _loop(self):
         last_sync = last_purge = 0.0
+        last_eval = time.time()
         while not self._stop.wait(0.5):
             now = time.time()
             try:
@@ -172,6 +173,11 @@ class ReidRuntime:
                 if self.store and now - last_sync > 10:
                     self.store.sync(self.engine)
                     last_sync = now
+                if self.evaluator is not None and now - last_eval > 600:
+                    last_eval = now                      # statistics only: no ids, no images, no embeddings
+                    log.info("identity.eval %s", json.dumps({**self.evaluator.report(), **{k: self.engine.stats[k]
+                             for k in ("possible", "appearance_links", "duplicates", "camera_resets")},
+                             "identities": len(self.engine.identities), "tracklets": len(self.engine.tracklets)}))
                 if now - last_purge > 3600:
                     self.engine.purge_before(local_day(now))
                     if self.store:
