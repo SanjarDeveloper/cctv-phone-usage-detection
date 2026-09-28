@@ -95,16 +95,73 @@ def posture_demo(core, data: Path):
     threading.Thread(target=run, daemon=True, name="posture-demo").start()
 
 
+def reid_demo():
+    """SYNTHETIC global-identity state (no camera, no person) for checking the dashboard + review page:
+    person A on BOTH cameras (confirmed: the demo turns appearance auto-confirm on), person B on office2 only
+    (provisional), person C re-entering office1 (possible match with an earlier track). Publishes the same `tracks`
+    messages the pipeline does, with the identity label inside each frame's own track list."""
+    import threading
+    import time as _t
+    import numpy as np
+    from app.reid.runtime import ReidRuntime
+    from app.reid.worker import CropJob
+    rt = ReidRuntime({"dashboard": True, "engine": {"appearance_auto_confirm": True, "app_confirm": 0.6}}, 2304, 1296)
+    W, H = 2304, 1296
+    rng = np.random.default_rng(1)
+    base = {k: rng.normal(size=512) for k in "ABC"}
+    emb = lambda k, n: base[k] + 0.3 * np.random.default_rng(n).normal(size=512)   # noqa: E731
+    t0 = _t.time() - 300
+    for i in range(80):                                     # C's earlier visit (closed long ago)
+        t = t0 + i / 10
+        k = rt.engine.observe("office1", "demo", 0, 40, 1, t, (300, 300, 420, 800), None, now_wall=t)
+        if i % 10 == 0:
+            rt.engine.add_embedding(k, emb("C", i), 0.8, "full", t)
+            rt.engine.step(t)
+    rt.engine.step(t0 + 30)
+    people = {"office1": [(7, "A", (500, 200, 700, 900)), (41, "C", (1500, 250, 1650, 850))],
+              "office2": [(3, "A", (900, 300, 1060, 900)), (5, "B", (1400, 350, 1560, 950))]}
+
+    def run():
+        n, i = 0, 0
+        while True:
+            now = _t.time()
+            for cam, lst in people.items():
+                labels, _ = rt.frame(cam, "demo", 0, now, now, [(tid, 1, box, None) for tid, _, box in lst])
+                if i % 10 == 0:
+                    for tid, who, _ in lst:
+                        key = next(k for k, tr in rt.engine.tracklets.items() if tr.camera == cam and k.endswith(f"|{tid}|1") and not tr.closed)
+                        n += 1
+                        if rt.engine.add_embedding(key, emb(who, 1000 + n), 0.8, "upper", now) and key not in rt.thumbs:
+                            img = np.zeros((256, 128, 4), np.uint8)
+                            img[..., "ABC".index(who)] = 170
+                            rt._keep_thumb(CropJob(key, cam, now, img, 0.9, "upper"))
+                server.hub.publish({"type": "tracks", "camera": cam, "fps": 10.0, "people": len(lst), "phones": 0,
+                                    "t": now, "frame_ts": None, "frame": i, "epoch": 0, "phone_boxes": [],
+                                    "tracks": [{"id": tid, "state": "idle", "ep": None, "credit": 0.0, "use": 0.0,
+                                                "box": [box[0] / W, box[1] / H, box[2] / W, box[3] / H],
+                                                "evidence": "none", "vlm": None, "vlm_age": None,
+                                                "person": labels.get(tid)} for tid, _, box in lst]})
+            if i % 5 == 0:
+                rt.engine.step(now)
+            i += 1
+            _t.sleep(0.1)
+    threading.Thread(target=run, daemon=True, name="reid-demo").start()
+    return rt
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8031)
     ap.add_argument("--as-of", choices=("fixture", "now"), default="fixture")
     ap.add_argument("--posture-demo", action="store_true",
                     help="EXPERIMENTAL sleep-posture UI demo: one SYNTHETIC person on office2 (keypoints, no video)")
+    ap.add_argument("--reid-demo", action="store_true", help="synthetic re-identification state for the review UI")
     a = ap.parse_args()
     data = Path(tempfile.gettempdir()) / "numenor_assistant_dev"
     data.mkdir(parents=True, exist_ok=True)
     server._core = Core(data)
+    if a.reid_demo:
+        server._core.reid = reid_demo()
     server._auth = Auth(str(data / "auth.db"))
     pw = {}
     for user, role, env in (("root", "superadmin", "DEV_ROOT_PW"), ("ops", "admin", "DEV_OPS_PW"),

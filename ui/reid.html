@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Identity review · Numenor</title>
+<style>
+  :root { --bg:#0f1115; --card:#171a21; --line:#272b35; --fg:#e7e9ee; --muted:#9aa1ad; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --acc:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; } main { padding:16px 20px; max-width:1200px; }
+  .scope { color:var(--warn); font-size:13px; } .muted { color:var(--muted); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; border:1px solid var(--line); font-size:12px; }
+  .state-possible { color:var(--warn); border-color:var(--warn); } .state-system { color:var(--acc); border-color:var(--acc); }
+  .state-human_confirmed { color:var(--ok); border-color:var(--ok); } .state-rejected, .state-split { color:var(--bad); border-color:var(--bad); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; margin:10px 0; display:flex; gap:14px; flex-wrap:wrap; align-items:flex-start; }
+  .pair { display:flex; gap:8px; } .pair figure { margin:0; text-align:center; font-size:12px; color:var(--muted); }
+  .pair img, .noimg { width:64px; height:128px; border-radius:4px; background:#000; object-fit:cover; display:block; }
+  .noimg { display:flex; align-items:center; justify-content:center; font-size:11px; }
+  .info { flex:1; min-width:260px; } .info code { color:var(--muted); font-size:12px; }
+  button { background:#21262d; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; margin-right:6px; }
+  button.ok { border-color:var(--ok); } button.bad { border-color:var(--bad); }
+  table { border-collapse:collapse; width:100%; font-size:13px; } td, th { border-bottom:1px solid var(--line); padding:4px 6px; text-align:left; }
+  #err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Identity review</h1>
+  <label>Day <input id="day" type="date"></label>
+  <span class="scope">Anonymous IDs (P-0001…) are valid for ONE local day only (Asia/Tashkent). No names, no face recognition.
+    Shadow mode: associations never change alerts, episodes or reports.</span>
+  <span id="health" class="muted"></span>
+</header>
+<main>
+  <p id="err"></p>
+  <h2>Possible matches <span class="muted">(identities kept separate until you confirm)</span></h2>
+  <div id="possible"></div>
+  <h2>Automatic associations</h2>
+  <div id="system"></div>
+  <h2>Audit</h2>
+  <table><thead><tr><th>Who</th><th>Action</th><th>Details</th></tr></thead><tbody id="audit"></tbody></table>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+let CSRF = '';
+const ready = fetch('/api/auth/me', {credentials: 'same-origin'}).then(r => {
+  if (r.status === 401) location.replace('/login');
+  return r.json();
+}).then(me => { CSRF = me.csrf || ''; });
+const api = async (url, opt = {}) => {
+  await ready;
+  const method = (opt.method || 'GET').toUpperCase();
+  const headers = {'Content-Type': 'application/json', ...(method !== 'GET' ? {'X-CSRF-Token': CSRF} : {})};
+  const r = await fetch(url, {...opt, credentials: 'same-origin', headers});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || r.statusText);
+  return j;
+};
+const el = (tag, attrs = {}, ...kids) => {       // text only: nothing from the server is parsed as HTML
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === 'text' ? n.textContent = v : k.startsWith('on') ? n[k] = v : n.setAttribute(k, v);
+  for (const k of kids) if (k != null) n.append(k);
+  return n;
+};
+const hm = t => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+const thumb = (tr, caption) => el('figure', {},
+  tr && tr.has_thumb ? el('img', {src: `/api/reid/thumb/${encodeURIComponent(tr.tid)}`, alt: ''}) : el('div', {class: 'noimg', text: 'no crop'}),
+  el('figcaption', {text: caption}));
+
+async function act(url) {
+  try { await api(url, {method: 'POST'}); load(); } catch (e) { $('#err').textContent = e.message; }
+}
+
+async function load() {
+  $('#err').textContent = '';
+  try {
+    const h = await api('/api/reid/health');
+    $('#health').textContent = h.enabled === false ? 'Re-identification is disabled.'
+      : `Embedder ${h.embedder} · backlog ${h.queue} · calibration ${Object.entries(h.calibration || {}).map(([c, v]) => c + ' ' + v.state).join(', ') || 'none'}`;
+    const day = $('#day').value;
+    const r = await api('/api/reid/review' + (day ? `?day=${day}` : ''));
+    if (!$('#day').value) $('#day').value = r.day;
+    const trk = Object.fromEntries(r.tracklets.map(t => [t.tid, t]));
+    const idents = Object.fromEntries(r.identities.map(i => [i.uid, i]));
+    const repr = uid => (idents[uid]?.tracklets || []).map(t => trk[t]).find(t => t && t.has_thumb) || trk[(idents[uid]?.tracklets || [])[0]];
+    const card = e => {
+      const t = trk[e.tracklet] || {}, other = repr(e.identity);
+      const comp = Object.entries(e.components || {}).map(([k, v]) => `${k}=${v}`).join('  ');
+      return el('div', {class: 'card'},
+        el('div', {class: 'pair'}, thumb(t, `${t.camera || '?'} · ${t.identity || '?'}`), thumb(other, `→ ${e.label} (${other ? other.camera : '?'})`)),
+        el('div', {class: 'info'},
+          el('div', {}, el('span', {class: `pill state-${e.state}`, text: e.state}), ' ', el('b', {text: `${t.identity || '?'} ↔ ${e.label}`}),
+             el('span', {class: 'muted', text: `  ${e.kind} · ${hm(e.t)} · seen ${t.first_t ? hm(t.first_t) + '–' + hm(t.last_t) : '?'}`})),
+          el('div', {class: 'muted', text: (e.reasons || []).join('; ')}),
+          el('code', {text: comp}),
+          el('div', {style: 'margin-top:8px'},
+            e.state === 'possible' ? el('button', {class: 'ok', text: 'Confirm same person', onclick: () => act(`/api/reid/edges/${e.id}/confirm`)}) : null,
+            ['possible', 'system'].includes(e.state) ? el('button', {class: 'bad', text: e.state === 'system' ? 'Reject (split)' : 'Reject',
+              onclick: () => act(`/api/reid/edges/${e.id}/reject`)}) : null)));
+    };
+    const live = r.edges.filter(e => !e.superseded);
+    $('#possible').replaceChildren(...live.filter(e => e.state === 'possible').map(card));
+    $('#system').replaceChildren(...live.filter(e => ['system', 'human_confirmed'].includes(e.state)).map(card));
+    if (!$('#possible').children.length) $('#possible').append(el('p', {class: 'muted', text: 'None.'}));
+    if (!$('#system').children.length) $('#system').append(el('p', {class: 'muted', text: 'None.'}));
+    const a = await api('/api/reid/audit');
+    $('#audit').replaceChildren(...a.audit.slice().reverse().map(x => el('tr', {},
+      el('td', {text: x.actor}), el('td', {text: x.action}), el('td', {text: JSON.stringify(Object.fromEntries(Object.entries(x).filter(([k]) => !['actor', 'action'].includes(k))))}))));
+  } catch (e) { $('#err').textContent = e.message; }
+}
+$('#day').onchange = load;
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>

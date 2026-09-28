@@ -189,6 +189,10 @@ export async function mount(el) {
           <span class="pill" title="Heuristic from body pose only: 10 s of supported evidence with short, bounded interruptions. It does not show that anyone is asleep and eye closure is not measured.">Experimental</span>
           <div class="spacer"></div><span class="faint" id="posture-health" style="font-size:12px"></span></div>
           <div id="posture-now"></div><div id="posture-events"></div></div>
+        <div class="panel" id="ident-panel" hidden><div class="panel-h"><h2>People today · Experimental</h2>
+          <span class="pill" title="Anonymous, same-day IDs from appearance. Not a real-world identity. A possible match is NOT treated as the same person.">Anonymous</span>
+          <div class="spacer"></div><span class="faint" id="ident-health" style="font-size:12px"></span></div>
+          <div id="ident-list"></div></div>
       </aside>
     </div>`;
   const grid = $('#grid', el);
@@ -227,8 +231,9 @@ export async function mount(el) {
   document.addEventListener('visibilitychange', onVisibility);
 
   unsub.push(live.on(onMsg), health.on(onHealth));
-  timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000), setInterval(loadPosture, 15000));
-  loadPosture();
+  timers.push(setInterval(renderOverlays, 100), setInterval(loadRecent, 15000), setInterval(loadPosture, 15000),
+              setInterval(loadIdentities, 5000));
+  loadPosture(); loadIdentities();
   document.addEventListener('keydown', onKey);
   loadRecent();
 }
@@ -453,6 +458,17 @@ function renderOverlays() {
       if (small && p.state === 'idle') label(g, String(p.id), X, Y, 'rgba(20,20,20,.85)', '#fff', box.width);
       else label(g, txt, X, Y, p.state === 'idle' ? 'rgba(20,20,20,.85)' : col,
                  p.state === 'candidate' ? '#1a1200' : '#fff', box.width);
+      if (p.person && p.person.pid && (p.person.epoch == null || d.epoch == null || p.person.epoch === d.epoch)) {
+        // same-day ANONYMOUS global id - separate from the local track id and from phone state. It travels in THIS
+        // frame's own track list (same timestamp, same tracker id + generation), so it expires with the frame.
+        // Only a confirmed/reviewed shared identity gets the shared colour; provisional and possible are grey.
+        const pp = p.person, hue = [...(pp.uid || '')].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 0);
+        const firm = pp.state === 'confirmed' || pp.state === 'manually_corrected';
+        const txt = pp.state === 'possible_match' ? `${pp.pid} · possible match ${(pp.possible || []).join('/')}`
+          : pp.state === 'provisional' ? `${pp.pid} · provisional` : pp.state === 'manually_corrected' ? `${pp.pid} · reviewed` : pp.pid;
+        label(g, small ? pp.pid + (firm ? '' : '?') : txt, X, Y + H + 12,
+              firm ? `hsla(${hue},70%,38%,.92)` : 'rgba(60,60,60,.85)', '#fff', box.width);
+      }
     }
     // EXPERIMENTAL possible sleeping posture: its own colour (violet), dotted inset outline, label at the BOTTOM of
     // the box - independent of the phone state drawn above (a person can have both)
@@ -572,4 +588,29 @@ function renderPostureEvents() {
       toast('Review saved (a human annotation, not proof of sleep).'); loadPosture();
     } catch (e) { toast(e.message); }
   }));
+}
+
+// ------------------------------------------------------------------ EXPERIMENTAL anonymous same-day identities
+const ID_STATE = {confirmed: 'Confirmed across cameras', provisional: 'Provisional (one track)', possible_match: 'Possible match only',
+  expired: 'Not seen recently', manually_corrected: 'Reviewed'};
+async function loadIdentities() {
+  const panel = $('#ident-panel', root); if (!panel) return;
+  let r;
+  try { r = await api('/api/reid/identities'); } catch (e) { panel.hidden = true; return; }
+  panel.hidden = false;
+  const h = r.health || {};
+  $('#ident-health', root).textContent = `${({ok: 'Running', degraded: 'Degraded', absent: 'No embedder'})[h.state] || h.state || ''}${h.time_alignment === 'not measured' ? ' · appearance only' : ''}`
+    + (h.drop_rate ? ` · drop ${Math.round(h.drop_rate * 100)}%` : '');
+  $('#ident-health', root).style.color = h.state === 'degraded' ? 'var(--warn)' : '';
+  const rows = (r.identities || []).filter(x => x.state !== 'expired').slice(0, 12);
+  $('#ident-list', root).innerHTML = (rows.length ? rows.map(x => {
+    const loc = (x.local || []).map(l => `${l.camera} #${l.tracker_id}${l.gen > 1 ? ' g' + l.gen : ''}${l.active ? '' : ' (ended)'}`).join(', ');
+    return `<div class="now-row" title="${esc('Local tracks: ' + loc)}">
+      ${icon('person', 'sm')}
+      <div style="min-width:0"><div><b>${esc(x.pid)}</b> <span class="faint">· ${esc(x.cameras_now.join(' + ') || 'not visible')}</span></div>
+        <div class="faint" style="font-size:12px">${esc(ID_STATE[x.state] || x.state)}${x.possible.length ? ` · maybe ${esc(x.possible.join(', '))}` : ''} · ${ago(x.last_seen)}</div>
+        ${x.evidence ? `<div class="faint" style="font-size:12px">${esc((x.evidence.reasons || [])[0] || '')}</div>` : ''}</div>
+    </div>`; }).join('')
+    : `<div class="empty" style="padding:14px 16px">${icon('person')}<span>No one tracked right now.</span></div>`)
+    + `<div class="faint" style="font-size:12px;padding:4px 16px 10px">IDs are anonymous and reset every day (Asia/Tashkent). They never change phone incidents or alerts.${r.dashboard ? '' : ' Shadow mode: visible to administrators only.'} <a href="/identities">Review</a></div>`;
 }
