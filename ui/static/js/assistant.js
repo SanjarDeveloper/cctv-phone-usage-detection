@@ -270,9 +270,9 @@ function suggestionButtons(s) {
 const CTL = {ru: {Confirm: 'Подтвердить', Cancel: 'Отмена', Done: 'Готово', 'Applying…': 'Применяю…',
   'Cancelled - nothing changed.': 'Отменено — ничего не изменено.', 'This request expired - ask again.': 'Запрос устарел — спросите ещё раз.',
   'Not applied': 'Не применено', 'restart needed': 'нужен перезапуск'},
-  uz: {Confirm: 'Tasdiqlash', Cancel: 'Bekor qilish', Done: 'Bajarildi', 'Applying…': 'Qo'llanmoqda…',
-  'Cancelled - nothing changed.': 'Bekor qilindi — hech narsa o'zgarmadi.', 'This request expired - ask again.': 'So'rov eskirgan — qayta so'rang.',
-  'Not applied': 'Qo'llanmadi', 'restart needed': 'qayta ishga tushirish kerak'}};
+  uz: {Confirm: 'Tasdiqlash', Cancel: 'Bekor qilish', Done: 'Bajarildi', 'Applying…': "Qo'llanmoqda…",
+  'Cancelled - nothing changed.': "Bekor qilindi — hech narsa o'zgarmadi.", 'This request expired - ask again.': "So'rov eskirgan — qayta so'rang.",
+  'Not applied': "Qo'llanmadi", 'restart needed': 'qayta ishga tushirish kerak'}};
 function controlBox(c, lg) {
   const tt = k => (CTL[lg && lg.response] || {})[k] || t(k);
   const box = el('div', {class: 'asst-control', role: 'group', 'aria-label': t('Confirm change')});
