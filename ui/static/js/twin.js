@@ -119,7 +119,7 @@ function rebuild() {
   if (!viewer) { draw2d(); return; }
   viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(worldZones(), statusById()); refreshIds(true); applyLayers();
   $('#vmsg', root).textContent = `Layout revision ${layoutRev} · ${layout.filter(o => !o.measured).length} of ${layout.length} objects approximate · ` +
-    `camera frustums not drawn (no camera intrinsics/extrinsics)`;
+    `camera frustums not drawn (no camera intrinsics/extrinsics) · people from ${!data.people_cameras || data.people_cameras === 'all' ? 'all cameras' : data.people_cameras}`;
 }
 
 function applyLayers() {
@@ -249,6 +249,12 @@ function stillFor(e, secs) {                                             // no m
   return from.length >= 4 && (last[2] - from[0][2]) >= secs * 0.6 && from.every(q => Math.hypot(q[0] - last[0], q[1] - last[1]) <= 0.6);
 }
 
+function nearestChair(x, y, within) {
+  let best = null, bd = within;
+  for (const o of layout) if (o.type === 'chair') { const d = Math.hypot(o.x - x, o.y - y); if (d < bd) { bd = d; best = o; } }
+  return best;
+}
+
 function activityOf(e, stale) {
   const p = e.data;
   if (stale) return 'unknown';
@@ -301,7 +307,10 @@ function animate() {
     e.av.userData.mat.color.setHex(ACT[act][2]); e.ring.material.color.setHex(ACT[act][1]);
     if (p.state === 'walking' && !stale && e.trail.length > 1) {             // face along measured motion only
       const a = e.trail[e.trail.length - 2], b = e.trail[e.trail.length - 1];
-      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.05) e.av.rotation.y = Math.atan2(b[0] - a[0], b[1] - a[1]);
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.05) e.av.rotation.y = Math.atan2(b[0] - a[0], -(b[1] - a[1]));   // front is local +z, render z = -world y
+    } else if (!stale && (act === 'working' || act === 'sitting' || act === 'phone' || act === 'resting')) {
+      const c = nearestChair(e.pos[0], e.pos[1], 0.9);                            // seated: faces the way its chair faces
+      if (c) { const [fx, fy] = chairFacing(c); e.av.rotation.y = Math.atan2(fx, -fy); }
     }
     e.av.userData.mat.opacity = stale ? Math.max(0.15, 0.6 - (age - 2) * 0.05) : (p.auth ? 1 : 0.6);
     const sig = Math.max(0.15, p.sigma || 0.5);

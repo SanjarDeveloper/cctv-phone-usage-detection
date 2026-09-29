@@ -55,3 +55,25 @@ def test_service_reloads_a_calibration_saved_elsewhere(tmp_path):
     assert "office2" not in sp.cals
     sp.maybe_reload(1010.0)
     assert "office2" in sp.cals
+
+
+# ---------------------------------------------------------------- one figure per person, cameras shown in the twin
+from types import SimpleNamespace  # noqa: E402
+
+from app.spatial.service import drop_contained, parse_people_cameras  # noqa: E402
+
+
+def test_parse_people_cameras():
+    assert parse_people_cameras("all") is None and parse_people_cameras("") is None and parse_people_cameras(None) is None
+    assert parse_people_cameras("office2") == {"office2"}
+    assert parse_people_cameras(" Office1 , office2 ") == {"office1", "office2"}
+
+
+def test_a_person_box_inside_a_larger_one_is_shown_once():
+    person = SimpleNamespace(tracker_id=32, box=(1400, 305, 1576, 472))              # the person
+    with_chair = SimpleNamespace(tracker_id=43, box=(1330, 308, 1574, 597))          # the same person plus the chair below him
+    other = SimpleNamespace(tracker_id=1, box=(128, 613, 376, 904))
+    kept = drop_contained([person, with_chair, other])
+    assert {o.tracker_id for o in kept} == {32, 1}
+    apart = SimpleNamespace(tracker_id=5, box=(1600, 300, 1800, 500))                # neighbours that merely touch stay separate
+    assert len(drop_contained([person, apart])) == 2

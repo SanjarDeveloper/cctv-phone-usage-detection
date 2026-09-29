@@ -96,6 +96,8 @@ SCHEMA = [
      "beyond it zone events are recorded but not sent"),
     ("Danger zones", "spatial.viewer_3d", "3D office view on the Digital twin page", "bool", {}, True,
      "off = 2D floor plan (also used automatically when the browser has no WebGL)"),
+    ("Danger zones", "spatial.people_cameras", "Cameras whose people appear in the twin", "text", {}, True,
+     "'all', or camera names separated by commas (e.g. office2). Display only: detections, zones and alerts are unaffected"),
     ("Danger zones", "spatial.posture_states", "Show estimated sitting / reclining on 3D people", "bool", {}, True,
      "body-geometry estimate, NOT validated; off = those people show as 'unknown'. Walking/standing come from measured motion"),
     # ---- alerts
@@ -188,7 +190,8 @@ class Settings:
                      ("sleep_alerts.min_gap_s", 300.0), ("phone.enabled", True), ("sleep_posture.episode.threshold_s", 10.0),     # = code defaults, shown
                      ("reid.engine.appearance_auto_confirm", False), ("reid.engine.app_confirm", 0.75),
                      ("zones.enabled", True), ("zones.telegram_enabled", False), ("zones.max_alerts_per_hour", 30),
-                     ("spatial.posture_states", False), ("spatial.viewer_3d", False)):
+                     ("spatial.posture_states", False), ("spatial.viewer_3d", False),
+                     ("spatial.people_cameras", "all")):
             set_path(cfg, k, get_path(cfg, k, v))
         for k, v in self.overrides.items():
             set_path(cfg, k, v)

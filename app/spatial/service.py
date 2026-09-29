@@ -20,6 +20,31 @@ from app.spatial.frames import apply_h, world_sigma
 from app.spatial.observation import Observation, ground_estimate
 
 
+def parse_people_cameras(value) -> set | None:
+    """'all' / '' -> None (every camera); 'office2' or 'office1, office2' -> {names}. Which cameras' people the twin shows."""
+    v = str(value or "all").strip().lower()
+    return None if v in ("", "all", "*") else {c.strip() for c in v.split(",") if c.strip()}
+
+
+def drop_contained(obs: list) -> list:
+    """One box per person on screen: when a person box lies (>= 80% of its area) inside a LARGER one - the person plus the
+    chair or desk under him - the larger box is dropped. Display only (the twin); detections and zones are not touched."""
+    keep = list(obs)
+    boxes = [(o, o.box) for o in obs if o.box and len(o.box) == 4]
+    drop = set()
+    for a, ba in boxes:
+        area_a = (ba[2] - ba[0]) * (ba[3] - ba[1])
+        if area_a <= 0:
+            continue
+        for b, bb in boxes:
+            if b is a or (bb[2] - bb[0]) * (bb[3] - bb[1]) <= area_a:
+                continue
+            iw, ih = min(ba[2], bb[2]) - max(ba[0], bb[0]), min(ba[3], bb[3]) - max(ba[1], bb[1])
+            if iw > 0 and ih > 0 and iw * ih >= 0.8 * area_a:
+                drop.add(id(b))
+    return [o for o in keep if id(o) not in drop]
+
+
 class SpatialService:
     def __init__(self, store: CalibrationStore, frame_w: int, frame_h: int, cfg: dict | None = None):
         self.store, self.W, self.H = store, frame_w, frame_h
@@ -157,9 +182,9 @@ class SpatialService:
     def view(self, obs: list) -> list:
         """Anonymous live payload for the twin (no crops, no embeddings)."""
         out = []
+        obs = drop_contained(obs)
         for o in obs:
             st, conf = self.motion_state(o)
-            self.last_people.setdefault(o.camera, [])
             out.append({"cam": o.camera, "epoch": o.epoch, "tid": o.tracker_id, "gen": o.gen, "frame": o.frame,
                         "t": o.wall, "world": None if o.world is None else [round(o.world[0], 3), round(o.world[1], 3)],
                         "sigma": o.sigma_m, "src": o.source, "auth": o.authoritative, "det": o.detection_backed,

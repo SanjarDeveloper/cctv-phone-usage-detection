@@ -63,6 +63,7 @@ from app.streamhealth import epoch_change, fps_in_window, stream_state  # noqa: 
 from app.spatial.calibration import CalibrationStore, CameraCalibration  # noqa: E402
 from app.spatial.service import SpatialService  # noqa: E402
 from app.sleep_alerts import SleepNotifier  # noqa: E402
+from app.spatial.service import parse_people_cameras  # noqa: E402
 from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
 from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
@@ -601,7 +602,8 @@ class App:
                         view.setdefault(okey[3], {"zones": [], "states": []})
                         view[okey[3]]["zones"].append(zid)
                         view[okey[3]]["states"].append("possible_estimated")
-            if mono - self._spatial_pub.get(cam.name, 0.0) >= 0.2:          # <= 5 Hz per camera to the twin
+            shown = parse_people_cameras((self.cfg.get("spatial") or {}).get("people_cameras", "all"))
+            if (shown is None or cam.name.lower() in shown) and mono - self._spatial_pub.get(cam.name, 0.0) >= 0.2:   # <= 5 Hz per camera to the twin
                 self._spatial_pub[cam.name] = mono
                 pv = self.spatial.view(obs)
                 pose = {t["id"]: t["state"] for m in (self.posture.view() if self.posture is not None else [])

@@ -744,7 +744,8 @@ def zones_get(p: Principal = Depends(viewer)):
             "events": c.zone_store.events(30, cameras=a), "calibration": cals, "cameras": allowed,
             "frame": {"width": c.W, "height": c.H}, "scene": scene, "scene_revision": rev,
             "can_edit": p.session is not None and p.session.role == "superadmin",
-            "viewer_3d": bool((c.cfg.get("spatial") or {}).get("viewer_3d", False))}
+            "viewer_3d": bool((c.cfg.get("spatial") or {}).get("viewer_3d", False)),
+            "people_cameras": str((c.cfg.get("spatial") or {}).get("people_cameras", "all"))}
 
 
 @app.put("/api/zones")
