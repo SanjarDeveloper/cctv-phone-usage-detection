@@ -4,10 +4,12 @@
 import {$, $$, api, esc, icon, live, toast} from './core.js';
 import {DEFAULT_LAYOUT, DEFAULT_LAYOUT_PROVENANCE} from './office_layout.js';
 import {projectH, worldToRender} from './spatial.js';
+import {assignIds, chairFacing} from './layout_ids.js';
 
 let root, data, zs, zsVersion, layout, layoutRev, canEdit, viewer = null, THREEmod = null, fallback = false;
 let unsub = [], timers = [];
-const layers = {furniture: true, people: true, zones: true, cameras: true, trails: false, uncertainty: true};
+const layers = {furniture: true, people: true, zones: true, cameras: true, trails: false, uncertainty: true, ids: true};
+const LAYER_LABEL = {ids: 'IDs'};
 const people = new Map();       // key cam|epoch|tid|gen -> {data, target, pos, av, label, ring, trail, seenAt, lastFrame}
 let selected = null, tab = 'status', drawing = null, wiz = null, dirtyZones = false, dirtyLayout = false;
 const TZ = 'Asia/Tashkent';
@@ -26,7 +28,7 @@ export async function mount(el) {
       THREEmod = mod;
       viewer = mod.createViewer($('#v3d', root), {onPick, onEdit});
       if (viewer) viewer.setEditable(canEdit);
-      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people};   // test hook (like live.js __nmDebug)
+      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people, ids: () => assignIds(layout)};   // test hook (like live.js __nmDebug)
     } catch (e) { viewer = null; }
   }
   if (!viewer) { fallback = true; $('#v3d', root).innerHTML = `<canvas id="c2d" style="width:100%;height:100%;cursor:crosshair"></canvas>`;
@@ -50,6 +52,7 @@ export function unmount() {
   for (const p of people.values()) disposePerson(p);
   people.clear();
   if (viewer) { viewer.dispose(); viewer = null; }
+  idGroup = null; idSig = '';
   root = null;
 }
 
@@ -73,7 +76,7 @@ function render() {
     <div class="panel" style="min-width:0">
       <div class="panel-h" style="flex-wrap:wrap;gap:6px"><h2>Office · 3D</h2><div class="spacer"></div>
         <div class="seg" role="group" aria-label="Layers">${Object.keys(layers).map(k =>
-          `<button data-layer="${k}" aria-pressed="${layers[k]}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
+          `<button data-layer="${k}" aria-pressed="${layers[k]}"${k === 'ids' ? ' title="Show the number of every desk (D) and chair (C) and the way each chair faces. Display only: nothing is saved."' : ''}>${LAYER_LABEL[k] || k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
         <div class="seg" role="group" aria-label="View"><button id="vPersp" aria-pressed="true">3D</button><button id="vTop" aria-pressed="false">Top</button>
           <button id="vCut" aria-pressed="true" title="Hide walls between you and the room">Cutaway</button><button id="vReset">Reset</button></div></div>
       ${canEdit ? `<div id="edbar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--line, #2a2d31)">
@@ -114,7 +117,7 @@ function setView(top) {
 
 function rebuild() {
   if (!viewer) { draw2d(); return; }
-  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(worldZones(), statusById()); applyLayers();
+  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(worldZones(), statusById()); refreshIds(true); applyLayers();
   $('#vmsg', root).textContent = `Layout revision ${layoutRev} · ${layout.filter(o => !o.measured).length} of ${layout.length} objects approximate · ` +
     `camera frustums not drawn (no camera intrinsics/extrinsics)`;
 }
@@ -124,6 +127,33 @@ function applyLayers() {
   const g = viewer.groups;
   g.furniture.visible = layers.furniture; g.people.visible = layers.people; g.zones.visible = layers.zones;
   g.cameras.visible = layers.cameras; g.trails.visible = layers.trails; g.uncertainty.visible = layers.uncertainty;
+  if (idGroup) idGroup.visible = layers.ids;
+}
+
+// ------------------------------------------------------------------ desk / chair numbers (display only, never saved)
+let idGroup = null, idSig = '', idT = 0;
+function refreshIds(force) {
+  if (!viewer) return;
+  const T = viewer.THREE;
+  if (!idGroup) { idGroup = new T.Group(); viewer.scene.add(idGroup); }
+  idGroup.visible = layers.ids;
+  const items = layout.filter(o => o.type === 'desk' || o.type === 'chair');
+  const sig = items.map(o => [o.id, o.type, o.x, o.y, o.rot].join(',')).join(';');
+  if (!force && sig === idSig) return;
+  idSig = sig;
+  for (const c of [...idGroup.children]) { idGroup.remove(c); THREEmod.disposeTree(c); }
+  const ids = assignIds(layout);
+  for (const o of items) {
+    const isDesk = o.type === 'desk', c = isDesk ? null : ids.chairs[o.id];
+    const text = isDesk ? ids.desks[o.id] : c.label + (c.desk ? ' · ' + c.desk : '');
+    const s = THREEmod.makeLabel(text, isDesk ? 'rgba(28,93,138,.94)' : 'rgba(24,104,72,.94)');
+    s.scale.set(isDesk ? 0.8 : 0.85, isDesk ? 0.15 : 0.16, 1);
+    const [x, y, z] = worldToRender(o.x, o.y, isDesk ? 1.0 : 1.2); s.position.set(x - 0.2, y, z); idGroup.add(s);
+    if (!isDesk) {                                                       // the way the chair faces
+      const [fx, fy] = chairFacing(o), [ax, ay, az] = worldToRender(o.x, o.y, 0.08);
+      idGroup.add(new T.ArrowHelper(new T.Vector3(fx, 0, -fy), new T.Vector3(ax, ay, az), 0.65, 0x39d98a, 0.2, 0.13));
+    }
+  }
 }
 
 // ------------------------------------------------------------------ live people (from the spatial service)
@@ -203,6 +233,7 @@ let phase = 0;
 function animate() {
   const T = viewer.THREE, now = performance.now() / 1000;
   phase += 0.12;
+  if (now - idT > 1) { idT = now; refreshIds(false); }               // follows layout edits within a second
   for (const e of people.values()) {
     const age = now - e.recv, p = e.data;
     const stale = age > 2.0;                                           // no evidence for 2 s: stop, fade, last-seen marker
