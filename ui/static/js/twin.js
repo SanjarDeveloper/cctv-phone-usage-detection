@@ -8,8 +8,8 @@ import {assignIds, chairFacing} from './layout_ids.js';
 
 let root, data, zs, zsVersion, layout, layoutRev, canEdit, viewer = null, THREEmod = null, fallback = false;
 let unsub = [], timers = [];
-const layers = {furniture: true, people: true, zones: true, cameras: true, trails: false, uncertainty: true, ids: true};
-const LAYER_LABEL = {ids: 'IDs'};
+const layers = {furniture: true, people: true, zones: true, cameras: true, trails: false, uncertainty: true, ids: true, merge: true};
+const LAYER_LABEL = {ids: 'IDs', merge: 'Merge cameras'};
 const people = new Map();       // key cam|epoch|tid|gen -> {data, target, pos, av, label, ring, trail, seenAt, lastFrame}
 let selected = null, tab = 'status', drawing = null, wiz = null, dirtyZones = false, dirtyLayout = false;
 const TZ = 'Asia/Tashkent';
@@ -28,7 +28,7 @@ export async function mount(el) {
       THREEmod = mod;
       viewer = mod.createViewer($('#v3d', root), {onPick, onEdit});
       if (viewer) viewer.setEditable(canEdit);
-      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people, ids: () => assignIds(layout)};   // test hook (like live.js __nmDebug)
+      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people, ids: () => assignIds(layout), computeHidden: n => computeHidden(n)};   // test hook (like live.js __nmDebug)
     } catch (e) { viewer = null; }
   }
   if (!viewer) { fallback = true; $('#v3d', root).innerHTML = `<canvas id="c2d" style="width:100%;height:100%;cursor:crosshair"></canvas>`;
@@ -50,7 +50,7 @@ export async function mount(el) {
 export function unmount() {
   unsub.forEach(u => u()); unsub = []; timers.forEach(clearInterval); timers = [];
   for (const p of people.values()) disposePerson(p);
-  people.clear();
+  people.clear(); mergeOf = new Map();
   if (viewer) { viewer.dispose(); viewer = null; }
   idGroup = null; idSig = '';
   root = null;
@@ -76,7 +76,7 @@ function render() {
     <div class="panel" style="min-width:0">
       <div class="panel-h" style="flex-wrap:wrap;gap:6px"><h2>Office · 3D</h2><div class="spacer"></div>
         <div class="seg" role="group" aria-label="Layers">${Object.keys(layers).map(k =>
-          `<button data-layer="${k}" aria-pressed="${layers[k]}"${k === 'ids' ? ' title="Show the number of every desk (D) and chair (C) and the way each chair faces. Display only: nothing is saved."' : ''}>${LAYER_LABEL[k] || k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
+          `<button data-layer="${k}" aria-pressed="${layers[k]}"${k === 'ids' ? ' title="Show the number of every desk (D) and chair (C) and the way each chair faces. Display only: nothing is saved."' : k === 'merge' ? ' title="Draw one figure when two cameras see someone at about the same spot, and drop a lost track that a new track replaced. Display only: no identity is claimed and events are unaffected. Off = one figure per camera track."' : ''}>${LAYER_LABEL[k] || k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
         <div class="seg" role="group" aria-label="View"><button id="vPersp" aria-pressed="true">3D</button><button id="vTop" aria-pressed="false">Top</button>
           <button id="vCut" aria-pressed="true" title="Hide walls between you and the room">Cutaway</button><button id="vReset">Reset</button></div></div>
       ${canEdit ? `<div id="edbar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--line, #2a2d31)">
@@ -173,7 +173,48 @@ function onMsg(d) {
 
 function prunePeople() {
   const now = performance.now() / 1000;
-  for (const [k, e] of people) if (now - e.recv > 12) { disposePerson(e); people.delete(k); }
+  for (const [k, e] of people) if (now - e.recv > 6) { disposePerson(e); people.delete(k); }
+}
+
+// ---- one figure per person on screen. DISPLAY ONLY: nothing here changes detections, events or alerts.
+//  * hand-over: a lost track is dropped as soon as a new track of the SAME camera appears within 1.2 m (the tracker gave
+//    the same person a new number);
+//  * two cameras: an observation of another camera within 1.6 m is drawn as one figure (the better position wins and its
+//    label says "+ camera"). The pairing is sticky until they are 2.2 m apart. No identity is claimed.
+const MERGE_M = 1.6, MERGE_KEEP_M = 2.2, HANDOVER_M = 1.2;
+const dist2 = (a, b) => Math.hypot(a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]);
+const posQuality = e => ({ground_contact: 0, ankle_uncertain: 1, box_bottom: 2}[e.data.src] ?? 3);
+let mergeOf = new Map();                                                 // secondary key -> primary key
+function computeHidden(now) {
+  const hid = new Map(), live = [], stale = [];
+  for (const e of people.values()) { e.also = []; (now - e.recv > 2.0 ? stale : live).push(e); }
+  if (!layers.merge) return hid;
+  for (const s of stale) if (now - s.recv < 6 && live.some(l => l.data.cam === s.data.cam && dist2(l, s) < HANDOVER_M)) hid.set(s, 'handover');
+  const byKey = new Map(live.map(e => [e.key, e]));
+  for (const [sec, pri] of [...mergeOf]) {                                 // keep an existing pairing while they stay close
+    const a = byKey.get(sec), b = byKey.get(pri);
+    if (a && b && dist2(a, b) < MERGE_KEEP_M) { hid.set(a, 'merged'); b.also.push(a.data.cam); } else mergeOf.delete(sec);
+  }
+  const cand = [];
+  for (let i = 0; i < live.length; i++) for (let j = i + 1; j < live.length; j++) {
+    const a = live[i], b = live[j];
+    if (a.data.cam === b.data.cam || hid.has(a) || hid.has(b) || [...mergeOf].some(([s, p]) => s === a.key || p === a.key || s === b.key || p === b.key)) continue;
+    const d = dist2(a, b); if (d < MERGE_M) cand.push([d, a, b]);
+  }
+  cand.sort((x, y) => x[0] - y[0]);
+  const used = new Set();
+  for (const [, a, b] of cand) {
+    if (used.has(a) || used.has(b)) continue;
+    used.add(a); used.add(b);
+    const aWins = posQuality(a) < posQuality(b) || (posQuality(a) === posQuality(b) && (a.data.sigma ?? 9) <= (b.data.sigma ?? 9));
+    const [p, s] = aWins ? [a, b] : [b, a];
+    mergeOf.set(s.key, p.key); hid.set(s, 'merged'); p.also.push(s.data.cam);
+  }
+  return hid;
+}
+function figureCount() {
+  const now = performance.now() / 1000;
+  return [...people.values()].filter(e => !e.hidden && now - e.recv <= 2.0).length;
 }
 
 function disposePerson(e) {
@@ -221,7 +262,7 @@ function activityOf(e, stale) {
 function paintLegend() {
   const el = $('#plegend', root); if (!el) return;
   const now = performance.now() / 1000, n = {};
-  for (const e of people.values()) if (now - e.recv <= 2.0) { const a = e.act || 'unknown'; n[a] = (n[a] || 0) + 1; }
+  for (const e of people.values()) if (now - e.recv <= 2.0 && !e.hidden) { const a = e.act || 'unknown'; n[a] = (n[a] || 0) + 1; }
   const total = Object.values(n).reduce((a, b) => a + b, 0);
   el.innerHTML = `<span class="faint" style="font-size:12px">${total ? `${total} live · ` : 'Nobody in view · '}estimated</span>` +
     Object.entries(ACT).filter(([k]) => k !== 'reclining').map(([k, [lab, col]]) =>
@@ -234,8 +275,13 @@ function animate() {
   const T = viewer.THREE, now = performance.now() / 1000;
   phase += 0.12;
   if (now - idT > 1) { idT = now; refreshIds(false); }               // follows layout edits within a second
+  const hid = computeHidden(now);
   for (const e of people.values()) {
     const age = now - e.recv, p = e.data;
+    e.hidden = hid.has(e);
+    if (e.hidden) { if (e.av) { e.av.visible = false; e.ring.visible = false; } if (e.label) e.label.visible = false; continue; }
+    if (e.av) { e.av.visible = true; e.ring.visible = true; }
+    if (e.label) e.label.visible = true;
     const stale = age > 2.0;                                           // no evidence for 2 s: stop, fade, last-seen marker
     if (!e.av) {
       e.av = THREEmod.buildAvatar(p.auth ? 0xe8e8e8 : 0x9aa4b2); viewer.groups.people.add(e.av);
@@ -260,7 +306,7 @@ function animate() {
     e.av.userData.mat.opacity = stale ? Math.max(0.15, 0.6 - (age - 2) * 0.05) : (p.auth ? 1 : 0.6);
     const sig = Math.max(0.15, p.sigma || 0.5);
     e.ring.position.set(rx, 0.015, rz); e.ring.scale.setScalar(sig);
-    const text = `${ACT[act][0]} · ${p.cam} #${p.tid}${stale ? ` · lost ${Math.round(age)} s` : ''}${p.auth ? '' : ' · est.'}`;
+    const text = `${ACT[act][0]} · ${p.cam} #${p.tid}${e.also.length ? ' + ' + e.also.join(' + ') : ''}${stale ? ` · lost ${Math.round(age)} s` : ''}${p.auth ? '' : ' · est.'}`;
     if (e.labelText !== text && (!e.labelAt || now - e.labelAt > 0.5)) {
       if (e.label) { e.label.parent.remove(e.label); THREEmod.disposeTree(e.label); }
       e.label = THREEmod.makeLabel(text, shade(ACT[act][1])); viewer.groups.people.add(e.label);
@@ -403,7 +449,7 @@ function paintStatus() {
       ${z.possible_estimated ? ` · ${z.possible_estimated} estimated position(s) inside (display only)` : ''}</div></div></div>`).join('') || '<div class="faint">No zones.</div>'}
     <div class="faint" style="font-size:12px;margin-top:10px">Worker queue ${h.worker ? `${h.worker.queue}/${h.worker.queue_max}, overflow ${h.worker.overflow}, persist failures ${h.worker.persist_failed}` : 'n/a'}
       · notifications: ${h.notifications && h.notifications.telegram_enabled && h.notifications.approved ? 'Telegram approved' : 'dashboard only'}
-      · render ${viewer ? viewer.fps.toFixed(0) : '-'} fps · ${people.size} live observation(s)</div>`;
+      · render ${viewer ? viewer.fps.toFixed(0) : '-'} fps · ${figureCount()} figure(s) from ${[...people.values()].filter(e => performance.now() / 1000 - e.recv <= 2.0).length} camera track(s)</div>`;
 }
 
 function zoneRow(z, i) {
