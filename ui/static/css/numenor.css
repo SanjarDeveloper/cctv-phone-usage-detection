@@ -592,3 +592,23 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
   .zed-wrap { max-width: min(100%, calc((50vh - 30px) * 16 / 9)); }
   .zed-b { grid-template-rows: minmax(0, 50%) minmax(0, 50%); }
 }
+
+/* Digital twin page: one centred block, 3D view + a three-tab side panel */
+.twin-page { max-width: 1500px; margin-inline: auto; }
+.twin-grid { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: var(--s4); align-items: start; }
+.twin-main, .twin-side { min-width: 0; overflow: hidden; }
+.twin-h { flex-wrap: wrap; gap: 8px; }
+.twin-edbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+.twin-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; padding: 8px 12px; min-height: 36px; }
+.twin-3d { height: clamp(420px, 68vh, 780px); position: relative; background: #14171a; }
+.twin-side { position: sticky; top: calc(var(--head) + 16px); }
+.twin-side-b { max-height: calc(clamp(420px, 68vh, 780px) + 60px); overflow: auto; display: grid; gap: 14px; align-content: start; }
+.tw-sec h3 { margin: 0 0 8px; font-size: 14px; letter-spacing: .01em; }
+.tw-card { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-2); padding: 10px 12px; margin-bottom: 8px; display: grid; gap: 4px; }
+.tw-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
+.tw-sec > .tw-row { border-bottom: 1px solid var(--border); }
+.tw-sec > .tw-row:last-child { border-bottom: 0; }
+.tw-r { margin-left: auto; font-size: 12px; }
+.tw-inside { font-size: 13px; padding: 6px 8px; border-radius: var(--r-sm); background: var(--surface); }
+.tw-inside.hot { background: var(--danger-soft); color: #ffb3b4; }
+@media (max-width: 1100px) { .twin-grid { grid-template-columns: minmax(0, 1fr); } .twin-side { position: static; } .twin-side-b { max-height: none; } .twin-3d { height: clamp(320px, 56vh, 560px); } }

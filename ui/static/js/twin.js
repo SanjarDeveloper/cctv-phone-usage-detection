@@ -1,18 +1,20 @@
 // Digital twin: 3D office (Three.js), live anonymous people, danger zones (floor-position occupancy), calibration
-// wizard, layout editor, events + review. SUPPLEMENTARY monitoring - not a safety system. Nothing here decides
+// events + review. SUPPLEMENTARY monitoring - not a safety system. Nothing here decides
 // alerts: the backend state machine does; avatars are visualizations of ESTIMATED state, not motion capture.
 import {$, $$, api, esc, icon, live, toast} from './core.js';
 import {DEFAULT_LAYOUT, DEFAULT_LAYOUT_PROVENANCE} from './office_layout.js';
-import {projectH, worldToRender} from './spatial.js';
+import {worldToRender} from './spatial.js';
 import {assignIds, chairFacing} from './layout_ids.js';
 import {openZoneEditor} from './zone_editor.js';
 
 let root, data, zs, zsVersion, layout, layoutRev, canEdit, viewer = null, THREEmod = null, fallback = false;
 let unsub = [], timers = [];
-const layers = {furniture: true, people: true, zones: true, cameras: true, trails: false, uncertainty: true, ids: true, merge: true};
-const LAYER_LABEL = {ids: 'IDs', merge: 'Merge cameras'};
+// zones stay OFF in 3D (they would sit in the wrong place without a measured calibration); merge and cameras have no button
+const layers = {furniture: true, people: true, zones: false, cameras: true, trails: false, uncertainty: true, ids: true, merge: true};
+const LAYER_BUTTONS = ['furniture', 'people', 'trails', 'uncertainty', 'ids'];
+const LAYER_LABEL = {ids: 'IDs'};
 const people = new Map();       // key cam|epoch|tid|gen -> {data, target, pos, av, label, ring, trail, seenAt, lastFrame}
-let selected = null, tab = 'status', drawing = null, wiz = null, dirtyZones = false, dirtyLayout = false;
+let selected = null, tab = 'status', drawing = null, dirtyZones = false, dirtyLayout = false;
 const TZ = 'Asia/Tashkent';
 const fmtT = t => new Date(t * 1000).toLocaleTimeString('en-GB', {timeZone: TZ});
 
@@ -29,7 +31,7 @@ export async function mount(el) {
       THREEmod = mod;
       viewer = mod.createViewer($('#v3d', root), {onPick, onEdit});
       if (viewer) viewer.setEditable(canEdit);
-      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people, ids: () => assignIds(layout), computeHidden: n => computeHidden(n)};   // test hook (like live.js __nmDebug)
+      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people, ids: () => assignIds(layout), computeHidden: n => computeHidden(n), zoneLive, paintStatus: () => paintStatus()};   // test hook (like live.js __nmDebug)
     } catch (e) { viewer = null; }
   }
   if (!viewer) { fallback = true; $('#v3d', root).innerHTML = `<canvas id="c2d" style="width:100%;height:100%;cursor:crosshair"></canvas>`;
@@ -42,10 +44,10 @@ export async function mount(el) {
       : '2D floor plan (the 3D view is switched off in Settings).'; }
   rebuild();
   unsub.push(live.on(onMsg));
-  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(viewZones(), statusById()); }).catch(() => {}); }, 10000),
+  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones([], {}); }).catch(() => {}); }, 10000),
               setInterval(prunePeople, 500));
   if (viewer) viewer.onFrame(animate); else timers.push(setInterval(draw2d, 200));
-  timers.push(setInterval(paintLegend, 700));
+  timers.push(setInterval(paintLegend, 700), setInterval(() => { if (tab === 'status') paintStatus(); }, 1000));
 }
 
 export function unmount() {
@@ -69,32 +71,29 @@ const statusById = () => Object.fromEntries(((data.health || {}).zones || []).ma
 
 // ------------------------------------------------------------------ layout
 function render() {
-  root.innerHTML = `<style>@media (max-width: 1100px) { .twin-grid { grid-template-columns: minmax(0,1fr) !important } }</style>
-  <div class="banner info" style="margin-bottom:12px">${icon('info')}<div><b>Supplementary monitoring, not a safety system.</b>
-    Zones use a person's estimated floor position only; they do not replace guards, light curtains, emergency stops or
-    safety-rated sensors. Room and furniture are ${data.zoneset.room.measured ? 'measured' : '<b>approximate (not measured)</b>'}.</div></div>
-  <div style="display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:14px" class="twin-grid">
-    <div class="panel" style="min-width:0">
-      <div class="panel-h" style="flex-wrap:wrap;gap:6px"><h2>Office · 3D</h2><div class="spacer"></div>
-        <div class="seg" role="group" aria-label="Layers">${Object.keys(layers).map(k =>
-          `<button data-layer="${k}" aria-pressed="${layers[k]}"${k === 'ids' ? ' title="Show the number of every desk (D) and chair (C) and the way each chair faces. Display only: nothing is saved."' : k === 'merge' ? ' title="Draw one figure when two cameras see someone at about the same spot, and drop a lost track that a new track replaced. Display only: no identity is claimed and events are unaffected. Off = one figure per camera track."' : ''}>${LAYER_LABEL[k] || k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
+  root.innerHTML = `<div class="twin-page">
+  <div class="twin-grid">
+    <div class="panel twin-main">
+      <div class="panel-h twin-h"><h2>Office · 3D</h2><div class="spacer"></div>
+        <div class="seg" role="group" aria-label="Layers">${LAYER_BUTTONS.map(k =>
+          `<button data-layer="${k}" aria-pressed="${layers[k]}"${k === 'ids' ? ' title="Show the number of every desk (D) and chair (C) and the way each chair faces. Display only: nothing is saved."' : ''}>${LAYER_LABEL[k] || k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>
         <div class="seg" role="group" aria-label="View"><button id="vPersp" aria-pressed="true">3D</button><button id="vTop" aria-pressed="false">Top</button>
           <button id="vCut" aria-pressed="true" title="Hide walls between you and the room">Cutaway</button><button id="vReset">Reset</button></div></div>
-      ${canEdit ? `<div id="edbar" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--line, #2a2d31)">
+      ${canEdit ? `<div id="edbar" class="twin-edbar">
         <span class="faint" style="font-size:12px">Edit furniture:</span>
         <div class="seg" role="group" aria-label="Transform"><button data-gz="translate" aria-pressed="true" title="Move (M)">Move</button>
           <button data-gz="rotate" aria-pressed="false" title="Rotate (R)">Rotate</button><button data-gz="scale" aria-pressed="false" title="Resize (S)">Resize</button></div>
         <button class="btn sm" id="edDup" title="Duplicate (D)">Duplicate</button><button class="btn sm ghost" id="edDel" title="Delete (Del)">${icon('trash', 'sm')}Delete</button>
         <button class="btn sm ghost" id="edUndo" title="Undo (Ctrl+Z)">Undo</button><div style="flex:1"></div>
         <span id="edState" class="faint" style="font-size:12px"></span><button class="btn sm primary" id="edSave">${icon('save', 'sm')}Save layout</button></div>` : ''}
-      <div id="plegend" style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:6px 12px"></div>
-      <div id="v3d" style="height:520px;position:relative;background:#14171a" tabindex="0" aria-label="3D office view. Drag to orbit, right-drag to pan, wheel to zoom. Click furniture to select; M move, R rotate, S resize, D duplicate, Delete, arrows nudge, Q/E turn, Esc deselect."></div>
+      <div id="plegend" class="twin-legend"></div>
+      <div id="v3d" class="twin-3d" tabindex="0" aria-label="3D office view. Drag to orbit, right-drag to pan, wheel to zoom. Click furniture to select; M move, R rotate, S resize, D duplicate, Delete, arrows nudge, Q/E turn, Esc deselect."></div>
       <div class="faint" id="vmsg" style="font-size:12px;padding:6px 12px"></div>
     </div>
-    <div class="panel" style="min-width:0"><div class="panel-h"><div class="seg" role="tablist">
-        ${['status', 'zones', 'calibrate', 'layout', 'cameras', 'events'].map(t => `<button role="tab" data-tab="${t}" aria-pressed="${tab === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
-      </div></div><div class="panel-b" id="side" style="max-height:600px;overflow:auto"></div></div>
-  </div>`;
+    <div class="panel twin-side"><div class="panel-h"><div class="seg" role="tablist" aria-label="Twin panel">
+        ${['status', 'zones', 'events'].map(t => `<button role="tab" data-tab="${t}" aria-pressed="${tab === t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join('')}
+      </div></div><div class="panel-b twin-side-b" id="side"></div></div>
+  </div></div>`;
   $$('[data-layer]', root).forEach(b => b.addEventListener('click', () => { layers[b.dataset.layer] = !layers[b.dataset.layer];
     b.setAttribute('aria-pressed', layers[b.dataset.layer]); applyLayers(); }));
   $$('[data-tab]', root).forEach(b => b.addEventListener('click', () => { tab = b.dataset.tab; $$('[data-tab]', root).forEach(x => x.setAttribute('aria-pressed', x === b)); paintSide(); }));
@@ -118,9 +117,9 @@ function setView(top) {
 
 function rebuild() {
   if (!viewer) { draw2d(); return; }
-  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(viewZones(), statusById()); refreshIds(true); applyLayers();
+  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones([], {}); refreshIds(true); applyLayers();
   $('#vmsg', root).textContent = `Layout revision ${layoutRev} · ${layout.filter(o => !o.measured).length} of ${layout.length} objects approximate · ` +
-    `camera frustums not drawn (no camera intrinsics/extrinsics) · people from ${!data.people_cameras || data.people_cameras === 'all' ? 'all cameras' : data.people_cameras}`;
+    `furniture is approximate, not measured`;
 }
 
 function applyLayers() {
@@ -158,6 +157,7 @@ function refreshIds(force) {
 }
 
 // ------------------------------------------------------------------ live people (from the spatial service)
+const zoneLive = {};                                                        // camera -> {t, items: [{id, zones, states}]}
 function onMsg(d) {
   if (d.type === 'spatial') {
     for (const p of d.people) {
@@ -169,6 +169,9 @@ function onMsg(d) {
       e.data = p; e.lastFrame = p.frame; e.target = [...p.world]; e.seenAt = p.t; e.recv = performance.now() / 1000;
       e.trail = (e.trail || []).concat([[...p.world, p.t]]).filter(x => p.t - x[2] < 5);
     }
+  } else if (d.type === 'tracks') {                                          // who is inside a danger zone right now (per camera)
+    zoneLive[d.camera] = {t: performance.now() / 1000, items: (d.tracks || []).filter(t => t.zone && (t.zone.zones || []).length)
+      .map(t => ({id: t.id, zones: t.zone.zones, states: t.zone.states || []}))};
   } else if (d.type === 'zone_event' || d.type === 'zone_event_end') { load().then(() => { paintEvents(); paintStatus(); }).catch(() => {}); }
 }
 
@@ -333,23 +336,6 @@ function animate() {
 
 const worldZones = () => zs.zones.filter(z => (z.space || 'world') === 'world');   // image zones live on one camera's picture
 
-// Camera-image zones shown in 3D as an ESTIMATED floor patch: picture -> floor through the camera's calibration (approximate is fine
-// for a picture). Skipped when the camera has none or the outline leaves the room (a mapping artefact above the horizon).
-function imagePatches() {
-  const out = [], fw = (data.frame || {}).width || 2304, fh = (data.frame || {}).height || 1296;
-  for (const z of zs.zones) {
-    if (z.space !== 'image' || !(z.cameras || []).length) continue;
-    const c = (data.calibration || {})[z.cameras[0]] || {}, cal = c.validated && c.validated.H ? c.validated : c.approximate && c.approximate.H ? c.approximate : null;
-    if (!cal) continue;
-    const poly = z.polygon.map(([x, y]) => projectH(cal.H, x * fw, y * fh));
-    const R = zs.room;
-    if (poly.some(([x, y]) => !isFinite(x) || !isFinite(y) || x < -2 || y < -2 || x > R.width_m + 2 || y > R.depth_m + 2)) continue;
-    out.push({...z, polygon: poly, estimated: true});
-  }
-  return out;
-}
-const viewZones = () => worldZones().concat(imagePatches());
-
 // ------------------------------------------------------------------ direct 3D editing of furniture
 const undoStack = [];
 let baseline = null;                         // layout JSON at the last committed change
@@ -363,14 +349,9 @@ function onEdit(r) {                          // from the gizmo (live) and at dr
   beginChange();
   Object.assign(o, {x: r.x, y: r.y, rot: r.rot}, r.w != null && r.final ? {w: r.w, d: r.d, h: r.h} : {});
   if (r.final) { if (r.w != null && viewer) viewer.setLayout(layout); endChange(); }
-  if (tab === 'layout') refreshLayoutFields(o);
 }
 
-function refreshLayoutFields(o) {
-  for (const k of ['x', 'y', 'rot', 'w', 'd', 'h']) { const i = $(`[data-lo="${k}"]`, root); if (i && document.activeElement !== i) i.value = o[k]; }
-}
-
-function applyChange(fn) { beginChange(); fn(); if (viewer) viewer.setLayout(layout); endChange(); if (tab === 'layout') paintLayout(); }
+function applyChange(fn) { beginChange(); fn(); if (viewer) viewer.setLayout(layout); endChange(); }
 
 function setGizmo(m) {
   if (!viewer) return;
@@ -391,7 +372,7 @@ function undo() {
 }
 async function saveLayout() {
   try { const r = await api('/api/scene', {method: 'PUT', body: {objects: layout, revision: layoutRev, provenance: DEFAULT_LAYOUT_PROVENANCE}});
-    layoutRev = r.revision; dirtyLayout = false; undoStack.length = 0; toast('Layout saved.', 'ok'); paintEdState(); if (tab === 'layout') paintLayout();
+    layoutRev = r.revision; dirtyLayout = false; undoStack.length = 0; toast('Layout saved.', 'ok'); paintEdState();
   } catch (e) { toast(`Not saved: ${e.message}`, 'err', 7000); }
 }
 function paintEdState() {
@@ -431,52 +412,57 @@ function onPick({hit, point}) {
     zs.zones.push({id: 'z' + Date.now().toString(36), name: `Zone ${zs.zones.length + 1}`, enabled: true, cameras: [],
       polygon: [[lx, ly], [hx, ly], [hx, hy], [lx, hy]].map(p => p.map(v => +v.toFixed(2))), confirm_s: 2.0, exit_s: 1.5,
       max_gap_s: 0.6, min_obs: 3, margin_m: 0.15, max_sigma_m: 0.4, notify: 'dashboard'});
-    dirtyZones = true; if (viewer) viewer.setZones(viewZones(), statusById()); tab = 'zones'; paintSide(); return;
-  }
-  if (layoutMove && canEdit && u.kind === 'floor') {
-    const o = layout.find(x => x.id === layoutMove); layoutMove = null;
-    if (o) { o.x = +point.x.toFixed(2); o.y = +(-point.z).toFixed(2); dirtyLayout = true; if (viewer) viewer.setLayout(layout); paintSide(); }
-    return;
+    dirtyZones = true; if (viewer) viewer.setZones([], {}); tab = 'zones'; paintSide(); return;
   }
   selected = u.kind === 'person' ? {kind: 'person', key: hit.userData.key} : u.kind === 'object' ? {kind: 'object', id: u.obj.id}
     : u.kind === 'zone' ? {kind: 'zone', id: u.zone.id} : null;
   if (viewer) { if (selected && selected.kind === 'object') viewer.select(selected.id); else viewer.deselect(); }
   $('#v3d', root).focus({preventScroll: true}); paintEdState();
-  tab = selected && selected.kind === 'object' ? 'layout' : selected && selected.kind === 'zone' ? 'zones' : 'status';
+  if (selected && selected.kind === 'person') tab = 'status';                 // the side panel keeps its tab when furniture is picked
   $$('[data-tab]', root).forEach(x => x.setAttribute('aria-pressed', x.dataset.tab === tab));
   paintSide();
 }
-let layoutMove = null;
-
 // ------------------------------------------------------------------ side panel
 function paintSide() {
   const el = $('#side', root); if (!el) return;
-  ({status: paintStatus, zones: paintZones, calibrate: paintCalib, layout: paintLayout, cameras: paintCameras, events: paintEvents})[tab]();
+  ({status: paintStatus, zones: paintZones, events: paintEvents}[tab] || paintStatus)();
 }
 
+const INSIDE = ['inside', 'candidate_exit'];
 function paintStatus() {
   if (tab !== 'status') return;
-  const el = $('#side', root), h = data.health || {};
+  const el = $('#side', root), h = data.health || {}, now = performance.now() / 1000;
   const sel = selected && selected.kind === 'person' ? people.get(selected.key) : null;
-  const cams = Object.entries(h.cameras || {});
+  const shown = !data.people_cameras || data.people_cameras === 'all' ? null : data.people_cameras.split(',').map(x => x.trim().toLowerCase());
+  const cams = data.cameras || [];
+  const figures = c => [...people.values()].filter(e => e.data.cam === c && !e.hidden && now - e.recv <= 2.0).length;
+  const pill = (cls, txt) => `<span class="pill ${cls}">${esc(txt)}</span>`;
+  const zoneCams = z => z.covered_by || [];                                   // cameras that can currently detect this zone
+  const insideNow = z => cams.flatMap(c => {
+    const l = zoneLive[c]; if (!l || now - l.t > 3) return [];
+    return l.items.filter(t => t.zones.some((id, i) => id === z.id && INSIDE.includes(t.states[i]))).map(t => ({cam: c, id: t.id}));
+  });
+  const entering = z => cams.reduce((n, c) => { const l = zoneLive[c]; return n + (!l || now - l.t > 3 ? 0 : l.items.filter(t => t.zones.some((id, i) => id === z.id && t.states[i] === 'candidate_inside')).length); }, 0);
+  const zones = (h.zones || []);
   el.innerHTML = `
-    ${sel ? `<div class="panel" style="margin-bottom:10px;padding:10px"><b>${esc(sel.data.cam)} #${sel.data.tid}</b> (anonymous local track, gen ${sel.data.gen})
-      <div class="faint" style="font-size:12px">${esc((ACT[sel.act || sel.data.state] || ACT.unknown)[0])} · body state ${esc(sel.data.state)} (${Math.round(sel.data.state_conf * 100)}% · estimated, not motion capture)
-      · position ${sel.data.auth ? 'validated calibration' : 'estimated (' + esc(sel.data.src) + ')'} ± ${sel.data.sigma ?? '?'} m
-      · observed ${fmtT(sel.data.t)} (${esc(TZ)})${sel.data.pid ? ' · confirmed identity' : ''}</div></div>` : ''}
-    <h3 style="margin:0 0 6px">Coverage</h3>
-    ${cams.map(([c, s]) => `<div class="now-row"><div style="min-width:0"><b>${esc(c)}</b> ·
-      ${s.fresh_and_calibrated ? '<span style="color:var(--ok)">monitoring</span>' : s.label === 'uncalibrated' ? 'uncalibrated - not monitoring world-space zones'
-        : s.label === 'approximate preview only' ? 'approximate preview only - not monitoring' : 'not monitoring (camera not fresh or calibration invalid)'}
-      <div class="faint" style="font-size:12px">${s.validated ? `validated v${s.validated.version}: ${esc(s.validated.status)}, validation error ${s.validated.val_error_m} m` : 'no validated calibration'}${s.approximate ? ` · preview v${s.approximate.version}` : ''}</div></div></div>`).join('')}
-    <h3 style="margin:12px 0 6px">Zones</h3>
-    ${(h.zones || []).map(z => `<div class="now-row"><div style="min-width:0"><b>${esc(z.name)}</b> v${z.version} ·
-      ${z.coverage === 'monitoring' ? `monitoring via ${esc(z.covered_by.join(', '))}` : z.coverage === 'disabled' ? 'off' : z.space === 'image' ? 'camera not healthy - not monitoring' : 'Uncalibrated - not monitoring this world-space zone'}${z.space === 'image' ? ' · camera-image zone' : ''}
-      <div class="faint" style="font-size:12px">${z.inside_observations} inside (observations, not a head count) · ${z.candidates} possible entr${z.candidates === 1 ? 'y' : 'ies'}
-      ${z.possible_estimated ? ` · ${z.possible_estimated} estimated position(s) inside (display only)` : ''}</div></div></div>`).join('') || '<div class="faint">No zones.</div>'}
-    <div class="faint" style="font-size:12px;margin-top:10px">Worker queue ${h.worker ? `${h.worker.queue}/${h.worker.queue_max}, overflow ${h.worker.overflow}, persist failures ${h.worker.persist_failed}` : 'n/a'}
-      · notifications: ${h.notifications && h.notifications.telegram_enabled && h.notifications.approved ? 'Telegram approved' : 'dashboard only'}
-      · render ${viewer ? viewer.fps.toFixed(0) : '-'} fps · ${figureCount()} figure(s) from ${[...people.values()].filter(e => performance.now() / 1000 - e.recv <= 2.0).length} camera track(s)</div>`;
+    ${sel ? `<div class="tw-card"><b>${esc(sel.data.cam)} #${sel.data.tid}</b> <span class="faint">anonymous local track</span>
+      <div class="faint" style="font-size:12px">${esc((ACT[sel.act || sel.data.state] || ACT.unknown)[0])} · estimated position ± ${sel.data.sigma ?? '?'} m · seen ${fmtT(sel.data.t)} (${esc(TZ)})</div></div>` : ''}
+    <section class="tw-sec"><h3>People in the 3D view</h3>
+      <div class="faint" style="font-size:12px;margin-bottom:6px">Which cameras place people in the office model (Settings → Danger zones → "Cameras whose people appear in the twin").</div>
+      ${cams.map(c => { const on = shown === null || shown.includes(c.toLowerCase()); return `<div class="tw-row"><b>${esc(c)}</b>
+        ${on ? pill('ok', 'used') : pill('', 'not used')}<span class="faint tw-r">${on ? `${figures(c)} ${figures(c) === 1 ? 'person' : 'people'} now` : 'hidden in the 3D view'}</span></div>`; }).join('') || '<div class="faint">No cameras.</div>'}
+    </section>
+    <section class="tw-sec"><h3>Danger zone detection</h3>
+      ${zones.map(z => { const cs = zoneCams(z), ins = insideNow(z), ent = entering(z);
+        const st = z.coverage === 'monitoring' ? pill('ok', 'monitoring') : z.coverage === 'disabled' ? pill('', 'off') : pill('warn', z.space === 'image' ? 'camera not healthy' : 'not monitoring');
+        return `<div class="tw-card"><div class="tw-row"><b>${esc(z.name)}</b> ${st}<span class="faint tw-r">v${z.version}</span></div>
+          <div class="faint" style="font-size:12px">Detected by camera <b>${cs.length ? esc(cs.join(', ')) : 'none'}</b> · ${z.space === 'image' ? 'drawn on the camera picture' : 'floor zone'}</div>
+          <div class="tw-inside ${ins.length ? 'hot' : ''}"><b>${ins.length}</b> ${ins.length === 1 ? 'person' : 'people'} inside now${ins.length ? ': ' + ins.map(p => `${esc(p.cam)} #${p.id}`).join(', ') : ''}
+            ${ent ? `<span class="faint"> · ${ent} entering (counting toward the alert)</span>` : ''}</div>
+          ${z.possible_estimated ? `<div class="faint" style="font-size:12px">${z.possible_estimated} estimated position(s) inside, display only (not enough evidence to count)</div>` : ''}</div>`; }).join('') || '<div class="faint">No zones yet. Add one in the Zones tab.</div>'}
+    </section>
+    <div class="faint" style="font-size:12px">Notifications: ${h.notifications && h.notifications.telegram_enabled && h.notifications.approved ? 'Telegram approved' : 'dashboard only'}
+      ${h.worker ? ` · worker queue ${h.worker.queue}/${h.worker.queue_max}` : ''} · ${figureCount()} figure(s) in view</div>`;
 }
 
 function zoneRow(z, i) {
@@ -502,7 +488,7 @@ function zoneRow(z, i) {
 
 function paintZones() {
   const el = $('#side', root);
-  el.innerHTML = `<div class="help" style="margin-bottom:8px">A zone is a floor area. An alert means a person's <b>estimated floor contact</b> was inside
+  el.innerHTML = `<div class="help" style="margin-bottom:8px"><b>Supplementary monitoring, not a safety system</b>: it does not replace guards, light curtains, emergency stops or safety-rated sensors. A zone is a floor area. An alert means a person's <b>estimated floor contact</b> was inside
     it with supported evidence for the confirm time; reaching in with hands is out of scope. 2 s is a dwell <b>test</b> value for the office
     trial, not a factory hazard threshold.</div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"><button class="btn sm primary" id="zdrawpic">${icon('camera', 'sm')}${canEdit ? 'Draw zones on a camera picture' : 'View zones on a camera picture'}</button></div>
@@ -518,9 +504,9 @@ function paintZones() {
   $$('[data-zf]', el).forEach(i => i.addEventListener('change', () => {
     const [idx, k] = i.dataset.zf.split('|'); const z = zs.zones[+idx];
     z[k] = i.type === 'checkbox' ? i.checked : k === 'cameras' ? (i.value ? [i.value] : []) : ['name', 'notify', 'rule'].includes(k) ? i.value : Number(i.value);
-    dirtyZones = true; if (viewer) viewer.setZones(viewZones(), statusById());
+    dirtyZones = true; if (viewer) viewer.setZones([], {});
   }));
-  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones(viewZones(), statusById()); paintZones(); }));
+  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones([], {}); paintZones(); }));
   $('#zdrawpic', el).addEventListener('click', () => {
     if (!data.cameras.length) { toast('No camera is available.', 'warn'); return; }
     const withZone = zs.zones.find(z => z.space === 'image' && (z.cameras || []).length);
@@ -542,109 +528,6 @@ async function saveZones() {
     toast('Zones saved (new versions; active visits were ended as "configuration changed").', 'ok');
     return true;
   } catch (e) { toast(`Not saved: ${e.message}`, 'err', 8000); return false; }
-}
-
-// ------------------------------------------------------------------ calibration wizard
-function paintCalib() {
-  const el = $('#side', root);
-  if (!canEdit) { el.innerHTML = '<div class="faint">Only administrators can calibrate cameras.</div>'; return; }
-  const c = wiz;
-  el.innerHTML = `<div class="help">Validated calibration = floor points you <b>measured with a tape</b> in the room coordinate system
-    (origin corner, X and Y along two walls, metres). Each camera needs ≥ 4 well-spread <b>fit</b> points and ≥ 2 independent
-    <b>validation</b> points. Positions are only monitored inside the measured area. "Approximate" is a preview only.</div>
-    <div class="seg" style="margin:8px 0">${data.cameras.map(cam => `<button data-wcam="${esc(cam)}" aria-pressed="${c && c.cam === cam}">${esc(cam)}</button>`).join('')}</div>
-    ${c ? `<div class="faint" style="font-size:12px">Snapshot ${fmtT(c.captured_at)} · source ${c.source_size.join('x')} → processed ${c.processed_size.join('x')}</div>
-      <div style="position:relative"><img id="wimg" src="${c.url}" style="width:100%;display:block;cursor:crosshair" alt="${esc(c.cam)} snapshot">
-        <svg viewBox="0 0 ${c.source_size[0]} ${c.source_size[1]}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">
-          ${c.points.map((p, i) => `<circle cx="${p[0]}" cy="${p[1]}" r="${c.source_size[0] / 120}" fill="${p[4] === 'val' ? '#ffb020' : '#5cc8ff'}"/><text x="${p[0] + 20}" y="${p[1]}" font-size="${c.source_size[0] / 60}" fill="#fff">${i + 1}</text>`).join('')}</svg></div>
-      <div class="faint" style="font-size:12px;margin:6px 0">Click the exact floor point on the image, then enter its measured X, Y (m).</div>
-      <table style="width:100%;font-size:12px"><tr><th>#</th><th>px</th><th>X m</th><th>Y m</th><th>role</th><th></th></tr>
-        ${c.points.map((p, i) => `<tr><td>${i + 1}</td><td>${p[0]}, ${p[1]}</td><td><input class="input sm mono" data-wp="${i}|2" value="${p[2] ?? ''}" style="width:60px"></td>
-          <td><input class="input sm mono" data-wp="${i}|3" value="${p[3] ?? ''}" style="width:60px"></td>
-          <td><select class="input sm" data-wp="${i}|4"><option value="fit" ${p[4] !== 'val' ? 'selected' : ''}>fit</option><option value="val" ${p[4] === 'val' ? 'selected' : ''}>validation</option></select></td>
-          <td><button class="btn sm ghost" data-wdel="${i}">${icon('x', 'sm')}</button></td></tr>`).join('')}</table>
-      <div style="display:flex;gap:6px;margin-top:8px"><button class="btn sm" id="wapprox">Save as approximate preview</button>
-        <button class="btn sm primary" id="wval">Fit + validate</button></div><div id="wres" style="font-size:12px;margin-top:6px"></div>` : ''}
-    <h3 style="margin:14px 0 6px">What is needed from you</h3>
-    <ol class="faint" style="font-size:12px;padding-left:18px"><li>Choose the origin corner and the two reference walls; write them down.</li>
-      <li>Tape-measure room width, depth, height.</li><li>Per camera: 6-10 floor marks it sees, spread out; measure X, Y of each to ~2 cm.</li>
-      <li>Keep at least 2 marks per camera out of the fit as validation points.</li><li>Photos of the room from each corner (layout only).</li></ol>`;
-  $$('[data-wcam]', el).forEach(b => b.addEventListener('click', async () => {
-    try { const s = await api(`/api/spatial/snapshot/${encodeURIComponent(b.dataset.wcam)}`, {method: 'POST', body: {}});
-      wiz = {cam: b.dataset.wcam, ...s, points: []}; paintCalib(); } catch (e) { toast(`No snapshot: ${e.message}`, 'err'); }
-  }));
-  if (!c) return;
-  const img = $('#wimg', el);
-  img.addEventListener('click', ev => { const r = img.getBoundingClientRect();
-    c.points.push([Math.round((ev.clientX - r.left) / r.width * c.source_size[0]), Math.round((ev.clientY - r.top) / r.height * c.source_size[1]), null, null, 'fit']); paintCalib(); });
-  $$('[data-wp]', el).forEach(i => i.addEventListener('change', () => { const [n, k] = i.dataset.wp.split('|');
-    c.points[+n][+k] = k === '4' ? i.value : (i.value === '' ? null : Number(i.value)); }));
-  $$('[data-wdel]', el).forEach(b => b.addEventListener('click', () => { c.points.splice(+b.dataset.wdel, 1); paintCalib(); }));
-  const submit = async tier => {
-    const ok = c.points.filter(p => Number.isFinite(p[2]) && Number.isFinite(p[3]));
-    if (ok.length !== c.points.length) { toast('Every point needs measured X and Y.', 'err'); return; }
-    try {
-      const r = await api(`/api/spatial/calibration/${encodeURIComponent(c.cam)}`, {method: 'POST', body: {snapshot_id: c.snapshot_id, tier,
-        fit: ok.filter(p => p[4] !== 'val').map(p => p.slice(0, 4)), validation: ok.filter(p => p[4] === 'val').map(p => p.slice(0, 4))}});
-      $('#wres', el).innerHTML = r.ok ? `<span style="color:var(--ok)">Saved v${r.version}: ${esc(r.status)}</span> · validation errors ${esc(JSON.stringify(r.val_errors_m))} m (fit residual ${r.fit_error_m} m - optimistic)`
-        : `<span style="color:#ff8a8d">Rejected: ${esc(r.status)}</span> ${r.val_errors_m && r.val_errors_m.length ? `· validation errors ${esc(JSON.stringify(r.val_errors_m))} m` : ''}`;
-      if (r.ok) { await load(); rebuild(); }
-    } catch (e) { toast(e.message, 'err', 7000); }
-  };
-  $('#wapprox', el).addEventListener('click', () => submit('approximate'));
-  $('#wval', el).addEventListener('click', () => submit('validated'));
-}
-
-// ------------------------------------------------------------------ layout editor
-const TYPES = ['desk', 'chair', 'shelf', 'beanbag', 'plant', 'column', 'cabinet', 'tv', 'whiteboard', 'monitor', 'laptop', 'sign', 'window', 'door', 'camera'];
-function paintLayout() {
-  const el = $('#side', root);
-  const o = selected && selected.kind === 'object' ? layout.find(x => x.id === selected.id) : null;
-  const num = (k, step = 0.05) => `<label style="font-size:12px">${k}<input class="input sm mono" data-lo="${k}" type="number" step="${step}" value="${o[k]}" ${canEdit ? '' : 'disabled'}></label>`;
-  el.innerHTML = `<div class="help">The furniture is an <b>approximate</b> reconstruction from the two camera views unless marked measured.
-    Click an object in the 3D view to edit it. ${esc(DEFAULT_LAYOUT_PROVENANCE)}</div>
-    ${o ? `<div class="panel" style="padding:10px;margin:8px 0"><b>${esc(o.label || o.type)}</b> <span class="faint">(${esc(o.type)}, id ${esc(o.id)})</span>
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px">${num('x')}${num('y')}${num('rot', 5)}${num('w')}${num('d')}${num('h')}</div>
-      <label style="font-size:12px"><input type="checkbox" data-lo="measured" ${o.measured ? 'checked' : ''} ${canEdit ? '' : 'disabled'}> position and size tape-measured</label>
-      ${canEdit ? `<div style="display:flex;gap:6px;margin-top:6px"><button class="btn sm" id="lmove">Move: click the floor</button><button class="btn sm ghost" id="ldel">${icon('trash', 'sm')}Delete</button></div>` : ''}</div>`
-      : '<div class="faint" style="margin:8px 0">No object selected.</div>'}
-    ${canEdit ? `<div style="display:flex;gap:6px;align-items:center"><select class="input sm" id="ltype">${TYPES.map(t => `<option>${t}</option>`).join('')}</select>
-      <button class="btn sm" id="ladd">${icon('plus', 'sm')}Add at room centre</button></div>
-      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn ghost" id="lreset">Reset to approximate default</button><div style="flex:1"></div>
-      <button class="btn primary" id="lsave">${icon('save', 'sm')}Save layout</button></div>` : ''}
-    <div class="faint" style="font-size:12px;margin-top:8px">${layout.filter(x => x.measured).length} measured / ${layout.length} objects · revision ${layoutRev}</div>`;
-  if (o) $$('[data-lo]', el).forEach(i => i.addEventListener('change', () => applyChange(() => { o[i.dataset.lo] = i.type === 'checkbox' ? i.checked : Number(i.value); })));
-  if (!canEdit) return;
-  if (o) { $('#lmove', el).addEventListener('click', () => { layoutMove = o.id; setView(true); toast('Click the new position on the floor.'); });
-    $('#ldel', el).addEventListener('click', () => { layout = layout.filter(x => x !== o); selected = null; dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); }); }
-  $('#ladd', el).addEventListener('click', () => { const t = $('#ltype', el).value;
-    const n = {id: t + Date.now().toString(36), type: t, label: t, x: zs.room.width_m / 2, y: zs.room.depth_m / 2, w: 1, d: 0.6, h: 1, rot: 0, measured: false};
-    layout.push(n); selected = {kind: 'object', id: n.id}; dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); });
-  $('#lreset', el).addEventListener('click', () => { layout = DEFAULT_LAYOUT.map(x => ({...x})); dirtyLayout = true; viewer && viewer.setLayout(layout); paintLayout(); });
-  $('#lsave', el).addEventListener('click', saveLayout);
-}
-
-// ------------------------------------------------------------------ side-by-side cameras (admin: fresh stills)
-function paintCameras() {
-  const el = $('#side', root);
-  if (!canEdit) { el.innerHTML = '<div class="faint">Camera stills are available to administrators. Live video is on the Live page.</div>'; return; }
-  el.innerHTML = `<button class="btn sm" id="cref">${icon('refresh', 'sm')}Capture both cameras now</button><div id="cimgs" style="margin-top:8px"></div>`;
-  $('#cref', el).addEventListener('click', async () => {
-    const out = [];
-    for (const cam of data.cameras) {
-      try { const s = await api(`/api/spatial/snapshot/${encodeURIComponent(cam)}`, {method: 'POST', body: {}});
-        const cal = ((data.calibration || {})[cam] || {});
-        const use = cal.validated && cal.validated.Hinv ? cal.validated : cal.approximate && cal.approximate.Hinv ? cal.approximate : null;
-        const sx = s.source_size[0] / s.processed_size[0], sy = s.source_size[1] / s.processed_size[1];
-        const zp = use ? worldZones().filter(z => z.enabled).map(z => z.polygon.map(([x, y]) => projectH(use.Hinv, x, y)).map(([u, v]) => `${u * sx},${v * sy}`).join(' ')) : [];
-        out.push(`<div style="margin-bottom:8px"><b>${esc(cam)}</b> <span class="faint" style="font-size:12px">${fmtT(s.captured_at)} · ${use ? use.tier + ' zones overlay' : 'no calibration: zones cannot be drawn'}</span>
-          <div style="position:relative"><img src="${s.url}" style="width:100%;display:block" alt="${esc(cam)}">
-          <svg viewBox="0 0 ${s.source_size[0]} ${s.source_size[1]}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%">
-          ${zp.map(p => `<polygon points="${p}" fill="rgba(255,77,79,.2)" stroke="#ff4d4f" stroke-width="6"/>`).join('')}</svg></div></div>`);
-      } catch (e) { out.push(`<div class="faint">${esc(cam)}: ${esc(e.message)}</div>`); }
-    }
-    $('#cimgs', el).innerHTML = out.join('');
-  });
 }
 
 // ------------------------------------------------------------------ events + review
@@ -673,6 +556,5 @@ function draw2d() {
   const P = (x, y) => [20 + x * s, r.height - 20 - y * s];
   g.fillStyle = '#c9a67a'; g.fillRect(...P(0, zs.room.depth_m), zs.room.width_m * s, zs.room.depth_m * s);
   for (const o of layout) { const [x, y] = P(o.x - o.w / 2, o.y + o.d / 2); g.fillStyle = '#2a2c30'; g.fillRect(x, y, o.w * s, o.d * s); }
-  for (const z of worldZones()) { g.beginPath(); z.polygon.forEach((p, i) => i ? g.lineTo(...P(...p)) : g.moveTo(...P(...p))); g.closePath(); g.fillStyle = 'rgba(255,77,79,.3)'; g.fill(); }
   for (const e of people.values()) { const [x, y] = P(...e.target); g.fillStyle = hex((ACT[activityOf(e, false)] || ACT.unknown)[1]); g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill(); }
 }
