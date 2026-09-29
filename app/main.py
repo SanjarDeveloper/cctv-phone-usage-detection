@@ -207,6 +207,7 @@ class App:
             self._import_legacy_alignments()
             self.spatial = SpatialService(self.calib_store, self.W, self.H, self.cfg.get("spatial") or {})
             self.zones = ZoneEngine(self.zone_store.load([c.name for c in self.cams]), zc)
+            self.spatial.room = (self.zones.zs.room.width_m, self.zones.zs.room.depth_m)
             n = self.zone_store.reconcile_open()
             if n:
                 log.info("danger zones: %d visit(s) left open by the previous process closed as 'restart'", n)
@@ -602,8 +603,16 @@ class App:
                         view[okey[3]]["states"].append("possible_estimated")
             if mono - self._spatial_pub.get(cam.name, 0.0) >= 0.2:          # <= 5 Hz per camera to the twin
                 self._spatial_pub[cam.name] = mono
+                pv = self.spatial.view(obs)
+                pose = {t["id"]: t["state"] for m in (self.posture.view() if self.posture is not None else [])
+                        if m.get("camera") == cam.name for t in m.get("tracks", [])}
+                for p in pv:                                               # what the detectors say about this person now
+                    k = keys.get(p["tid"])
+                    ep = self.mgr.episode_of(k) if k is not None else None
+                    p["phone"] = ep.state if ep is not None and ep.state in (ACTIVE, CANDIDATE) else None
+                    p["rest"] = pose.get(p["tid"]) if pose.get(p["tid"]) in ("possible_sleeping_posture", "recovering") else None
                 server.hub.publish({"type": "spatial", "camera": cam.name, "t": wall, "epoch": cam.epoch,
-                                    "frame": int(fm.frame_num), "people": self.spatial.view(obs)})
+                                    "frame": int(fm.frame_num), "people": pv})
             self.lat.setdefault("spatial_ms", Lat()).add((time.perf_counter() - t0) * 1000)
             return view
         except Exception:
@@ -793,6 +802,8 @@ class App:
             self._on_transitions(self.fpi.tick(now), "fpi")
             if self.zones is not None:
                 self.zones.tick(now, time.time())
+            if getattr(self, "spatial", None) is not None:
+                self.spatial.maybe_reload(now)
             if now - getattr(self, "_forget_t", 0.0) > 30:
                 self._forget_t = now
                 alive = {ep.key for ep in self.mgr.episodes()} | {
@@ -1140,7 +1151,8 @@ class App:
                                "appearance_links", "errors")} if self.reid else None),
                     "reid_copy_ms": self.lat["reid_copy_ms"].summary() if "reid_copy_ms" in self.lat else None,
                     "spatial_ms": self.lat["spatial_ms"].summary() if "spatial_ms" in self.lat else None,
-                    "zones": ({"spatial": dict(self.spatial.stats), "engine": dict(self.zones.stats),
+                    "zones": ({"spatial": dict(self.spatial.stats), "people": dict(self.spatial.last_people),
+                               "engine": dict(self.zones.stats),
                                "worker": self.zone_worker.health() if self.zone_worker else None,
                                "coverage": {z["id"]: z["coverage"] for z in self.zone_health()["zones"]}}
                               if self.zones is not None else None)}

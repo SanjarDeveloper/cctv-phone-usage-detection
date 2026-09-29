@@ -95,7 +95,7 @@ export function buildAvatar(color = 0xe8e8e8) {
 }
 
 // Pose from an ESTIMATED state - a visualization, not motion capture. Phase drives only the walking cycle.
-export function poseAvatar(av, state, phase) {
+export function poseAvatar(av, state, phase, act) {
   const p = av.userData.parts;
   for (const k of Object.keys(p)) if (p[k].rotation) p[k].rotation.set(0, 0, 0);
   p.hips.position.y = 0.95; p.chest.rotation.set(0, 0, 0);
@@ -109,6 +109,8 @@ export function poseAvatar(av, state, phase) {
   } else if (state === 'reclining') {
     p.hips.position.y = 0.45; p.chest.rotation.x = -1.1; p.lThigh.rotation.x = p.rThigh.rotation.x = -1.2; p.lShin.rotation.x = p.rShin.rotation.x = 1.0;
   }
+  if (act === 'phone') { p.rArm.rotation.x = -1.35; p.rFore.rotation.x = -1.6; }              // phone raised in one hand
+  else if (act === 'working') { p.lArm.rotation.x = p.rArm.rotation.x = -0.95; p.lFore.rotation.x = p.rFore.rotation.x = -0.45; }   // hands on the desk
 }
 
 export function makeLabel(text, bg = 'rgba(20,20,20,.85)') {

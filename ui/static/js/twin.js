@@ -26,7 +26,7 @@ export async function mount(el) {
       THREEmod = mod;
       viewer = mod.createViewer($('#v3d', root), {onPick, onEdit});
       if (viewer) viewer.setEditable(canEdit);
-      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected};   // test hook (like live.js __nmDebug)
+      window.__nmTwin = {viewer, layout: () => layout, selected: () => selected, onMsg: m => onMsg(m), people: () => people};   // test hook (like live.js __nmDebug)
     } catch (e) { viewer = null; }
   }
   if (!viewer) { fallback = true; $('#v3d', root).innerHTML = `<canvas id="c2d" style="width:100%;height:100%;cursor:crosshair"></canvas>`;
@@ -42,6 +42,7 @@ export async function mount(el) {
   timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(worldZones(), statusById()); }).catch(() => {}); }, 10000),
               setInterval(prunePeople, 500));
   if (viewer) viewer.onFrame(animate); else timers.push(setInterval(draw2d, 200));
+  timers.push(setInterval(paintLegend, 700));
 }
 
 export function unmount() {
@@ -82,6 +83,7 @@ function render() {
         <button class="btn sm" id="edDup" title="Duplicate (D)">Duplicate</button><button class="btn sm ghost" id="edDel" title="Delete (Del)">${icon('trash', 'sm')}Delete</button>
         <button class="btn sm ghost" id="edUndo" title="Undo (Ctrl+Z)">Undo</button><div style="flex:1"></div>
         <span id="edState" class="faint" style="font-size:12px"></span><button class="btn sm primary" id="edSave">${icon('save', 'sm')}Save layout</button></div>` : ''}
+      <div id="plegend" style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:6px 12px"></div>
       <div id="v3d" style="height:520px;position:relative;background:#14171a" tabindex="0" aria-label="3D office view. Drag to orbit, right-drag to pan, wheel to zoom. Click furniture to select; M move, R rotate, S resize, D duplicate, Delete, arrows nudge, Q/E turn, Esc deselect."></div>
       <div class="faint" id="vmsg" style="font-size:12px;padding:6px 12px"></div>
     </div>
@@ -149,6 +151,46 @@ function disposePerson(e) {
   for (const n of [e.av, e.label, e.ring, e.trailLine]) if (n) { n.parent && n.parent.remove(n); THREEmod.disposeTree(n); }
 }
 
+// What each figure is doing. Every label is an ESTIMATE from position, body pose and the phone / sleep detectors.
+const ACT = {
+  walking: ['Walking', 0x5cc8ff, 0xffffff], standing: ['Standing', 0xaab4c0, 0xffffff], sitting: ['Sitting', 0x7fd6b4, 0xffffff],
+  working: ['Working at desk', 0x6fdc8c, 0xd2f5da], phone: ['On phone', 0xff6b6b, 0xffc4c4],
+  resting: ['Resting posture (possible)', 0xb48cff, 0xe0d2ff], reclining: ['Reclining', 0xb48cff, 0xe0d2ff],
+  unknown: ['Position only', 0x77808c, 0xd0d4da]};
+const hex = n => '#' + n.toString(16).padStart(6, '0');
+const shade = n => `rgba(${(n >> 16 & 255) * .5 | 0},${(n >> 8 & 255) * .5 | 0},${(n & 255) * .5 | 0},.92)`;   // dark label of the activity colour
+
+function deskDistance(x, y) {                                            // metres from a point to the nearest desk footprint
+  let best = Infinity;
+  for (const o of layout) {
+    if (o.type !== 'desk') continue;
+    const th = (o.rot || 0) * Math.PI / 180, dx = x - o.x, dy = y - o.y;
+    const lx = dx * Math.cos(th) + dy * Math.sin(th), lz = dx * Math.sin(th) - dy * Math.cos(th);   // inverse of the layout rotation
+    best = Math.min(best, Math.hypot(Math.max(Math.abs(lx) - o.w / 2, 0), Math.max(Math.abs(lz) - o.d / 2, 0)));
+  }
+  return best;
+}
+
+function activityOf(e, stale) {
+  const p = e.data;
+  if (stale) return 'unknown';
+  if (p.phone === 'active') return 'phone';
+  if (p.rest) return 'resting';
+  if (p.state === 'sitting' && deskDistance(e.pos[0], e.pos[1]) <= 1.2) return 'working';
+  return ACT[p.state] ? p.state : 'unknown';
+}
+
+function paintLegend() {
+  const el = $('#plegend', root); if (!el) return;
+  const now = performance.now() / 1000, n = {};
+  for (const e of people.values()) if (now - e.recv <= 2.0) { const a = e.act || 'unknown'; n[a] = (n[a] || 0) + 1; }
+  const total = Object.values(n).reduce((a, b) => a + b, 0);
+  el.innerHTML = `<span class="faint" style="font-size:12px">${total ? `${total} live · ` : 'Nobody in view · '}estimated</span>` +
+    Object.entries(ACT).filter(([k]) => k !== 'reclining').map(([k, [lab, col]]) =>
+      `<span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;opacity:${n[k] ? 1 : .45}">` +
+      `<i style="width:9px;height:9px;border-radius:50%;background:${hex(col)};display:inline-block"></i>${esc(lab)}${n[k] ? ` <b>${n[k]}</b>` : ''}</span>`).join('');
+}
+
 let phase = 0;
 function animate() {
   const T = viewer.THREE, now = performance.now() / 1000;
@@ -168,7 +210,10 @@ function animate() {
     const [rx, ry, rz] = worldToRender(e.pos[0], e.pos[1], 0);
     e.av.position.set(rx, ry, rz);
     const st = stale ? 'unknown' : p.state;
-    THREEmod.poseAvatar(e.av, st, st === 'walking' ? phase : 0);
+    const act = activityOf(e, stale);
+    e.act = act;
+    THREEmod.poseAvatar(e.av, act === 'resting' ? 'reclining' : (act === 'working' ? 'sitting' : st), st === 'walking' ? phase : 0, act);
+    e.av.userData.mat.color.setHex(ACT[act][2]); e.ring.material.color.setHex(ACT[act][1]);
     if (p.state === 'walking' && !stale && e.trail.length > 1) {             // face along measured motion only
       const a = e.trail[e.trail.length - 2], b = e.trail[e.trail.length - 1];
       if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 0.05) e.av.rotation.y = Math.atan2(b[0] - a[0], b[1] - a[1]);
@@ -176,10 +221,10 @@ function animate() {
     e.av.userData.mat.opacity = stale ? Math.max(0.15, 0.6 - (age - 2) * 0.05) : (p.auth ? 1 : 0.6);
     const sig = Math.max(0.15, p.sigma || 0.5);
     e.ring.position.set(rx, 0.015, rz); e.ring.scale.setScalar(sig);
-    const text = `${p.cam} #${p.tid} · ${st}${st !== 'unknown' ? ` ${Math.round(p.state_conf * 100)}%` : ''} · ${age.toFixed(1)} s${p.auth ? '' : ' · estimated'}`;
+    const text = `${ACT[act][0]} · ${p.cam} #${p.tid}${stale ? ` · lost ${Math.round(age)} s` : ''}${p.auth ? '' : ' · est.'}`;
     if (e.labelText !== text && (!e.labelAt || now - e.labelAt > 0.5)) {
       if (e.label) { e.label.parent.remove(e.label); THREEmod.disposeTree(e.label); }
-      e.label = THREEmod.makeLabel(text, p.auth ? 'rgba(20,20,20,.85)' : 'rgba(70,70,90,.85)'); viewer.groups.people.add(e.label);
+      e.label = THREEmod.makeLabel(text, shade(ACT[act][1])); viewer.groups.people.add(e.label);
       e.labelText = text; e.labelAt = now;
     }
     if (e.label) e.label.position.set(rx, 2.0, rz);
@@ -304,7 +349,7 @@ function paintStatus() {
   const cams = Object.entries(h.cameras || {});
   el.innerHTML = `
     ${sel ? `<div class="panel" style="margin-bottom:10px;padding:10px"><b>${esc(sel.data.cam)} #${sel.data.tid}</b> (anonymous local track, gen ${sel.data.gen})
-      <div class="faint" style="font-size:12px">state ${esc(sel.data.state)} (${Math.round(sel.data.state_conf * 100)}% · estimated, not motion capture)
+      <div class="faint" style="font-size:12px">${esc((ACT[sel.act || sel.data.state] || ACT.unknown)[0])} · body state ${esc(sel.data.state)} (${Math.round(sel.data.state_conf * 100)}% · estimated, not motion capture)
       · position ${sel.data.auth ? 'validated calibration' : 'estimated (' + esc(sel.data.src) + ')'} ± ${sel.data.sigma ?? '?'} m
       · observed ${fmtT(sel.data.t)} (${esc(TZ)})${sel.data.pid ? ' · confirmed identity' : ''}</div></div>` : ''}
     <h3 style="margin:0 0 6px">Coverage</h3>
@@ -503,5 +548,5 @@ function draw2d() {
   g.fillStyle = '#c9a67a'; g.fillRect(...P(0, zs.room.depth_m), zs.room.width_m * s, zs.room.depth_m * s);
   for (const o of layout) { const [x, y] = P(o.x - o.w / 2, o.y + o.d / 2); g.fillStyle = '#2a2c30'; g.fillRect(x, y, o.w * s, o.d * s); }
   for (const z of worldZones()) { g.beginPath(); z.polygon.forEach((p, i) => i ? g.lineTo(...P(...p)) : g.moveTo(...P(...p))); g.closePath(); g.fillStyle = 'rgba(255,77,79,.3)'; g.fill(); }
-  for (const e of people.values()) { const [x, y] = P(...e.target); g.fillStyle = e.data.auth ? '#fff' : '#9aa4b2'; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill(); }
+  for (const e of people.values()) { const [x, y] = P(...e.target); g.fillStyle = hex((ACT[activityOf(e, false)] || ACT.unknown)[1]); g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill(); }
 }

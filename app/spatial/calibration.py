@@ -167,6 +167,12 @@ class CalibrationStore:
             self.state.pop(cal.camera, None)
         return cal
 
+    def signature(self) -> tuple:
+        """Cheap change detector: the running service reloads when another process (or the API) saved a calibration."""
+        with self._lock:
+            r = self.db.execute("SELECT COUNT(*), COALESCE(MAX(created), 0), COALESCE(SUM(active), 0) FROM spatial_calibration").fetchone()
+        return tuple(r)
+
     def active(self) -> dict:
         """{camera: {"approximate": cal|None, "validated": cal|None}}"""
         out: dict = {}

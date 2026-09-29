@@ -2,8 +2,9 @@
 
 Independent of zones.enabled: the twin receives positions whenever a camera has any calibration tier; monitoring
 consumers (zones, identity geometry) use only `authoritative` observations. Motion state per local track:
-  walking   authoritative positions moving >= walk_mps over >= motion_window_s
-  standing  authoritative, low motion, standing geometry
+  walking   positions moving >= walk_mps over >= motion_window_s (ESTIMATED positions are smoothed over 3 samples and
+            need a 0.5 m displacement, because an approximate calibration and a hidden-feet box bottom jitter)
+  standing  low motion, standing geometry
   sitting / reclining  body geometry only - UNVALIDATED; reported only if `posture_states` is enabled, else unknown
   unknown   otherwise (never inferred from low motion or chair locations)
 """
@@ -25,7 +26,11 @@ class SpatialService:
         self.lock = threading.Lock()
         self.cals = store.active()
         self.configure(cfg or {})
-        self._hist: dict[tuple, deque] = {}        # track key -> (t, world) authoritative positions
+        self._hist: dict[tuple, deque] = {}        # track key -> (t, world) positions (authoritative or estimated)
+        self.room: tuple | None = None             # (width_m, depth_m): estimated positions outside it are dropped
+        self.last_people: dict[str, list] = {}     # camera -> [[tid, x, y, state]] of the latest frame (diagnostics only)
+        self._sig = store.signature()
+        self._sig_chk = 0.0
         self._last_t: dict[tuple, float] = {}
         self.stats = {"observations": 0, "authoritative": 0, "estimated": 0, "unknown": 0, "predicted": 0,
                       "stale": 0, "out_of_order": 0, "outside_region": 0}
@@ -39,6 +44,16 @@ class SpatialService:
     def reload(self):
         with self.lock:
             self.cals = self.store.active()
+
+    def maybe_reload(self, now: float):
+        """Every 5 s: pick up a calibration saved by another process (script, API) without a restart."""
+        if now - self._sig_chk < 5.0:
+            return
+        self._sig_chk = now
+        sig = self.store.signature()
+        if sig != self._sig:
+            self._sig = sig
+            self.reload()
 
     def calibration_status(self, camera: str) -> dict:
         c = self.cals.get(camera) or {}
@@ -84,6 +99,10 @@ class SpatialService:
                     auth = inside and ge.source == "ground_contact" and bool(det)
                 elif world is not None:
                     reasons.append("approximate_calibration")
+                    if self.room and not (-0.6 <= world[0] <= self.room[0] + 0.6 and -0.6 <= world[1] <= self.room[1] + 0.6):
+                        world, sig = None, None                # a floor point outside the room is a mapping artefact
+                        self.stats["outside_region"] += 1
+                        reasons.append("outside_room")
             if not det:
                 self.stats["predicted"] += 1
                 reasons.append("tracker_prediction")
@@ -94,7 +113,7 @@ class SpatialService:
                             None if ge.px is None else (ge.px[0] / self.W, ge.px[1] / self.H), ge.sigma_px / self.W)
             self.stats["observations"] += 1
             self.stats["authoritative" if auth else ("unknown" if world is None else "estimated")] += 1
-            if auth:
+            if world is not None and det and ge.source != "unknown":
                 h = self._hist.setdefault(key, deque(maxlen=40))
                 h.append((t, world))
             out.append(o)
@@ -107,15 +126,26 @@ class SpatialService:
     def motion_state(self, o: Observation) -> tuple[str, float]:
         """(state, confidence) for the viewer - measured motion; posture only if enabled (unvalidated)."""
         h = self._hist.get(o.key)
-        if o.authoritative and h and len(h) >= 3:
+        if o.world is not None and h and len(h) >= 3:
             old = [p for p in h if o.t - p[0] >= self.motion_window_s]
             if old:
-                t0, w0 = old[-1]
-                sp = math.dist(w0, o.world) / max(1e-3, o.t - t0)
-                if sp >= self.walk_mps:
-                    return "walking", min(1.0, 0.5 + 0.1 * len(h))
+                if o.authoritative:
+                    t0, w0 = old[-1]
+                    dist, dt = math.dist(w0, o.world), max(1e-3, o.t - t0)
+                    moving = dist / dt >= self.walk_mps
+                else:                                          # estimated: smooth, and require a real displacement
+                    i = h.index(old[-1])
+                    early = [p[1] for p in list(h)[max(0, i - 2):i + 1]]
+                    late = [p[1] for p in list(h)[-3:]]
+                    e = (sum(w[0] for w in early) / len(early), sum(w[1] for w in early) / len(early))
+                    l = (sum(w[0] for w in late) / len(late), sum(w[1] for w in late) / len(late))
+                    t_e = old[-1][0]
+                    dist, dt = math.dist(e, l), max(1e-3, o.t - t_e)
+                    moving = dist >= 0.5 and dist / dt >= self.walk_mps
+                if moving:
+                    return "walking", min(1.0 if o.authoritative else 0.7, 0.5 + 0.1 * len(h))
                 if o.posture_hint == "standing":
-                    return "standing", 0.6
+                    return "standing", 0.6 if o.authoritative else 0.4
         if self.posture_states and o.posture_hint in ("sitting", "reclining"):
             return o.posture_hint, 0.3                  # unvalidated geometry heuristic
         return "unknown", 0.0
@@ -129,9 +159,12 @@ class SpatialService:
         out = []
         for o in obs:
             st, conf = self.motion_state(o)
+            self.last_people.setdefault(o.camera, [])
             out.append({"cam": o.camera, "epoch": o.epoch, "tid": o.tracker_id, "gen": o.gen, "frame": o.frame,
                         "t": o.wall, "world": None if o.world is None else [round(o.world[0], 3), round(o.world[1], 3)],
                         "sigma": o.sigma_m, "src": o.source, "auth": o.authoritative, "det": o.detection_backed,
                         "calib": o.calibration, "state": st, "state_conf": round(conf, 2),
                         "pid": o.global_uid and o.global_uid[:8]})
+        if obs:
+            self.last_people[obs[0].camera] = [[p["tid"], p["world"][0], p["world"][1], p["state"]] for p in out if p["world"]][:6]
         return out

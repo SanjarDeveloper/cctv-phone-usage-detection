@@ -757,6 +757,7 @@ def zones_put(body: dict = Body(...), p: Principal = Depends(admin)):
     except (ValueError, TypeError, KeyError) as e:
         raise HTTPException(400, str(e)[:200])
     c.zones.set_zoneset(zs, time.time())
+    c.spatial.room = (zs.room.width_m, zs.room.depth_m)
     return {"ok": True, "version": zs.version, "zoneset": zs.to_dict()}
 
 
