@@ -166,5 +166,9 @@ class SpatialService:
                         "calib": o.calibration, "state": st, "state_conf": round(conf, 2),
                         "pid": o.global_uid and o.global_uid[:8]})
         if obs:
-            self.last_people[obs[0].camera] = [[p["tid"], p["world"][0], p["world"][1], p["state"]] for p in out if p["world"]][:6]
+            byid = {o.tracker_id: o for o in obs}
+            self.last_people[obs[0].camera] = [
+                [p["tid"], p["world"][0], p["world"][1], p["state"], p["src"],
+                 None if byid[p["tid"]].foot is None else [round(byid[p["tid"]].foot[0] * self.W), round(byid[p["tid"]].foot[1] * self.H)],
+                 [round(v) for v in byid[p["tid"]].box]] for p in out if p["world"]][:6]
         return out
