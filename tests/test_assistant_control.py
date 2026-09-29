@@ -23,11 +23,11 @@ def test_parser_commands_and_non_commands():
     assert parse("Turn on danger zone entry notification in telegram")["changes"] == {"zones.telegram_enabled": True}
     assert parse("выключи обнаружение телефона")["changes"] == {"phone.enabled": False}
     assert parse("telefon aniqlashni o'chir")["changes"] == {"phone.enabled": False}
-    assert parse("turn off telegram alerts")["changes"] == {"alerting.telegram_enabled": False, "zones.telegram_enabled": False}
     assert parse("hide the sleep overlay")["client"] == {"overlay": {"sleep": False}}
     assert parse("show the longest incidents today") is None
     assert parse("please turn off the sleep overlay")["client"] == {"overlay": {"sleep": False}}
-    assert parse("enable sleep telegram alerts")["kind"] == "unsupported"
+    assert parse("enable sleep telegram alerts")["changes"] == {"sleep_alerts.telegram_enabled": True}
+    assert parse("turn off telegram alerts")["changes"]["sleep_alerts.telegram_enabled"] is False
     for q in ("when did phone use stop?", "how many incidents today", "who started using the phone first"):
         assert parse(q) is None, q
 

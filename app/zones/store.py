@@ -152,6 +152,48 @@ class ZoneStore:
             r["zone_polygon"] = json.loads(r["zone_polygon"]) if r.get("zone_polygon") else None
         return rows
 
+    def search(self, *, since=None, until=None, camera=None, review=None, delivery=None, cameras=None,
+               offset: int = 0, limit: int = 25) -> dict:
+        """Incidents page: bounded, filtered, newest first -> {items, total, offset, limit}."""
+        where, args = [], []
+        if since is not None:
+            where.append("COALESCE(qualified_at, at)>=?"); args.append(since)
+        if until is not None:
+            where.append("COALESCE(qualified_at, at)<?"); args.append(until)
+        if camera:
+            where.append("camera=?"); args.append(camera)
+        if review == "unreviewed":
+            where.append("review IS NULL")
+        elif review:
+            where.append("review=?"); args.append(review)
+        if delivery == "not_sent":
+            where.append("COALESCE(delivery,'') NOT IN ('queued')")
+        elif delivery:
+            where.append("delivery=?"); args.append(delivery)
+        if cameras is not None:
+            cams = sorted(cameras)
+            where.append("camera IN (%s)" % (",".join("?" * len(cams)) or "NULL")); args += cams
+        w = (" WHERE " + " AND ".join(where)) if where else ""
+        limit, offset = max(1, min(int(limit), 100)), max(0, int(offset))
+        with self._lock:
+            total = self.db.execute("SELECT COUNT(*) FROM zone_events" + w, args).fetchone()[0]
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM zone_events" + w + " ORDER BY COALESCE(qualified_at, at) DESC, id DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset))]
+        for r in rows:
+            r["has_image"] = bool(r.pop("image_path"))
+            r.pop("image_error", None)
+            r["zone_polygon"] = None                       # list rows stay small; the detail call has it
+        return {"items": rows, "total": total, "offset": offset, "limit": limit}
+
+    def count(self, cameras=None) -> int:
+        with self._lock:
+            if cameras is None:
+                return self.db.execute("SELECT COUNT(*) FROM zone_events").fetchone()[0]
+            cams = sorted(cameras)
+            return self.db.execute("SELECT COUNT(*) FROM zone_events WHERE camera IN (%s)" % (",".join("?" * len(cams)) or "NULL"),
+                                   cams).fetchone()[0]
+
     def event(self, eid: int) -> dict | None:
         with self._lock:
             r = self.db.execute("SELECT * FROM zone_events WHERE id=?", (eid,)).fetchone()

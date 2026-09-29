@@ -29,6 +29,7 @@ VIEW3D = re.compile(r"(?:\b3d\b|3д|three.?d)", re.I)
 LABELS = {
     "phone.enabled": "Phone detection",
     "sleep_posture.enabled": "Sleep / posture detection",
+    "sleep_alerts.telegram_enabled": "Sleeping-posture alerts in Telegram",
     "zones.enabled": "Danger-zone monitoring",
     "alerting.telegram_enabled": "Telegram alerts for phone use",
     "zones.telegram_enabled": "Danger-zone entry notifications in Telegram",
@@ -88,16 +89,14 @@ def parse(question: str) -> dict | None:
         return {"kind": "set", "changes": {"spatial.viewer_3d": val}}
     tg = bool(TG.search(q))
     if SLEEP.search(q):
-        if tg:
-            return {"kind": "unsupported", "text": "Sleep / posture detection is experimental and dashboard-only; it never "
-                                                   "sends Telegram messages. I can turn the detection itself on or off."}
-        return {"kind": "set", "changes": {"sleep_posture.enabled": val}}
+        return {"kind": "set", "changes": {"sleep_alerts.telegram_enabled" if tg else "sleep_posture.enabled": val}}
     if ZONE.search(q):
         return {"kind": "set", "changes": {"zones.telegram_enabled" if tg else "zones.enabled": val}}
     if PHONE.search(q):
         return {"kind": "set", "changes": {"alerting.telegram_enabled" if tg else "phone.enabled": val}}
     if tg:                                                  # "turn off telegram alerts" = every Telegram alert
-        return {"kind": "set", "changes": {"alerting.telegram_enabled": val, "zones.telegram_enabled": val}}
+        return {"kind": "set", "changes": {"alerting.telegram_enabled": val, "zones.telegram_enabled": val,
+                                           "sleep_alerts.telegram_enabled": val}}
     return {"kind": "clarify", "text": "Which service? Phone detection, sleep/posture detection, danger-zone monitoring, "
                                        "Telegram alerts (phone or danger zone), overlays or the 3D view."}
 
@@ -114,6 +113,7 @@ TR = {
     "Phone detection": ("Обнаружение телефона", "Telefonni aniqlash"),
     "Sleep / posture detection": ("Обнаружение сна / позы", "Uyqu / holatni aniqlash"),
     "Danger-zone monitoring": ("Мониторинг опасных зон", "Xavfli zonalarni kuzatish"),
+    "Sleeping-posture alerts in Telegram": ("Оповещения о возможной позе сна в Telegram", "Uyqu holati haqida Telegram xabarlari"),
     "Telegram alerts for phone use": ("Telegram-оповещения об использовании телефона", "Telefon ishlatilishi haqida Telegram xabarlari"),
     "Danger-zone entry notifications in Telegram": ("Уведомления о входе в опасную зону в Telegram", "Xavfli zonaga kirish haqida Telegram xabarlari"),
     "3D office view (Digital twin)": ("3D-вид офиса (цифровой двойник)", "Ofisning 3D ko'rinishi (raqamli egizak)"),

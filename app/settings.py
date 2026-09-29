@@ -66,8 +66,16 @@ SCHEMA = [
     ("Episode rule", "rules.max_wrist_dist_sw", "Phone 'in hand' within N shoulder-widths of a wrist", "float",
      {"min": 0.2, "max": 5, "step": 0.1}, True, "supporting evidence / detector rule"),
     # ---- EXPERIMENTAL possible sleeping posture (dashboard only, never Telegram)
-    ("Possible sleeping posture (experimental)", "sleep_posture.enabled", "Analyse posture on office2 (dashboard only)",
+    ("Possible sleeping posture (experimental)", "sleep_posture.enabled", "Analyse posture on office2",
      "bool", {}, True, "off = no posture analysis at all; person tracking and phone detection are not affected"),
+    ("Possible sleeping posture (experimental)", "sleep_alerts.telegram_enabled", "Send possible-sleeping-posture alerts to Telegram",
+     "bool", {}, True, "one message per event with a snapshot; wording stays 'possible sleeping posture' (a heuristic, "
+                       "not proof of sleep). Off = events stay on the Incidents page only"),
+    ("Possible sleeping posture (experimental)", "sleep_alerts.max_alerts_per_hour", "Sleeping-posture Telegram alerts per hour (max)",
+     "int", {"min": 1, "max": 500}, True, "beyond it events are recorded on the Incidents page but not sent"),
+    ("Possible sleeping posture (experimental)", "sleep_alerts.min_gap_s", "Minimum time between alerts per camera (s)",
+     "float", {"min": 0, "max": 3600, "step": 30}, True,
+     "events closer together stay on the Incidents page (marked Suppressed) - protects the chat from repeats"),
     ("Possible sleeping posture (experimental)", "sleep_posture.episode.threshold_s", "Show after supported evidence of (s)",
      "float", {"min": 3, "max": 120, "step": 1}, True, "experimental heuristic, not a sleep measurement"),
     # ---- EXPERIMENTAL anonymous identity (admin-only shadow; never changes phone incidents or alerts)
@@ -176,7 +184,8 @@ class Settings:
         set_path(cfg, "judge.prompt", get_path(cfg, "judge.prompt", DEFAULT_PROMPT))
         set_path(cfg, "judge.max_tokens", get_path(cfg, "judge.max_tokens", 4))
         set_path(cfg, "alerting.telegram_enabled", get_path(cfg, "alerting.telegram_enabled", True))
-        for k, v in (("phone.enabled", True), ("sleep_posture.episode.threshold_s", 10.0),     # = code defaults, shown
+        for k, v in (("sleep_alerts.telegram_enabled", True), ("sleep_alerts.max_alerts_per_hour", 20),
+                     ("sleep_alerts.min_gap_s", 300.0), ("phone.enabled", True), ("sleep_posture.episode.threshold_s", 10.0),     # = code defaults, shown
                      ("reid.engine.appearance_auto_confirm", False), ("reid.engine.app_confirm", 0.75),
                      ("zones.enabled", True), ("zones.telegram_enabled", False), ("zones.max_alerts_per_hour", 30),
                      ("spatial.posture_states", False), ("spatial.viewer_3d", False)):

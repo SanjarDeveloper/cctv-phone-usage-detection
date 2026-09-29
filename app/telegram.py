@@ -210,6 +210,19 @@ class Telegram:
         self._wake.set()
         return "queued"
 
+    def enqueue_sleep(self, posture_event_id: int, caption: str, image_path: str | None) -> str:
+        """Possible-sleeping-posture alert (experimental): its own outbox kind ('sleep') - never counted as a phone
+        incident / phone alert limit. The Open button leads to the Sleep tab of the Incidents page."""
+        if not self.configured:
+            return "off"
+        payload = {"caption": caption, "photo": image_path or ""}
+        if self.public_url and self.public_url.startswith("https://"):
+            url = self.public_url.rstrip("/") + f"/#/incidents/sleep/{posture_event_id}"
+            payload["keyboard"] = json.dumps({"inline_keyboard": [[{"text": "🖥 Open", "web_app": {"url": url}}]]})
+        self.store.outbox_add(posture_event_id, self.chat_ids, "sleep", OUTBOX_ALERT, payload)
+        self._wake.set()
+        return "queued"
+
     def enqueue_end(self, event_id, camera, track_id, started_at, ended_at, active_use_s):
         if not self.configured:
             return
@@ -241,7 +254,7 @@ class Telegram:
     def send_row(self, row: dict) -> str:
         """Deliver one outbox row. -> 'sent' | 'retry' | 'failed'"""
         p = row["payload"]
-        if row["kind"] in ("alert", "zone"):
+        if row["kind"] in ("alert", "zone", "sleep"):
             try:
                 photo = Path(p["photo"]).read_bytes() if p.get("photo") else None
             except OSError:
@@ -299,6 +312,7 @@ class Telegram:
             try:
                 self.store.outbox_expire("alert", time.time() - self.alert_expire_s)
                 self.store.outbox_expire("zone", time.time() - self.alert_expire_s)
+                self.store.outbox_expire("sleep", time.time() - self.alert_expire_s)
                 row = self.store.outbox_next(time.time())
                 if row is None:
                     self._wake.wait(0.5)

@@ -62,6 +62,7 @@ from app.posture.store import PostureStore  # noqa: E402
 from app.streamhealth import epoch_change, fps_in_window, stream_state  # noqa: E402
 from app.spatial.calibration import CalibrationStore, CameraCalibration  # noqa: E402
 from app.spatial.service import SpatialService  # noqa: E402
+from app.sleep_alerts import SleepNotifier  # noqa: E402
 from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
 from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
@@ -185,6 +186,15 @@ class App:
                                           publish=server.hub.publish)
         except Exception:
             log.exception("sleep_posture disabled: configuration or storage error")
+        # Telegram alerts for possible-sleeping-posture events: a separate notifier OUTSIDE app/posture (that package
+        # never imports Telegram); it only reads new rows and enqueues them as their own outbox kind
+        self.sleep_notifier = None
+        if self.posture is not None:
+            try:
+                self.sleep_notifier = SleepNotifier(self.posture.store, lambda: self.cfg.get("sleep_alerts") or {},
+                                                    self.tg, server.hub.publish).start()
+            except Exception:
+                log.exception("sleep alerts disabled")
         self.reid = self._make_reid()                # same-day anonymous re-identification: SHADOW, off by default
         # spatial layer (one calibration per camera) + danger zones: own worker, own outbox kind, dashboard-only by
         # default; any failure leaves them off and never stops detection (docs/SPATIAL.md, docs/ZONES.md)
@@ -1084,7 +1094,8 @@ class App:
                          "enqueue_ms": self.lat["enqueue_ms"].summary()},
             "telegram": {"ok": tg_ok, **tg, "ack_ms": self.lat["telegram_ack_ms"].summary()},
             # EXPERIMENTAL, never part of the overall status: its failure must not mark detection degraded
-            "sleep_posture": (self.posture.health() if self.posture is not None else {"state": "unavailable"}),
+            "sleep_posture": ({**self.posture.health(), "alerts": self.sleep_notifier.health() if self.sleep_notifier else None}
+                              if self.posture is not None else {"state": "unavailable"}),
             "zones": (self.zone_health() if self.zones is not None else {"enabled": False, "state": "unavailable"}),
             # EXPERIMENTAL, never part of the overall status
             "reid": ({**self.reid.health(), "hook_errors": self.counts.get("reid_errors", 0),

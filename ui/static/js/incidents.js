@@ -1,5 +1,6 @@
 // Incident review: filters (in the URL), bounded pages, detail drawer with review + per-recipient delivery.
 import {$, $$, api, esc, icon, pill, toast, fmtDate, fmtTime, fmtDateTime, fmtDur, ago, REVIEW, DELIVERY, session} from './core.js';
+import * as other from './incidents_other.js';
 
 const PAGE = 25;
 let root = null, cfg = null, state = {}, drawerId = null, lastFocus = null;
@@ -12,7 +13,63 @@ function setQs(p) {
   history.replaceState(null, '', base + (s ? '?' + s : ''));
 }
 
+// ------------------------------------------------------------------ three categories: phone usage | sleep | danger zone
+const TABS = [['phone', 'Phone usage', 'phone', '#/incidents'], ['sleep', 'Sleep detection', 'eye-off', '#/incidents/sleep'],
+              ['zone', 'Danger zone', 'warn', '#/incidents/zone']];
+let shell = null, curType = null, counts = null;
+const typeOf = rest => rest && (rest[0] === 'sleep' || rest[0] === 'zone') ? rest[0] : 'phone';
+
+function tabsHtml(t) {
+  return `<div class="inc-tabs" role="tablist" aria-label="Incident type">${TABS.map(([k, label, ic, href]) =>
+    `<a role="tab" href="${href}" data-tab="${k}" aria-selected="${k === t}" ${k === t ? 'aria-current="page"' : ''}>${icon(ic, 'sm')}<span>${label}</span>` +
+    `<span class="count" id="cnt-${k}" aria-label="events">${counts ? counts[k] ?? '' : ''}</span></a>`).join('')}</div><div id="tab-body"></div>`;
+}
+
+function revealTab() {                                       // narrow screens: keep the active tab in view
+  const a = shell && $('.inc-tabs a[aria-selected="true"]', shell);
+  if (a && a.scrollIntoView) a.scrollIntoView({inline: 'center', block: 'nearest'});
+}
+
+export async function refreshCounts() {
+  try {
+    counts = await api('/api/incidents/summary');
+    for (const k of ['phone', 'sleep', 'zone']) { const e = shell && $('#cnt-' + k, shell); if (e) e.textContent = counts[k]; }
+  } catch { /* the tabs still work without counts */ }
+}
+
 export async function mount(el, rest) {
+  shell = el;
+  const t = typeOf(rest);
+  el.innerHTML = tabsHtml(t);
+  revealTab();
+  refreshCounts();
+  await mountType(t, rest);
+}
+
+async function mountType(t, rest) {
+  curType = t;
+  const body = $('#tab-body', shell);
+  if (t === 'phone') await mountPhone(body, rest); else await other.mount(body, t, rest.slice(1));
+}
+
+export async function update(rest) {
+  const t = typeOf(rest);
+  if (t !== curType) {                                      // switched tab
+    unmount();
+    shell.innerHTML = tabsHtml(t);
+    revealTab();
+    refreshCounts();
+    return mountType(t, rest);
+  }
+  if (t === 'phone') updatePhone(rest); else other.update(rest.slice(1));
+}
+
+export function unmount() {
+  if (curType === 'phone') closeDrawer(true); else if (curType) other.unmount();
+  curType = null;
+}
+
+async function mountPhone(el, rest) {
   root = el;
   cfg = await api('/api/config');
   const q = qs();
@@ -69,15 +126,13 @@ export async function mount(el, rest) {
   $('#prev', el).addEventListener('click', () => { state.page--; load(); });
   $('#next', el).addEventListener('click', () => { state.page++; load(); });
   await load();
-  update(rest);
+  updatePhone(rest);
 }
 
-export function update(rest) {
+function updatePhone(rest) {
   const id = rest && rest[0] ? parseInt(rest[0], 10) : null;
   if (id) openDrawer(id); else closeDrawer(true);
 }
-
-export function unmount() { closeDrawer(true); }
 
 async function load() {
   setQs({...state});

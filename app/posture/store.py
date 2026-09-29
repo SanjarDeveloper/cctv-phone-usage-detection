@@ -24,7 +24,8 @@ import time
 
 REVIEWS = ("possible_resting", "not_resting", "unclear")
 ADDED = {"end_reason": "TEXT", "last_supported_at": "REAL", "discovered_at": "REAL", "epoch": "INTEGER",
-         "image_error": "TEXT"}
+         "image_error": "TEXT", "delivery": "TEXT", "notified_at": "REAL"}
+# delivery: NULL = not handled yet | queued | suppressed | dashboard | historical (older than delivery tracking)
 
 
 class PostureStore:
@@ -71,6 +72,8 @@ class PostureStore:
         for col, typ in ADDED.items():                     # additive migration (rollback-safe)
             if col not in have:
                 self.db.execute(f"ALTER TABLE posture_events ADD COLUMN {col} {typ}")
+        if "delivery" not in have:                         # events recorded before alerts existed are never sent
+            self.db.execute("UPDATE posture_events SET delivery='historical' WHERE delivery IS NULL")
         # not UNIQUE: rows of older releases may repeat an episode id (their session id was 24 bits of the clock)
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_posture_events_episode ON posture_events(episode, session)")
         self.db.commit()
@@ -138,6 +141,74 @@ class PostureStore:
             d.pop("image_error", None)
             out.append(d)
         return out
+
+    def search(self, *, since=None, until=None, camera=None, review=None, delivery=None, cameras=None,
+               offset: int = 0, limit: int = 25) -> dict:
+        """Incidents page: bounded, filtered, newest first -> {items, total, offset, limit}."""
+        where, args = [], []
+        if since is not None:
+            where.append("qualified_at>=?"); args.append(since)
+        if until is not None:
+            where.append("qualified_at<?"); args.append(until)
+        if camera:
+            where.append("camera=?"); args.append(camera)
+        if review == "unreviewed":
+            where.append("review IS NULL")
+        elif review:
+            where.append("review=?"); args.append(review)
+        if delivery == "not_sent":
+            where.append("COALESCE(delivery,'') NOT IN ('queued')")
+        elif delivery:
+            where.append("delivery=?"); args.append(delivery)
+        if cameras is not None:
+            cams = sorted(cameras)
+            where.append("camera IN (%s)" % (",".join("?" * len(cams)) or "NULL")); args += cams
+        w = (" WHERE " + " AND ".join(where)) if where else ""
+        limit, offset = max(1, min(int(limit), 100)), max(0, int(offset))
+        with self._lock:
+            total = self.db.execute("SELECT COUNT(*) FROM posture_events" + w, args).fetchone()[0]
+            rows = self.db.execute("SELECT * FROM posture_events" + w + " ORDER BY qualified_at DESC, id DESC LIMIT ? OFFSET ?",
+                                   (*args, limit, offset)).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            d["reasons"] = json.loads(d["reasons"] or "[]")
+            d.pop("config", None)
+            d["has_image"] = bool(d.pop("image_path"))
+            d.pop("image_error", None)
+            items.append(d)
+        return {"items": items, "total": total, "offset": offset, "limit": limit}
+
+    def count(self, cameras=None) -> int:
+        with self._lock:
+            if cameras is None:
+                return self.db.execute("SELECT COUNT(*) FROM posture_events").fetchone()[0]
+            cams = sorted(cameras)
+            return self.db.execute("SELECT COUNT(*) FROM posture_events WHERE camera IN (%s)" % (",".join("?" * len(cams)) or "NULL"),
+                                   cams).fetchone()[0]
+
+    # ---- Telegram hand-off (read by app/sleep_alerts.py, which lives outside this package)
+    def pending_notify(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute("SELECT id, camera, track_id, qualified_at, supported_s, image_path FROM posture_events"
+                                   " WHERE delivery IS NULL ORDER BY id LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_delivery(self, event_id: int, state: str, notified_at: float | None = None):
+        with self._lock:
+            self.db.execute("UPDATE posture_events SET delivery=?, notified_at=? WHERE id=? AND delivery IS NULL",
+                            (state, notified_at, event_id))
+            self.db.commit()
+
+    def alerts_since(self, t: float) -> int:
+        with self._lock:
+            return self.db.execute("SELECT COUNT(*) FROM posture_events WHERE delivery='queued' AND notified_at>=?", (t,)).fetchone()[0]
+
+    def last_alert_at(self, camera: str, since: float) -> bool:
+        """True when an alert for this camera was queued at or after `since` (the per-camera minimum gap)."""
+        with self._lock:
+            return self.db.execute("SELECT 1 FROM posture_events WHERE camera=? AND delivery='queued' AND notified_at>=? LIMIT 1",
+                                   (camera, since)).fetchone() is not None
 
     def get(self, event_id: int) -> dict | None:
         with self._lock:

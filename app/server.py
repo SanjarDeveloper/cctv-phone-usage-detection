@@ -521,6 +521,69 @@ def _day(s: str | None, end=False):
     return (d.replace(tzinfo=tz) + (timedelta(days=1) if end else timedelta())).timestamp()
 
 
+# ---------------------------------------------------------------- Incidents page: three categories
+# phone usage (events), possible sleeping posture (posture_events), danger zone (zone_events). Same camera-access
+# policy everywhere; the phone list and drawer are unchanged.
+def _range(date_from, date_to):
+    return _day(date_from), _day(date_to, True)
+
+
+def _delivery_state(kind: str, eid: int, stored: str | None) -> str:
+    """What the reader should see for a sleep / zone event: the REAL outbox state, not just 'we queued it'."""
+    if stored == "suppressed":
+        return "suppressed"
+    if stored != "queued":
+        return "not_sent"
+    states = list(_core.store.outbox_delivery(eid, kind).values())
+    if not states:
+        return "pending"
+    ok = sum(s == "sent" for s in states)
+    bad = sum(s in ("failed", "expired") for s in states)
+    if ok == len(states):
+        return "delivered"
+    if bad == len(states):
+        return "failed"
+    return "partial" if ok and bad else "pending"
+
+
+def _with_delivery(kind: str, r: dict) -> dict:
+    for it in r["items"]:
+        it["delivery_state"] = _delivery_state(kind, it["id"], it.get("delivery"))
+    return r
+
+
+@app.get("/api/incidents/summary")
+def incidents_summary(p: Principal = Depends(reader)):
+    cams = cameras_for(p)
+    phone = _core.store.search(judges=("vlm", "yolo"), offset=0, limit=1, cameras=cams)["total"]
+    ps = getattr(_core, "posture", None)
+    zs = getattr(_core, "zone_store", None)
+    return {"phone": phone,
+            "sleep": ps.store.count(cams) if ps is not None else 0,
+            "zone": zs.count(cams) if zs is not None else 0,
+            "sleep_available": ps is not None, "zone_available": zs is not None}
+
+
+@app.get("/api/incidents/sleep")
+def incidents_sleep(date_from: str | None = None, date_to: str | None = None, camera: str | None = None,
+                    review: str | None = None, delivery: str | None = None, offset: int = 0, limit: int = 25,
+                    p: Principal = Depends(viewer)):
+    ps = _posture()
+    since, until = _range(date_from, date_to)
+    return _with_delivery("sleep", ps.store.search(since=since, until=until, camera=camera or None, review=review or None,
+                                                   delivery=delivery or None, cameras=cameras_for(p), offset=offset, limit=limit))
+
+
+@app.get("/api/incidents/zone")
+def incidents_zone(date_from: str | None = None, date_to: str | None = None, camera: str | None = None,
+                   review: str | None = None, delivery: str | None = None, offset: int = 0, limit: int = 25,
+                   p: Principal = Depends(viewer)):
+    c = _zones()
+    since, until = _range(date_from, date_to)
+    return _with_delivery("zone", c.zone_store.search(since=since, until=until, camera=camera or None, review=review or None,
+                                                      delivery=delivery or None, cameras=cameras_for(p), offset=offset, limit=limit))
+
+
 @app.get("/api/incidents")
 def incidents(date_from: str | None = None, date_to: str | None = None, camera: str | None = None,
               review: str | None = None, delivery: str | None = None, status: str | None = None,
@@ -621,6 +684,7 @@ def posture_event(eid: int, p: Principal = Depends(viewer)):
     if not ev:
         raise HTTPException(404)
     ev["has_image"] = bool(ev.pop("image_path", None))
+    ev["delivery_state"] = _delivery_state("sleep", eid, ev.get("delivery"))
     return ev
 
 
@@ -728,6 +792,7 @@ def zone_event(eid: int, p: Principal = Depends(viewer)):
     ev["has_image"] = bool(ev.pop("image_path", None))
     ev.pop("image_error", None)
     ev["reviews"] = c.zone_store.reviews(eid)
+    ev["delivery_state"] = _delivery_state("zone", eid, ev.get("delivery"))
     return ev
 
 
