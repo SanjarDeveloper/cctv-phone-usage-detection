@@ -171,12 +171,20 @@ function deskDistance(x, y) {                                            // metr
   return best;
 }
 
+function stillFor(e, secs) {                                             // no more than 0.6 m of movement over the last `secs` seconds
+  const tr = e.trail || [];
+  if (tr.length < 5) return false;
+  const last = tr[tr.length - 1], from = tr.filter(q => last[2] - q[2] <= secs);
+  return from.length >= 4 && (last[2] - from[0][2]) >= secs * 0.6 && from.every(q => Math.hypot(q[0] - last[0], q[1] - last[1]) <= 0.6);
+}
+
 function activityOf(e, stale) {
   const p = e.data;
   if (stale) return 'unknown';
   if (p.phone === 'active') return 'phone';
   if (p.rest) return 'resting';
-  if (p.state === 'sitting' && deskDistance(e.pos[0], e.pos[1]) <= 1.2) return 'working';
+  // hips hidden behind the desk give no posture, so "sitting or unknown, staying put within 1.2 m of a desk" counts as working
+  if ((p.state === 'sitting' || p.state === 'unknown') && stillFor(e, 3) && deskDistance(e.pos[0], e.pos[1]) <= 1.2) return 'working';
   return ACT[p.state] ? p.state : 'unknown';
 }
 
