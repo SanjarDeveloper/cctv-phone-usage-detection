@@ -4,11 +4,11 @@ used by danger-zone monitoring or identity geometry).
 Method (2026-09-29, by eye): landmarks were picked on a still of each camera (pixels in the 2304x1296 processed frame,
 listed below in a 2000-px-wide display frame) and paired with the position of the same object in the 3D layout
 (revision 10). The layout itself is approximate, so this registers the picture onto THE LAYOUT, not onto tape-measured
-floor. Checked by overlaying the layout on each still and by mapping the people seated in the pictures (they land
-0.1 to 1.2 m from the chairs they sit on). Expected error 0.5 to 1 m. Replace it with measured points (tier 'validated')
+floor. Checked by overlaying the layout on each still and by mapping the people seated in the pictures (after the second
+pass they land 0.2 to 0.7 m from the chairs they sit on). Expected error 0.5 to 1 m. Replace it with measured points (tier 'validated')
 through the Digital twin > Calibrate wizard when the floor has been measured.
 
-  python deploy/release/twin_approx_calibration.py [--db path] [--dry]
+  python deploy/release/twin_approx_calibration.py [--db path] [--dry] [--camera office2]
 """
 import argparse
 import sys
@@ -45,22 +45,45 @@ ANCHORS = {
 }
 
 
+# People seated at their desks at the time of the second pass (2026-09-29 12:20): the foot pixel the system itself uses
+# for them (box bottom, RAW processed-frame pixels, from the pipeline log) paired with the layout chair they sit on
+# (far chair of desk rows 1, 2 and 4). Weighted x6 so seated people, the common case, land on their chairs.
+PEOPLE = {
+    "office2": [(244, 899, 1.20, 3.50), (925, 714, 3.05, 3.45), (1526, 487, 6.45, 3.35)],
+}
+PEOPLE_WEIGHT = 6
+
+
 def build(camera: str) -> CameraCalibration:
     pts = ANCHORS[camera]
     img = [[x * K, y * K] for x, y, _, _ in pts]
     world = [[X, Y] for _, _, X, Y in pts]
-    return CameraCalibration(camera, "approximate", 0, FrameTransform(W, H, W, H).as_dict(), img, world).fit()
+    for px, py, X, Y in PEOPLE.get(camera, []):                  # distinct points: the library rejects duplicates
+        img.append([px, py])
+        world.append([X, Y])
+    cal = CameraCalibration(camera, "approximate", 0, FrameTransform(W, H, W, H).as_dict(), img, world).fit()
+    if cal.status == "approximate" and camera in PEOPLE:          # weighted refit: the people count PEOPLE_WEIGHT times
+        import cv2
+        import numpy as np
+        a = np.array(img + (img[-len(PEOPLE[camera]):]) * (PEOPLE_WEIGHT - 1), np.float64)
+        b = np.array(world + (world[-len(PEOPLE[camera]):]) * (PEOPLE_WEIGHT - 1), np.float64)
+        Hm, _ = cv2.findHomography(a, b, 0)                          # image px -> world m
+        cal.H, cal.Hinv = Hm.tolist(), np.linalg.inv(Hm).tolist()
+        proj = cv2.perspectiveTransform(np.array(img, np.float64)[None], Hm)[0]
+        cal.fit_error_m = round(float(np.linalg.norm(proj - np.array(world), axis=1).mean()), 3)
+    return cal
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=None)
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--camera", default=None, help="only this camera")
     a = ap.parse_args()
     cfg = yaml.safe_load(open("config.yaml"))
     db = a.db or cfg["storage"]["db"]
     store = CalibrationStore(db, "data/calib")
-    for cam in ANCHORS:
+    for cam in ([a.camera] if a.camera else ANCHORS):
         cal = build(cam)
         print(f"{cam}: status={cal.status} mean fit error={cal.fit_error_m} m over {len(cal.fit_img)} landmarks")
         if cal.status != "approximate":
