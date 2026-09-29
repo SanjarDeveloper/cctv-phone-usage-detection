@@ -83,7 +83,7 @@ class ZoneEngine:
             new = {z.id: z for z in zs.zones}
             old = {z.id: z for z in self.zs.zones}
             rule = lambda x: (x.polygon, x.enabled, x.cameras, x.confirm_s, x.exit_s, x.max_gap_s, x.min_obs,  # noqa: E731
-                              x.margin_m, x.max_sigma_m)
+                              x.margin_m, x.max_sigma_m, x.rule)
             for k, v in list(self.visits.items()):
                 z = new.get(v.zone_id)
                 if z is None or z.version != v.zone_version or not z.enabled or \
@@ -163,8 +163,10 @@ class ZoneEngine:
         return out
 
     def _evidence(self, obs, z):
-        if z.space == "image":            # camera-image zone: standing foot contact + a fresh detector box
-            if obs.foot is None or obs.source != "ground_contact" or not obs.detection_backed:
+        if z.space == "image":            # camera-image zone: a fresh detector box and a foot point on the picture
+            if obs.foot is None or not obs.detection_backed or obs.source == "unknown":
+                return None
+            if z.rule != "anyone" and obs.source != "ground_contact":      # default: standing people only (feet + knees seen)
                 return None
             d = signed_distance(obs.foot, z.polygon)
             return "in" if d + obs.foot_sigma < 0 else ("out" if d - obs.foot_sigma > IMAGE_MARGIN else None)

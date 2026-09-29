@@ -5,6 +5,7 @@ import {$, $$, api, esc, icon, live, toast} from './core.js';
 import {DEFAULT_LAYOUT, DEFAULT_LAYOUT_PROVENANCE} from './office_layout.js';
 import {projectH, worldToRender} from './spatial.js';
 import {assignIds, chairFacing} from './layout_ids.js';
+import {openZoneEditor} from './zone_editor.js';
 
 let root, data, zs, zsVersion, layout, layoutRev, canEdit, viewer = null, THREEmod = null, fallback = false;
 let unsub = [], timers = [];
@@ -41,7 +42,7 @@ export async function mount(el) {
       : '2D floor plan (the 3D view is switched off in Settings).'; }
   rebuild();
   unsub.push(live.on(onMsg));
-  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(worldZones(), statusById()); }).catch(() => {}); }, 10000),
+  timers.push(setInterval(() => { if (!dirtyZones && !dirtyLayout && !wiz) load().then(() => { paintStatus(); paintEvents(); if (viewer) viewer.setZones(viewZones(), statusById()); }).catch(() => {}); }, 10000),
               setInterval(prunePeople, 500));
   if (viewer) viewer.onFrame(animate); else timers.push(setInterval(draw2d, 200));
   timers.push(setInterval(paintLegend, 700));
@@ -117,7 +118,7 @@ function setView(top) {
 
 function rebuild() {
   if (!viewer) { draw2d(); return; }
-  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(worldZones(), statusById()); refreshIds(true); applyLayers();
+  viewer.setRoom(zs.room); viewer.setLayout(layout); viewer.setZones(viewZones(), statusById()); refreshIds(true); applyLayers();
   $('#vmsg', root).textContent = `Layout revision ${layoutRev} · ${layout.filter(o => !o.measured).length} of ${layout.length} objects approximate · ` +
     `camera frustums not drawn (no camera intrinsics/extrinsics) · people from ${!data.people_cameras || data.people_cameras === 'all' ? 'all cameras' : data.people_cameras}`;
 }
@@ -332,6 +333,23 @@ function animate() {
 
 const worldZones = () => zs.zones.filter(z => (z.space || 'world') === 'world');   // image zones live on one camera's picture
 
+// Camera-image zones shown in 3D as an ESTIMATED floor patch: picture -> floor through the camera's calibration (approximate is fine
+// for a picture). Skipped when the camera has none or the outline leaves the room (a mapping artefact above the horizon).
+function imagePatches() {
+  const out = [], fw = (data.frame || {}).width || 2304, fh = (data.frame || {}).height || 1296;
+  for (const z of zs.zones) {
+    if (z.space !== 'image' || !(z.cameras || []).length) continue;
+    const c = (data.calibration || {})[z.cameras[0]] || {}, cal = c.validated && c.validated.H ? c.validated : c.approximate && c.approximate.H ? c.approximate : null;
+    if (!cal) continue;
+    const poly = z.polygon.map(([x, y]) => projectH(cal.H, x * fw, y * fh));
+    const R = zs.room;
+    if (poly.some(([x, y]) => !isFinite(x) || !isFinite(y) || x < -2 || y < -2 || x > R.width_m + 2 || y > R.depth_m + 2)) continue;
+    out.push({...z, polygon: poly, estimated: true});
+  }
+  return out;
+}
+const viewZones = () => worldZones().concat(imagePatches());
+
 // ------------------------------------------------------------------ direct 3D editing of furniture
 const undoStack = [];
 let baseline = null;                         // layout JSON at the last committed change
@@ -413,7 +431,7 @@ function onPick({hit, point}) {
     zs.zones.push({id: 'z' + Date.now().toString(36), name: `Zone ${zs.zones.length + 1}`, enabled: true, cameras: [],
       polygon: [[lx, ly], [hx, ly], [hx, hy], [lx, hy]].map(p => p.map(v => +v.toFixed(2))), confirm_s: 2.0, exit_s: 1.5,
       max_gap_s: 0.6, min_obs: 3, margin_m: 0.15, max_sigma_m: 0.4, notify: 'dashboard'});
-    dirtyZones = true; if (viewer) viewer.setZones(worldZones(), statusById()); tab = 'zones'; paintSide(); return;
+    dirtyZones = true; if (viewer) viewer.setZones(viewZones(), statusById()); tab = 'zones'; paintSide(); return;
   }
   if (layoutMove && canEdit && u.kind === 'floor') {
     const o = layout.find(x => x.id === layoutMove); layoutMove = null;
@@ -467,11 +485,13 @@ function zoneRow(z, i) {
     <div style="display:flex;gap:6px;align-items:center"><input class="input sm" data-zf="${i}|name" value="${esc(z.name)}" maxlength="60" style="flex:1" ${canEdit ? '' : 'disabled'}>
       <label class="switch" title="Enabled"><input type="checkbox" data-zf="${i}|enabled" ${z.enabled ? 'checked' : ''} ${canEdit ? '' : 'disabled'}><span></span></label>
       ${canEdit ? `<button class="btn sm ghost" data-zdel="${i}" title="Delete">${icon('trash', 'sm')}</button>` : ''}</div>
-    <div class="faint" style="font-size:12px;margin:4px 0">v${z.version || 1} · ${z.space === 'image' ? `camera-image zone on ${esc((z.cameras || []).join(', '))} (${z.polygon.length} points on the picture; not shown in 3D) · rule: standing foot point inside the area` : `${z.polygon.map(p => `(${p[0]}, ${p[1]})`).join(' ')} m · rule: floor-position occupancy`}</div>
+    <div class="faint" style="font-size:12px;margin:4px 0">v${z.version || 1} · ${z.space === 'image' ? `camera-image zone on ${esc((z.cameras || []).join(', '))} (${z.polygon.length} points on the picture; shown in 3D as an estimate) · rule: ${z.rule === 'anyone' ? 'anyone whose foot point is inside' : 'standing people (feet and knees seen)'}` : `${z.polygon.map(p => `(${p[0]}, ${p[1]})`).join(' ')} m · rule: floor-position occupancy`}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
       ${f('confirm_s', 'Confirm after (s) - dwell TEST value', 0.1, 0, 30)}${f('exit_s', 'Exit after outside (s)', 0.1, 0.2, 30)}
       ${f('margin_m', 'Boundary hysteresis (m)', 0.05, 0, 2)}${f('max_sigma_m', 'Max position uncertainty (m)', 0.05, 0.05, 3)}
       ${f('min_obs', 'Min. observations', 1, 1, 50)}${f('max_gap_s', 'Max gap between observations (s)', 0.1, 0.1, 2)}</div>
+    ${z.space === 'image' ? `<label style="font-size:12px">Who counts <select class="input sm" data-zf="${i}|rule" ${canEdit ? '' : 'disabled'}>
+      <option value="standing" ${z.rule !== 'anyone' ? 'selected' : ''}>Standing people</option><option value="anyone" ${z.rule === 'anyone' ? 'selected' : ''}>Anyone inside (also seated)</option></select></label>` : ''}
     <label style="font-size:12px">Notify <select class="input sm" data-zf="${i}|notify" ${canEdit ? '' : 'disabled'}>
       <option value="dashboard" ${z.notify === 'dashboard' ? 'selected' : ''}>Dashboard only</option>
       <option value="telegram" ${z.notify === 'telegram' ? 'selected' : ''}>Telegram (needs approval)</option></select></label>
@@ -485,6 +505,7 @@ function paintZones() {
   el.innerHTML = `<div class="help" style="margin-bottom:8px">A zone is a floor area. An alert means a person's <b>estimated floor contact</b> was inside
     it with supported evidence for the confirm time; reaching in with hands is out of scope. 2 s is a dwell <b>test</b> value for the office
     trial, not a factory hazard threshold.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px"><button class="btn sm primary" id="zdrawpic">${icon('camera', 'sm')}${canEdit ? 'Draw zones on a camera picture' : 'View zones on a camera picture'}</button></div>
     ${canEdit ? `<div style="display:flex;gap:6px;margin-bottom:8px"><button class="btn sm" id="zdraw">${icon('plus', 'sm')}Draw zone (click 2 corners on the floor)</button></div>
       <div style="display:flex;gap:6px;align-items:center;font-size:12px;margin-bottom:8px">Room
         <input class="input sm mono" id="rw" type="number" step="0.1" value="${zs.room.width_m}" style="width:70px"> x
@@ -496,20 +517,31 @@ function paintZones() {
       <button class="btn primary" id="zsave">${icon('save', 'sm')}Save zones</button></div>` : ''}`;
   $$('[data-zf]', el).forEach(i => i.addEventListener('change', () => {
     const [idx, k] = i.dataset.zf.split('|'); const z = zs.zones[+idx];
-    z[k] = i.type === 'checkbox' ? i.checked : k === 'cameras' ? (i.value ? [i.value] : []) : ['name', 'notify'].includes(k) ? i.value : Number(i.value);
-    dirtyZones = true; if (viewer) viewer.setZones(worldZones(), statusById());
+    z[k] = i.type === 'checkbox' ? i.checked : k === 'cameras' ? (i.value ? [i.value] : []) : ['name', 'notify', 'rule'].includes(k) ? i.value : Number(i.value);
+    dirtyZones = true; if (viewer) viewer.setZones(viewZones(), statusById());
   }));
-  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones(worldZones(), statusById()); paintZones(); }));
+  $$('[data-zdel]', el).forEach(b => b.addEventListener('click', () => { zs.zones.splice(+b.dataset.zdel, 1); dirtyZones = true; viewer && viewer.setZones(viewZones(), statusById()); paintZones(); }));
+  $('#zdrawpic', el).addEventListener('click', () => {
+    if (!data.cameras.length) { toast('No camera is available.', 'warn'); return; }
+    const withZone = zs.zones.find(z => z.space === 'image' && (z.cameras || []).length);
+    openZoneEditor({camera: withZone ? withZone.cameras[0] : data.cameras[0], cameras: data.cameras, zones: zs.zones, canEdit,
+      onSave: async zones => { zs.zones = zones; dirtyZones = true; return saveZones(); }});
+  });
   if (!canEdit) return;
   $('#zdraw', el).addEventListener('click', () => { drawing = {}; setView(true); toast('Click the first corner on the floor.'); });
   for (const [id, k] of [['#rw', 'width_m'], ['#rd', 'depth_m'], ['#rh', 'height_m']]) $(id, el).addEventListener('change', e => { zs.room[k] = Number(e.target.value); dirtyZones = true; viewer && viewer.setRoom(zs.room); });
   $('#rm', el).addEventListener('change', e => { zs.room.measured = e.target.checked; dirtyZones = true; });
   $('#zrev', el).addEventListener('click', async () => { dirtyZones = false; await load(); rebuild(); paintZones(); });
-  $('#zsave', el).addEventListener('click', async () => {
-    try { const r = await api('/api/zones', {method: 'PUT', body: {zoneset: zs, version: zsVersion}});
-      zs = r.zoneset; zsVersion = r.version; dirtyZones = false; await load(); rebuild(); paintZones(); toast('Zones saved (new versions; active visits were ended as "configuration changed").', 'ok');
-    } catch (e) { toast(`Not saved: ${e.message}`, 'err', 8000); }
-  });
+  $('#zsave', el).addEventListener('click', () => { saveZones(); });
+}
+
+async function saveZones() {
+  try {
+    const r = await api('/api/zones', {method: 'PUT', body: {zoneset: zs, version: zsVersion}});
+    zs = r.zoneset; zsVersion = r.version; dirtyZones = false; await load(); rebuild(); paintZones();
+    toast('Zones saved (new versions; active visits were ended as "configuration changed").', 'ok');
+    return true;
+  } catch (e) { toast(`Not saved: ${e.message}`, 'err', 8000); return false; }
 }
 
 // ------------------------------------------------------------------ calibration wizard

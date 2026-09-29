@@ -234,7 +234,7 @@ export function createViewer(host, {onPick, onEdit} = {}) {
     disposeTree(groups.zones); groups.zones.clear();
     for (const z of zones) {
       const st = (statusById[z.id] || {}).coverage || 'uncalibrated';
-      const col = !z.enabled ? 0x777777 : st === 'monitoring' ? 0xff4d4f : 0xb0b0b0;
+      const col = !z.enabled ? 0x777777 : z.estimated ? 0xff9f43 : st === 'monitoring' ? 0xff4d4f : 0xb0b0b0;
       const shape = new THREE.Shape(z.polygon.map(([x, y]) => new THREE.Vector2(x, y)));
       const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshBasicMaterial({color: col, transparent: true,
         opacity: st === 'monitoring' ? 0.32 : 0.18, depthWrite: false, side: THREE.DoubleSide}));
@@ -245,8 +245,9 @@ export function createViewer(host, {onPick, onEdit} = {}) {
       const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
         new THREE.LineDashedMaterial({color: col, dashSize: 0.25, gapSize: 0.12}));
       line.computeLineDistances(); groups.zones.add(line);
-      const lab = makeLabel(`${z.name} · ${st === 'monitoring' ? 'monitoring (floor position)' : st === 'disabled' ? 'off' : 'uncalibrated - not monitoring'}`,
-        st === 'monitoring' ? 'rgba(200,40,40,.9)' : 'rgba(80,80,80,.9)');
+      const lab = makeLabel(z.estimated ? `${z.name} · drawn on the camera picture (floor patch is an estimate)`
+        : `${z.name} · ${st === 'monitoring' ? 'monitoring (floor position)' : st === 'disabled' ? 'off' : 'uncalibrated - not monitoring'}`,
+        z.estimated ? 'rgba(170,90,20,.92)' : st === 'monitoring' ? 'rgba(200,40,40,.9)' : 'rgba(80,80,80,.9)');
       const [lx, , lz] = worldToRender(z.polygon[0][0], z.polygon[0][1]); lab.position.set(lx, 0.35, lz); groups.zones.add(lab);
     }
   }

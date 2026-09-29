@@ -42,3 +42,18 @@ Marked floor boundary around the lounge, consenting volunteers, short clips: ent
 along the boundary, sitting on a beanbag, occlusion behind the column, two people entering together. Annotate actual
 crossings; tune on one set, evaluate on another; report precision/recall, missed entries, false alerts per hour,
 entry-to-event latency, position error at checkpoints, unknown/coverage-unavailable rate.
+
+## Drawing zones on a camera picture (Digital twin > Zones > "Draw zones on a camera picture")
+Superadmins draw on a live still of one camera: rectangles, polygons (click the corners, double-click or Enter to finish) and
+freehand outlines (simplified to at most 32 points); points can be dragged, added and deleted, and every change can be undone.
+The result is a **camera-image zone**: points 0..1 across the picture, exactly one camera, no calibration needed
+(`space: image`). The editor uses the server's own polygon rules (3..32 points, no crossing edges, minimum area;
+tests/test_zone_geom.py runs the editor's geometry against `app/zones/model.py`).
+- **Who counts** (`rule`): `standing` (default) needs a standing pose with feet and knees seen, which keeps false alarms low;
+  `anyone` also counts seated people or hidden feet by their foot point (more false alarms).
+- Alert time (`confirm_s`, default 2 s = a dwell TEST value), exit time, notify (dashboard by default; Telegram needs the
+  usual approval and uses the hourly limit) and on/off are per zone. Changing any of them creates a new zone version and
+  ends active visits as "configuration changed".
+- A zone belongs to the picture: if the camera is moved it no longer matches the floor and must be redrawn.
+- The 3D view shows a picture zone as an ESTIMATED floor patch when the camera has a calibration (an approximate one is
+  enough for a picture). The estimate does not decide alerts; the picture does.

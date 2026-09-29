@@ -15,6 +15,7 @@ import numpy as np
 from app.reid.geometry import point_in_polygon
 
 NOTIFY = ("dashboard", "telegram")
+RULES = ("standing", "anyone")          # camera-image zones: standing people only (feet + knees seen) | anyone whose foot point is inside
 LIMITS = {"confirm_s": (0.0, 30.0), "exit_s": (0.2, 30.0), "max_gap_s": (0.1, 2.0), "min_obs": (1, 50),
           "margin_m": (0.0, 2.0), "max_sigma_m": (0.05, 3.0)}
 
@@ -35,6 +36,7 @@ class Zone:
     notify: str = "dashboard"              # dashboard | telegram (telegram needs explicit approval + global switch)
     allow_outside_room: bool = False
     space: str = "world"                   # world | image (one camera's picture; needs no calibration)
+    rule: str = "standing"                 # image zones only: standing (default, fewest false alarms) | anyone (also seated / feet hidden)
     version: int = 1
     updated_at: float = 0.0
     updated_by: str = ""
@@ -91,7 +93,7 @@ def migrate(d: dict) -> dict:
     d = dict(d or {})
     return {"room": {"width_m": d.get("width_m", 12.0), "depth_m": d.get("depth_m", 8.0), "height_m": d.get("height_m", 3.0),
                      "measured": False},
-            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras", "space") if k in z} for z in d.get("zones") or []],
+            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras", "space", "rule") if k in z} for z in d.get("zones") or []],
             "version": d.get("version", 0)}
 
 
@@ -147,9 +149,11 @@ def validate(d: dict, cameras: list, prev: ZoneSet | None = None, who: str = "")
                 raise ValueError(f"{z.name}: {k} must be within {lo}..{hi}")
         if z.notify not in NOTIFY:
             raise ValueError(f"{z.name}: notify must be one of {NOTIFY}")
+        if z.rule not in RULES:
+            raise ValueError(f"{z.name}: rule must be one of {RULES}")
         old = prev_by.get(z.id)
         rule = lambda x: (x.polygon, x.enabled, x.cameras, x.confirm_s, x.exit_s, x.max_gap_s, x.min_obs,  # noqa: E731
-                          x.margin_m, x.max_sigma_m, x.notify, x.space)
+                          x.margin_m, x.max_sigma_m, x.notify, x.space, x.rule)
         if old is None:
             z.version, z.updated_at, z.updated_by = 1, time.time(), who[:80]
         elif rule(old) != rule(z) or old.name != z.name:

@@ -456,3 +456,28 @@ def test_image_zone_validation():
         validate({"zones": [base]}, CAMS)
     with pytest.raises(ValueError, match="normalised"):
         validate({"zones": [{**base, "cameras": ["office1"], "polygon": [[0, 0], [2, 0], [2, 2]]}]}, CAMS)
+
+
+def test_image_zone_rule_anyone_also_counts_seated_people_and_the_rule_is_validated(tmp_path):
+    sp, eng = img_rig(tmp_path)
+    inside = (0.15 * W, 0.5 * H)
+    q = []
+    for i in range(30):
+        q += img_step(sp, eng, i / 10, inside, sitting=True)
+    assert q == []                                                       # default rule "standing": a seated person never confirms
+    zs = validate({"room": {"width_m": 12, "depth_m": 8}, "zones": [
+        {"id": "img", "name": "Any", "polygon": IMG_POLY, "space": "image", "cameras": ["office1"], "rule": "anyone"}]}, CAMS)
+    assert zs.zones[0].rule == "anyone"
+    eng2 = ZoneEngine(zs)
+    sp2, _ = img_rig(tmp_path / "c")
+    q = []
+    for i in range(30):
+        q += img_step(sp2, eng2, i / 10, inside, sitting=True)
+    assert len(q) == 1 and q[0].state == "inside"                        # "anyone": the foot point of a seated person counts
+    with pytest.raises(ValueError, match="rule must be"):
+        validate({"zones": [{"id": "i", "name": "I", "polygon": IMG_POLY, "space": "image", "cameras": ["office1"], "rule": "bogus"}]}, CAMS)
+    old = validate({"room": {"width_m": 12, "depth_m": 8}, "zones": [
+        {"id": "img", "name": "Any", "polygon": IMG_POLY, "space": "image", "cameras": ["office1"]}]}, CAMS)
+    new = validate({"room": {"width_m": 12, "depth_m": 8}, "zones": [
+        {"id": "img", "name": "Any", "polygon": IMG_POLY, "space": "image", "cameras": ["office1"], "rule": "anyone"}]}, CAMS, old)
+    assert new.zones[0].version == old.zones[0].version + 1              # changing the rule is a new zone version
