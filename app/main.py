@@ -67,6 +67,8 @@ from app.spatial.service import parse_people_cameras  # noqa: E402
 from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
 from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
+from app.workspaces.store import WorkspaceStore  # noqa: E402
+from app.workspaces.tracker import WorkspaceTracker, anchor  # noqa: E402
 from app.shifts.engine import ShiftEngine  # noqa: E402
 from app.coverage import (  # noqa: E402
     CameraCoverageTracker, CoverageStore, REASON_HEALTHY, REASON_CONFIG_CHANGED,
@@ -239,6 +241,16 @@ class App:
         except Exception:
             self.spatial = self.zones = self.zone_worker = None
             log.exception("spatial / danger zones disabled: storage or configuration error")
+        # per-desk workspace occupancy (desk zones; dashboard only, docs/WORKSPACES.md) - failure never stops detection
+        self.workspaces = self.workspace_store = None
+        try:
+            self.workspace_store = WorkspaceStore(st["db"])
+            self.workspaces = WorkspaceTracker(self.cfg.get("workspaces") or {}, self.workspace_store.add)
+            if self.zones is not None:
+                self.workspaces.set_desks(self.zones.zs.zones, time.time())
+        except Exception:
+            self.workspaces = self.workspace_store = None
+            log.exception("workspaces disabled: storage or configuration error")
         self.apply_live()
         # alert snapshots, DB writes and Telegram hand-off run here, never on the video thread
         self._jobs: queue.Queue = queue.Queue(maxsize=500)
@@ -536,6 +548,8 @@ class App:
 
         # ---- overlay metadata, every processed frame
         auth = self.mgr if self.judge_mode == "vlm" else self.fpi
+        kpc = self.cfg["pose"].get("kp_conf", 0.3)
+        anc = {tid: anchor(box, kp.get(tid), self.W, self.H, kpc)[0] for tid, box in judged.items()}
         view = []
         for om, box in persons:
             tid = int(om.object_id)
@@ -554,11 +568,14 @@ class App:
                          "evidence": e.level if e else "too_small",
                          "vlm": fresh[0] if fresh else None,
                          "vlm_age": round(mono - fresh[1], 1) if fresh else None,
-                         "person": rlabels.get(tid), "zone": zview.get(tid)})
+                         "person": rlabels.get(tid), "zone": zview.get(tid),
+                         "anc": [round(anc[tid][0], 4), round(anc[tid][1], 4)] if tid in anc else None})
         used = [e.phone_box for e in ev.values() if e.level == NEAR]
         for om, b in phone_objs:
             self._style_phone(om, any(u == b or u == tuple(float(x) for x in b) for u in used))
         cam.tracks_view, cam.people, cam.phones = view, len(persons), len(phone_objs)
+        if self.workspaces is not None:
+            self._workspace_frame(cam, view, anc, wall)
         owners = {e.phone_box: tid for tid, e in ev.items() if e.phone_box is not None and e.has_phone}
         phones_view = []
         for om, b in phone_objs:
@@ -572,6 +589,18 @@ class App:
                             "frame": cam.frames, "epoch": cam.epoch, "tracks": view, "phone_boxes": phones_view[:40]})
         if hasattr(cam, "coverage_tracker"):
             cam.coverage_tracker.update_module("phone", "healthy", REASON_HEALTHY, now_mono=mono, now_utc=wall)
+
+    def _workspace_frame(self, cam, view, anc, wall):
+        try:
+            sleep = {t["id"] for m in (self.posture.view() if self.posture is not None else [])
+                     if m.get("camera") == cam.name for t in m.get("tracks", [])
+                     if t.get("state") == "possible_sleeping_posture"}
+            people = [(v["id"], anc[v["id"]], v["state"] == ACTIVE, v["id"] in sleep) for v in view if v["id"] in anc]
+            self.workspaces.update(cam.name, people, wall)
+        except Exception:
+            self.counts["workspace_errors"] = self.counts.get("workspace_errors", 0) + 1
+            if self.counts["workspace_errors"] in (1, 100, 10000):
+                log.exception("workspace hook failed (%d) - detection unaffected", self.counts["workspace_errors"])
 
     def _new_epoch(self, cam: Camera, why: str):
         """The camera's stream restarted: experimental layers must not carry tracker-id state across it."""
@@ -836,6 +865,8 @@ class App:
             self._on_transitions(self.fpi.tick(now), "fpi")
             if self.zones is not None:
                 self.zones.tick(now, time.time())
+            if self.workspaces is not None:
+                self.workspaces.tick(time.time())
             if getattr(self, "spatial", None) is not None:
                 self.spatial.maybe_reload(now)
             if now - getattr(self, "_forget_t", 0.0) > 30:
@@ -1014,6 +1045,11 @@ class App:
                 log.info("samples: purged %d old unlabelled crops", n)
         except Exception:
             log.exception("sample purge failed")
+        if self.workspace_store is not None:
+            try:
+                self.workspace_store.purge(time.time() - keep)
+            except Exception:
+                log.exception("desk segment purge failed")
         d = Path(self.cfg["storage"]["events_dir"])
         cut = time.time() - keep
         for f in d.glob("*.jpg"):
@@ -1316,6 +1352,12 @@ class App:
             self.loop.run()
         finally:
             self.pipeline.set_state(Gst.State.NULL)
+            if self.workspaces is not None:          # open desk segments end at shutdown (next start: unknown)
+                try:
+                    self.workspaces.close_all(time.time())
+                    self.workspace_store.flush()
+                except Exception:
+                    log.exception("workspace flush failed")
             if hasattr(self, "coverage_store") and self.coverage_store is not None:
                 try:
                     self.coverage_store.close_all(

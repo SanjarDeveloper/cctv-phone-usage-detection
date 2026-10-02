@@ -963,7 +963,65 @@ def zones_put(body: dict = Body(...), p: Principal = Depends(admin)):
         raise HTTPException(400, str(e)[:200])
     c.zones.set_zoneset(zs, time.time())
     c.spatial.room = (zs.room.width_m, zs.room.depth_m)
+    if getattr(c, "workspaces", None) is not None:
+        c.workspaces.set_desks(zs.zones, time.time())
     return {"ok": True, "version": zs.version, "zoneset": zs.to_dict()}
+
+
+# ---------------------------------------------------------------- workspaces (per-desk occupancy, docs/WORKSPACES.md)
+def _workspaces():
+    c = _core
+    if getattr(c, "workspaces", None) is None or getattr(c, "zones", None) is None:
+        raise HTTPException(404, "workspaces are not available")
+    return c
+
+
+def _desk_day(c, camera: str, day: str | None):
+    """Desks of one camera + the day's segments (closed from SQLite, open from memory) clipped to working hours."""
+    from datetime import datetime as _dt
+    from app.workspaces.store import summarise, work_windows
+    tz = c.shifts.get_tz() if getattr(c, "shifts", None) is not None else None
+    now = time.time()
+    d = _dt.strptime(day, "%Y-%m-%d") if day else _dt.fromtimestamp(now, tz)
+    work, brk = work_windows(getattr(c, "shifts", None), d)
+    span = (min(w[0] for w in work), max(w[1] for w in work)) if work else None
+    desks = [z for z in c.zones.zs.zones if getattr(z, "zone_type", "") == "desk" and z.space == "image"
+             and (z.cameras or [None])[0] == camera]
+    ids = [z.id for z in desks]
+    live = {v["id"]: v for v in c.workspaces.view(camera)}
+    segs = []
+    if span:
+        segs = c.workspace_store.segments(span[0], span[1], set(ids))
+        for v in live.values():
+            if v["label"] != "unknown" and v["since"] < span[1] and now > span[0]:
+                segs.append({"desk_id": v["id"], "camera": camera, "label": v["label"], "start": v["since"],
+                             "end": now, "open": True})
+    tot = summarise(segs, ids, work, brk, now)
+    return {"camera": camera, "date": d.strftime("%Y-%m-%d"), "now": now, "work": work, "breaks": brk,
+            "desks": [{"id": z.id, "name": z.name, "enabled": z.enabled, "polygon": z.polygon,
+                       "live": live.get(z.id), "totals": tot.get(z.id)} for z in desks],
+            "segments": [{k: (round(v, 1) if isinstance(v, float) else v) for k, v in x.items()} for x in segs]}
+
+
+@app.get("/api/workspaces")
+def workspaces_get(camera: str = "", date: str = "", p: Principal = Depends(viewer)):
+    c = _workspaces()
+    a = cameras_for(p)
+    allowed = [x.name for x in c.cams if a is None or x.name in a]
+    if not allowed:
+        raise HTTPException(403, "no camera access")
+    cam = camera if camera in allowed else ("office2" if "office2" in allowed else allowed[0])
+    if date and (len(date) != 10 or date[4] != "-" or date[7] != "-"):
+        raise HTTPException(400, "date must be YYYY-MM-DD")
+    try:
+        body = _desk_day(c, cam, date or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e)[:200])
+    ws = c.cfg.get("workspaces") or {}
+    return {**body, "cameras": allowed, "can_edit": p.session is not None and p.session.role == "superadmin",
+            "zoneset_version": c.zones.zs.version, "frame": {"width": c.W, "height": c.H},
+            "rules": {"present_s": c.workspaces.present_s, "away_s": c.workspaces.away_s},
+            "enabled": c.workspaces.enabled and ws.get("enabled", True)}
 
 
 @app.put("/api/scene")

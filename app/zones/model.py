@@ -16,7 +16,8 @@ from app.reid.geometry import point_in_polygon
 
 NOTIFY = ("dashboard", "telegram")
 RULES = ("standing", "anyone")          # camera-image zones: standing people only (feet + knees seen) | anyone whose foot point is inside
-ZONE_TYPES = ("hazard", "workstation", "break_area", "restricted_area")
+ZONE_TYPES = ("hazard", "workstation", "break_area", "restricted_area", "desk")
+ENGINE_SKIP = ("desk",)                 # desks belong to app/workspaces (occupancy timers), never to the danger-zone engine
 LIMITS = {"confirm_s": (0.0, 30.0), "exit_s": (0.2, 30.0), "max_gap_s": (0.1, 2.0), "min_obs": (1, 50),
           "margin_m": (0.0, 2.0), "max_sigma_m": (0.05, 3.0)}
 
@@ -38,7 +39,7 @@ class Zone:
     allow_outside_room: bool = False
     space: str = "world"                   # world | image (one camera's picture; needs no calibration)
     rule: str = "standing"                 # image zones only: standing (default, fewest false alarms) | anyone (also seated / feet hidden)
-    zone_type: str = "hazard"              # hazard | workstation | break_area | restricted_area
+    zone_type: str = "hazard"              # hazard | workstation | break_area | restricted_area | desk (one employee's workspace)
     version: int = 1
     updated_at: float = 0.0
     updated_by: str = ""

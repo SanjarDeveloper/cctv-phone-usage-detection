@@ -26,6 +26,8 @@ const TYPE_CONFIG = {
   break_area: {label: 'Break Area', cls: 'badge-success', col: '#52c41a', ic: 'coffee'},
   restricted_area: {label: 'Restricted Area', cls: 'badge-purple', col: '#eb2f96', ic: 'lock'},
 };
+// desk zones belong to the Workspaces page; this page shows and analyses every other zone
+const notDesk = z => z.zone_type !== 'desk';
 
 const I18N_REPORT = {
   uz: {
@@ -255,7 +257,7 @@ function getDateRangeTimestamps(range) {
 
 function updateLiveOccupancy(cam, tracks) {
   if (!data || !data.zoneset) return;
-  const zones = data.zoneset.zones.filter(z => z.enabled && (z.cameras || []).includes(cam));
+  const zones = data.zoneset.zones.filter(notDesk).filter(z => z.enabled && (z.cameras || []).includes(cam));
   for (const z of zones) {
     if (!liveOccupancy[z.id]) liveOccupancy[z.id] = new Set();
     liveOccupancy[z.id].clear();
@@ -301,7 +303,7 @@ function tickLive() {
   // historical metrics must remain frozen and static (do not tick live seconds).
   if (dateRange !== 'today') {
     liveAccumulatedSeconds = {};
-    for (const z of data.zoneset.zones) {
+    for (const z of data.zoneset.zones.filter(notDesk)) {
       const occ = liveOccupancy[z.id]?.size || 0;
       const occEl = $(`#occ-${z.id}`, root);
       if (occEl) {
@@ -316,7 +318,7 @@ function tickLive() {
 
   let changed = false;
 
-  for (const z of data.zoneset.zones) {
+  for (const z of data.zoneset.zones.filter(notDesk)) {
     const occ = liveOccupancy[z.id]?.size || 0;
     if (occ > 0) {
       changed = true;
@@ -341,7 +343,7 @@ function tickLive() {
   // Update top KPI cards if any zone is occupied
   if (changed) {
     let wsExtra = 0, brkExtra = 0, hazExtra = 0;
-    for (const z of data.zoneset.zones) {
+    for (const z of data.zoneset.zones.filter(notDesk)) {
       const extra = liveAccumulatedSeconds[z.id] || 0;
       if (z.zone_type === 'workstation') wsExtra += extra;
       else if (z.zone_type === 'break_area') brkExtra += extra;
@@ -423,7 +425,7 @@ async function handleSaveZones(newZones) {
 
 function render() {
   if (!root || !data) return;
-  const zones = data.zoneset.zones || [];
+  const zones = (data.zoneset.zones || []).filter(notDesk);
   const cameras = data.cameras || [];
   const a = analyticsData || {summary: {}, zones: [], hourly: [], sessions: []};
   const summary = a.summary || {};

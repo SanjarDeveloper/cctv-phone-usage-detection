@@ -52,7 +52,7 @@ def aggregate_zone_analytics(
     # Build lookup of configured zones: {zid: {id, name, type, cameras, ...}}
     zone_lookup: dict[str, dict[str, Any]] = {}
     if zone_set and hasattr(zone_set, "zones"):
-        for z in zone_set.zones:
+        for z in (z for z in zone_set.zones if getattr(z, "zone_type", "") != "desk"):   # desks: app/workspaces
             zone_lookup[z.id] = {
                 "id": z.id,
                 "name": z.name,

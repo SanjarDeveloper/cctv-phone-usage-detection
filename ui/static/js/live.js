@@ -18,6 +18,7 @@ const ZONE_COLORS = {
   restricted_area: '#eb2f96',
   workstation: '#1890ff',
   break_area: '#52c41a',
+  desk: '#caff33',
 };
 
 function getZoneColor(z) {
@@ -67,7 +68,7 @@ function projectInv(Hinv, [x, y]) {
 }
 
 // ------------------------------------------------------------------ WebRTC player (signaling via our authenticated API)
-class Player {
+export class Player {
   constructor(cam, video, onState) {
     this.cam = cam; this.video = video; this.onState = onState;
     this.pc = null; this.want = false; this.retry = 0; this.timer = null; this.busy = false; this.lastTry = 0; this.gen = 0;
@@ -511,7 +512,7 @@ function renderOverlays() {
     const cc = layers.danger && zoneTwin && zoneTwin.cal[c.name];
     const al = cc && ((cc.validated && cc.validated.Hinv && cc.validated) || (cc.approximate && cc.approximate.Hinv && cc.approximate));
     if (layers.danger && zoneTwin) for (const z of zoneTwin.zones) {        // camera-image zones: drawn straight on the picture
-      if (!z.enabled || z.space !== 'image' || !(z.cameras || []).includes(c.name)) continue;
+      if (!z.enabled || z.space !== 'image' || z.zone_type === 'desk' || !(z.cameras || []).includes(c.name)) continue;
       const mon = (zoneTwin.status[z.id] || {}).coverage === 'monitoring';
       const zcol = getZoneColor(z);
       const fillCol = mon ? hexToRgba(zcol, 0.14) : 'rgba(160,160,160,.12)';

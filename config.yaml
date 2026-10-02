@@ -208,3 +208,11 @@ reid:                           # EXPERIMENTAL anonymous same-day global identit
 zones:
   telegram_enabled: true
   notifications_approved: true
+
+# per-desk workspace occupancy (Workspaces page, docs/WORKSPACES.md) - dashboard only, no alerts
+workspaces:
+  enabled: true
+  present_s: 5        # at the desk after this long inside the outline
+  away_s: 60          # away after this long with nobody inside (back-dated to when they left)
+  gap_s: 3            # detector flicker shorter than this keeps a sitting-down run going
+  lost_s: 15          # camera silent this long -> "no data" (never counted as away)

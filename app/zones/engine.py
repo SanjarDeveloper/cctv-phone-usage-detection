@@ -29,6 +29,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from app.spatial.calibration import signed_distance
+from app.zones.model import ENGINE_SKIP
 
 IMAGE_MARGIN = 0.01         # image-zone exit hysteresis, fraction of frame width
 UNKNOWN_GRACE_S = 0.5      # candidate survives an unknown stretch up to max_gap_s + this; longer restarts it
@@ -125,7 +126,7 @@ class ZoneEngine:
         out = []
         with self.lock:
             for z in self.zs.zones:
-                if not z.enabled or (z.cameras and obs.camera not in z.cameras):
+                if not z.enabled or (z.cameras and obs.camera not in z.cameras) or z.zone_type in ENGINE_SKIP:
                     continue
                 k = (obs.key, z.id)
                 v = self.visits.get(k)
@@ -247,6 +248,8 @@ class ZoneEngine:
         with self.lock:
             out = []
             for z in self.zs.zones:
+                if z.zone_type in ENGINE_SKIP:
+                    continue
                 ok = (cameras_fresh if cameras_fresh is not None else cameras_ok) if z.space == "image" else cameras_ok
                 cams = [c for c in (z.cameras or ok.keys())]
                 covered = [c for c in cams if ok.get(c)]

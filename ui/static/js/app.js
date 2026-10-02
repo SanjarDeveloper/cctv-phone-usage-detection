@@ -41,6 +41,7 @@ const ROUTES = {
   live: {title: 'Live', load: () => import(`./live.js?v=${BUILD_V}`)},
   incidents: {title: 'Incidents', load: () => import(`./incidents.js?v=${BUILD_V}`)},
   twin: {title: 'Digital twin', load: () => import(`./twin.js?v=${BUILD_V}`)},
+  workspaces: {title: 'Workspaces', load: () => import(`./workspaces.js?v=${BUILD_V}`)},
   zones: {title: 'Zones', load: () => import(`./zones_view.js?v=${BUILD_V}`)},
   shifts: {title: 'Shifts', load: () => import(`./shifts_view.js?v=${BUILD_V}`)},
   assistant: {title: 'Assistant', load: () => import(`./assistant.js?v=${BUILD_V}`)},

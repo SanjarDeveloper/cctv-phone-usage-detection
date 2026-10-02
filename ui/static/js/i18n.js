@@ -374,6 +374,17 @@ const D = {
 
   // navigation & factory modules
   'Zones': ['Зоны', 'Zonalar'],
+  // workspaces
+  'Workspaces': ['Рабочие места', "Ish o'rinlari"], 'Edit workspaces': ['Изменить рабочие места', "Ish o'rinlarini tahrirlash"],
+  'Timeline': ['Хронология', "Vaqt chizig'i"], 'Day': ['День', 'Kun'],
+  'Workspace': ['Рабочее место', "Ish o'rni"], 'Now': ['Сейчас', 'Hozir'], 'Present': ['На месте', 'Joyida'], 'Away': ['Отсутствует', "Yo'q"],
+  'Use': ['Загрузка', 'Bandlik'], 'At desk': ['На месте', 'Joyida'], 'Sleeping': ['Спит', 'Uxlayapti'],
+  'No data': ['Нет данных', "Ma'lumot yo'q"], 'Workspaces unavailable': ['Рабочие места недоступны', "Ish o'rinlari mavjud emas"],
+  'Nothing to show for this day.': ['За этот день нет данных.', "Bu kun uchun ma'lumot yo'q."],
+  'Workspaces saved.': ['Рабочие места сохранены.', "Ish o'rinlari saqlandi."], 'Save workspaces': ['Сохранить рабочие места', "Ish o'rinlarini saqlash"],
+  'Workspaces on the camera picture': ['Рабочие места на кадре камеры', "Kamera tasviridagi ish o'rinlari"],
+  'Hover a bar for its times. Grey = no data (camera off or system restarting).': ['Наведите на полосу, чтобы увидеть время. Серый = нет данных (камера выключена или система перезапускается).', "Vaqtni ko'rish uchun chiziq ustiga olib boring. Kulrang = ma'lumot yo'q (kamera o'chiq yoki tizim qayta ishga tushmoqda)."],
+
   'Shifts': ['Смены', 'Smenalar'],
   'Digital twin': ['Цифровой двойник', 'Raqamli egizak'],
 

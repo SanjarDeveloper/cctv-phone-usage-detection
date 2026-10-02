@@ -19,3 +19,6 @@ k1Krse_mGr2UAGhF
 config.yaml.bak*
 bin/
 *.tgz
+
+# local dev-server test credentials (generated)
+scripts/.dev_credentials.env

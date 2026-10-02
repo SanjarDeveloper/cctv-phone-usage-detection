@@ -69,6 +69,24 @@ class DevCore:
         self.bench = types.SimpleNamespace(items=[], status={}, runs=[], runs_with_metrics=lambda: [])
         self.samples = types.SimpleNamespace(queue=lambda *a: [], stats=lambda: {}, get=lambda i: None)
         self.seed(data, n_incidents)
+        # zones + workspaces: the REAL stores / engines on the dev database (desk occupancy from synthetic tracks)
+        from app.shifts.engine import ShiftEngine
+        from app.workspaces.store import WorkspaceStore
+        from app.workspaces.tracker import WorkspaceTracker
+        from app.zones.engine import ZoneEngine
+        from app.zones.store import ZoneStore
+        self.W, self.H = self.cfg["video"]["width"], self.cfg["video"]["height"]
+        self.zone_store = ZoneStore(str(data / "dev.db"), str(data / "zones"))
+        self.zones = ZoneEngine(self.zone_store.load([c.name for c in self.cams]), {})
+        self.spatial = types.SimpleNamespace(cals={}, room=None)
+        self.shifts = ShiftEngine(storage_path=str(data / "shifts.json"))
+        self.workspace_store = WorkspaceStore(str(data / "dev.db"))
+        self.workspaces = WorkspaceTracker(self.cfg.get("workspaces") or {}, self.workspace_store.add)
+        self.workspaces.set_desks(self.zones.zs.zones, time.time())
+
+    def zone_health(self, cameras=None):
+        return {"enabled": True, "zones": self.zones.status({c.name: False for c in self.cams}, {c.name: True for c in self.cams}),
+                "cameras": {}, "engine": dict(self.zones.stats), "worker": None, "spatial": {}, "notifications": {}}
 
     def seed(self, data: Path, n: int):
         if self.store.db.execute("select count(*) from events").fetchone()[0]:
@@ -164,9 +182,15 @@ def tracks_loop(core: DevCore):
                         st, credit = "candidate", ph - 8
                     elif 11 <= ph < 30:
                         st, credit, use = "active", 3.0, ph - 8
+                box = [round(x, 4), round(y, 4), round(x + .08, 4), round(y + .42, 4)]
                 tr.append({"id": 5 + j + 2 * ci, "state": st, "ep": None, "credit": round(credit, 1), "use": round(use, 1),
-                           "box": [round(x, 4), round(y, 4), round(x + .08, 4), round(y + .42, 4)],
-                           "evidence": "no_phone", "vlm": None, "vlm_age": None})
+                           "box": box, "evidence": "no_phone", "vlm": None, "vlm_age": None,
+                           "anc": [round((box[0] + box[2]) / 2, 4), round(box[1] + .55 * (box[3] - box[1]), 4)]})
+            # person 2 of each camera leaves for 90 s every 3 minutes (away), person 1 has phone episodes (above)
+            if (now % 180) < 90 and len(tr) > 2:
+                tr.pop(2)
+            core.workspaces.update(c.name, [(t["id"], tuple(t["anc"]), t["state"] == "active", False) for t in tr], now)
+            core.workspaces.tick(now)
             if not (core.scenario == "camera_down" and ci == len(core.cams) - 1):
                 server.hub.publish({"type": "tracks", "camera": c.name, "fps": 10.0, "people": len(tr), "phones": 0,
                                     "t": now, "frame_ts": now - .07, "frame": k, "tracks": tr})
@@ -184,7 +208,7 @@ def main():
     core = DevCore(data, a.incidents)
     server._core = core
     server._auth = Auth(str(data / "auth.db"))
-    for user, role, env in (("admin", "admin", "DEV_ADMIN_PW"), ("viewer", "viewer", "DEV_VIEWER_PW")):
+    for user, role, env in (("super", "superadmin", "DEV_SUPER_PW"), ("admin", "admin", "DEV_ADMIN_PW"), ("viewer", "viewer", "DEV_VIEWER_PW")):
         if os.environ.get(env) and not any(u["username"] == user for u in server._auth.users()):
             server._auth.create_user(user, os.environ[env], role)
 
