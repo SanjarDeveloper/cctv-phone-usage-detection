@@ -1,0 +1,66 @@
+{
+ "set": "acceptance",
+ "label": "f05a29e-agent4b",
+ "provider": "local",
+ "model": "qwen3.5-4b-q4_k_m",
+ "model_revision": "",
+ "runtime": "",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "f05a29e",
+ "seconds": 696.8,
+ "by_lang": {
+  "en": {
+   "turns": 23,
+   "C_ok": 23,
+   "B_ok": 13,
+   "silent": 0,
+   "ms": 452734,
+   "rules_override": 1,
+   "model_error": 9,
+   "reply_server": 11,
+   "reply_template": 6,
+   "A_n": 1,
+   "A_ok": 1
+  },
+  "all": {
+   "turns": 41,
+   "C_ok": 41,
+   "B_ok": 21,
+   "silent": 0,
+   "ms": 695141,
+   "rules_override": 2,
+   "model_error": 15,
+   "reply_server": 21,
+   "reply_template": 12,
+   "A_n": 2,
+   "A_ok": 1
+  },
+  "ru": {
+   "turns": 10,
+   "C_ok": 10,
+   "B_ok": 4,
+   "silent": 0,
+   "ms": 117356,
+   "rules_override": 0,
+   "model_error": 3,
+   "reply_server": 6,
+   "reply_template": 3
+  },
+  "uz": {
+   "turns": 8,
+   "C_ok": 8,
+   "B_ok": 4,
+   "silent": 0,
+   "ms": 125051,
+   "rules_override": 1,
+   "model_error": 3,
+   "reply_template": 3,
+   "reply_server": 4,
+   "A_n": 1,
+   "A_ok": 0
+  }
+ },
+ "rule_overrides": {
+  "judgement_request": 2
+ }
+}

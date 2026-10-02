@@ -34,7 +34,7 @@ REL = [  # (regex, kind) - order matters: longer phrases first
     (r"this week|эт\w* недел\w*|bu hafta\w*|shu hafta\w*", "this_week"),
     (r"this month|эт\w* месяц\w*|bu oy\w*|shu oy\w*", "this_month"),
 ]
-PARTS = [(r"morning|утр\w*|ertalab\w*", "morning"), (r"afternoon|днём|днем|после обеда|tushdan keyin", "afternoon"),
+PARTS = [(r"morning|утр\w*|ertalab\w*", "morning"), (r"afternoon|(?<!\w[ыие]м\s)(?<!\w[ыие]м\s\s)(?<!за\s)(?<!за\s\s)\b(?:днём|днем)\b|после обеда|tushdan keyin", "afternoon"),
          (r"evening|вечер\w*|kechqurun\w*", "evening"),
          (r"during work|working hours|work hours|рабоч\w* врем\w*|ish vaqt\w*", "work")]
 LAST_N = r"(?:last|past|previous|последни[ехй]|за последни[ех]|oxirgi|so'nggi)\s+(\d{1,6})\s*(?:days?|дн\w*|день|kun\w*)"
@@ -266,9 +266,18 @@ RESET_CAMERAS = r"all cameras|every camera|across all cameras|any camera|все 
 RESET_PEOPLE = r"(?<![\w])(?:everyone|everybody|all employees|all staff|все сотрудники|всех сотрудников|всем сотрудникам|barcha xodim\w*|hamma xodim\w*)(?![\w])"
 
 
+COMPARE_SPLIT_GUARD = re.compile(
+    r"\b(?:compare\w*|vs\.?|versus|than|difference|change[ds]?|сравн\w*|чем|разниц\w*|изменил\w*|"
+    r"solishtir\w*|taqqosla\w*|nisbatan|farq\w*|солиштир\w*|нисбатан|фарқ\w*)\b",
+    re.I
+)
+
+
 def clauses(question: str) -> list[str]:
     """Split "A today and B yesterday" into clauses ONLY when every part carries its own period mention;
     "office2 and office3 today" stays one clause (the cameras share the period)."""
+    if COMPARE_SPLIT_GUARD.search(question):
+        return [question]
     parts = re.split(r"\s*(?:,\s*|\s)(?:and|а также|и|va|hamda|, а)\s+", question, flags=re.IGNORECASE)
     parts = [p for p in parts if p.strip()]
     if len(parts) < 2:

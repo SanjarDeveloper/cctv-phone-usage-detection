@@ -8,7 +8,8 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 REPORTS = ("usage_summary", "usage_ranking", "usage_trend", "compare_usage", "find_incidents",
-           "incident_details", "notification_summary", "monitoring_coverage")
+           "incident_details", "notification_summary", "monitoring_coverage",
+           "sleep_summary", "zone_summary", "shift_summary")
 TERMS = ("supported_use", "incident", "elapsed_span", "person_time", "anyone_using", "coverage",
          "false_alarm", "unreviewed", "suppressed", "shadow", "track")
 CLARIFY = ("which_period", "which_camera", "which_incident", "work_schedule", "ambiguous", "which_employee",
@@ -45,7 +46,7 @@ class ReportSpec(BaseModel):
     include_detector_only: Optional[bool] = None
     group_by: Optional[Literal["camera", "employee", "episode"]] = None
     metric: Optional[Literal["supported_duration", "incident_count"]] = None
-    order: Optional[Literal["longest", "latest"]] = None
+    order: Optional[Literal["longest", "latest", "earliest"]] = None
     limit: Optional[int] = Field(None, ge=1, le=50)
     bucket: Optional[Literal["hour", "day", "hour_of_day"]] = None
     incident_id: Optional[int] = Field(None, ge=1)
@@ -70,7 +71,7 @@ class TurnPlan(BaseModel):
     intent: Literal["answer", "clarify", "greeting", "capabilities", "metric_help", "out_of_scope"]
     requests: list[ReportSpec] = Field(default_factory=list, max_length=MAX_REQUESTS)
     uses_context: bool = False              # refers to the previous answer ("and yesterday?", "that", "those")
-    clarify: Optional[Literal[CLARIFY]] = None
+    clarify: Optional[str] = None
     term: Optional[Literal[TERMS]] = None
     out_of_scope_reason: Optional[Literal["unrelated", "judgement"]] = None
     declined_unrelated: bool = False

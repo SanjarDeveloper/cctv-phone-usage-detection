@@ -53,7 +53,11 @@ class Store:
         for col, decl in (("judge", "TEXT DEFAULT 'yolo'"),      # pre-VLM rows were all YOLO
                           ("episode", "TEXT"), ("verified", "INTEGER DEFAULT 1"),
                           ("active_use_s", "REAL"), ("track_ids", "TEXT"), ("delivered", "TEXT"),
-                          ("timing", "TEXT")):
+                          ("timing", "TEXT"), ("use_status", "TEXT DEFAULT 'live'"),
+                          ("session", "TEXT"),
+                          ("review_status", "TEXT DEFAULT 'unreviewed'"),
+                          ("review_reason", "TEXT"), ("reviewed_by", "TEXT"),
+                          ("reviewed_at", "REAL")):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE events ADD COLUMN {col} {decl}")
         from app.analytics.schema import migrate_main      # additive analytics tables + columns
@@ -62,13 +66,15 @@ class Store:
 
     # ------------------------------------------------------------------ events
     def open_event(self, camera, track_id, started_at, image_path, judge="vlm", episode=None,
-                   verified=True, timing: dict | None = None, session: str | None = None) -> int:
+                   verified=True, timing: dict | None = None, session: str | None = None,
+                   use_status: str = "live", review_status: str = "unreviewed",
+                   review_reason: str | None = None) -> int:
         with self._lock:
             cur = self.db.execute(
                 "INSERT INTO events(camera, track_id, started_at, alert_at, image_path, judge, episode, verified,"
-                " track_ids, timing, session, use_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,'live')",
+                " track_ids, timing, session, use_status, review_status, review_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (camera, track_id, started_at, time.time(), image_path, judge, episode, int(bool(verified)),
-                 str(track_id), json.dumps(timing or {}), session))
+                 str(track_id), json.dumps(timing or {}), session, use_status, review_status, review_reason))
             self.db.commit()
             return cur.lastrowid
 
@@ -95,7 +101,66 @@ class Store:
         self.update_event(event_id, ended_at=ended_at, duration=duration, active_use_s=active_use_s, use_status="final")
 
     def set_feedback(self, event_id: int, kind: str, by: str):
-        self.update_event(event_id, feedback=kind, feedback_by=by)
+        rev_status = "confirmed" if kind == "correct" else ("rejected" if kind == "false_alarm" else "excused" if kind == "excused" else "unreviewed")
+        self.update_event(event_id, feedback=kind, feedback_by=by, review_status=rev_status,
+                          reviewed_by=by, reviewed_at=time.time())
+
+    def set_review(self, event_id: int, status: str, reason: str = "", by: str = ""):
+        cols = {
+            "review_status": status,
+            "review_reason": reason or None,
+            "reviewed_by": by or None,
+            "reviewed_at": time.time(),
+        }
+        if status == "confirmed":
+            cols["feedback"] = "correct"
+            cols["feedback_by"] = by or None
+        elif status == "rejected":
+            cols["feedback"] = "false_alarm"
+            cols["feedback_by"] = by or None
+        elif status == "excused":
+            cols["feedback"] = "excused"
+            cols["feedback_by"] = by or None
+        self.update_event(event_id, **cols)
+
+    def pending_reviews(self, limit: int = 50, cameras=None):
+        cs, ca = self._cams(cameras)
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM events WHERE (review_status='unreviewed' OR review_status IS NULL) "
+                "AND (feedback IS NULL OR feedback='')" + cs + " ORDER BY id DESC LIMIT ?",
+                (*ca, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def review_stats(self, cameras=None):
+        cs, ca = self._cams(cameras)
+        with self._lock:
+            pending = self.db.execute(
+                "SELECT COUNT(*) FROM events WHERE (review_status='unreviewed' OR review_status IS NULL) "
+                "AND (feedback IS NULL OR feedback='')" + cs, ca
+            ).fetchone()[0]
+            confirmed = self.db.execute(
+                "SELECT COUNT(*) FROM events WHERE review_status='confirmed' OR feedback='correct'" + cs, ca
+            ).fetchone()[0]
+            rejected = self.db.execute(
+                "SELECT COUNT(*) FROM events WHERE review_status='rejected' OR feedback='false_alarm'" + cs, ca
+            ).fetchone()[0]
+            excused = self.db.execute(
+                "SELECT COUNT(*) FROM events WHERE review_status='excused' OR feedback='excused'" + cs, ca
+            ).fetchone()[0]
+            total_reviewed = confirmed + rejected + excused
+            decided = confirmed + rejected
+            accuracy_pct = round((confirmed / decided * 100), 1) if decided > 0 else None
+            false_alarm_pct = round((rejected / decided * 100), 1) if decided > 0 else None
+        return {
+            "pending": pending,
+            "confirmed": confirmed,
+            "rejected": rejected,
+            "excused": excused,
+            "total_reviewed": total_reviewed,
+            "accuracy_pct": accuracy_pct,
+            "false_alarm_pct": false_alarm_pct,
+        }
 
     def get(self, event_id: int):
         with self._lock:
@@ -162,9 +227,9 @@ class Store:
         if ids:
             where.append(f"e.id IN ({','.join('?' * len(ids))})"); args.extend(int(i) for i in ids)
         if review == "unreviewed":
-            where.append("e.feedback IS NULL")
-        elif review in ("correct", "false_alarm"):
-            where.append("e.feedback = ?"); args.append(review)
+            where.append("(e.feedback IS NULL OR e.review_status = 'unreviewed')")
+        elif review in ("correct", "false_alarm", "excused"):
+            where.append("(e.feedback = ? OR e.review_status = ?)"); args.extend([review, review])
         if status == "active":
             where.append("e.ended_at IS NULL")
         elif status == "resolved":

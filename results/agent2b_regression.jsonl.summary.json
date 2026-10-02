@@ -1,0 +1,48 @@
+{
+ "set": "regression",
+ "label": "agent-2b-first-run",
+ "provider": "local",
+ "model": "qwen35-2b",
+ "model_revision": "unsloth/Qwen3.5-2B-GGUF@f6d5376b sha256:1b04acba",
+ "runtime": "llama.cpp b11160 70c4e158 CPU",
+ "prompt_version": "turn-v3-2026-09-25",
+ "app_commit": "99ce0cf",
+ "seconds": 341.4,
+ "by_lang": {
+  "en": {
+   "turns": 12,
+   "C_ok": 10,
+   "B_ok": 7,
+   "silent": 1,
+   "ms": 252932,
+   "rules_override": 0,
+   "model_error": 4,
+   "reply_agent": 5,
+   "clarified_instead_of_answer": 3
+  },
+  "all": {
+   "turns": 15,
+   "C_ok": 12,
+   "B_ok": 7,
+   "silent": 2,
+   "ms": 340612,
+   "rules_override": 0,
+   "model_error": 4,
+   "reply_agent": 7,
+   "clarified_instead_of_answer": 3,
+   "reply_template": 1
+  },
+  "uz": {
+   "turns": 3,
+   "C_ok": 2,
+   "B_ok": 0,
+   "silent": 1,
+   "ms": 87680,
+   "rules_override": 0,
+   "model_error": 0,
+   "reply_agent": 2,
+   "reply_template": 1
+  }
+ },
+ "rule_overrides": {}
+}

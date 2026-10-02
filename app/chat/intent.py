@@ -37,23 +37,36 @@ CAPS = [  # (regex, reason) - about the ASSISTANT itself
     (r"\breports? (?:are )?available\b", "available_reports"),
     (r"^\s*(?:help|help me|menu|commands|options)\s*[.!?]*\s*$", "help"),
     (rf"\b(?:who|what) are {YOU}\b", "who_are_you"),
+    (rf"\bhow does (?:the )?(?:system|assistant|numenor) work\b", "how_it_works"),
+    (rf"\b(?:about|explain) (?:the )?(?:system|assistant|numenor)\b", "who_are_you"),
     # Russian
     (r"что (?:ты|вы) (?:ещё |еще )?(?:умеешь|умеете|можешь|можете)(?! показать [а-я]* ?(?:сегодня|вчера))", "what_can_you_do"),
     (r"(?:^|\s)что умеешь", "what_can_you_do"),
-    (r"чем (?:ты |вы )?(?:можешь|можете|сможешь) помочь", "how_can_you_help"),
+    (r"(?:чем|как) (?:ты |вы )?(?:можешь|можете|сможешь) помочь", "how_can_you_help"),
     (r"как(?:ие|ой|ая) (?:виды )?отч[её]т\w* (?:ты |вы )?(?:можешь|можете|умеешь|есть|доступн)", "available_reports"),
     (r"что (?:у тебя|у вас|тебя|вас) можно спросить|о ч[её]м (?:тебя|вас) можно спросить", "what_to_ask"),
-    (r"(?:твои|ваши|свои|его) возможности|возможности (?:ассистента|бота|помощника)", "features"),
+    (r"(?:твои|ваши|свои|его) возможности|возможности (?:ассистента|бота|помощника|системы)", "features"),
     (r"^\s*(?:помощь|справка|помоги)\s*[.!?]*\s*$", "help"),
-    (r"(?:^|\s)кто (?:ты|вы)(?:\s|$|[?.!])", "who_are_you"),
-    # Uzbek (Latin)
+    (r"(?:^|\s)(?:кто (?:ты|вы)|(?:ты|вы) кто)(?:\s|$|[?.!])", "who_are_you"),
+    (r"(?:расскажи|расскажите) о (?:себе|системе)", "who_are_you"),
+    (r"как работает (?:система|ассистент|нуменор)", "how_it_works"),
+    # Uzbek (Latin & Cyrillic)
     (r"nima(?:lar)?(?:ni)? qila ol(?:asan|asiz)", "what_can_you_do"),
     (r"qanday hisobot\w*", "available_reports"),
     (r"qanday yordam", "how_can_you_help"),
     (r"(?:sendan|sizdan) nima\w* so'ra", "what_to_ask"),
     (r"imkoniyat\w*", "features"),
-    (r"sen kimsan|siz kimsiz", "who_are_you"),
+    (r"(?:sen )?kimsan|(?:siz )?kimsiz|o'zing(?:iz)? haqing(?:iz)?da|tizim haqida", "who_are_you"),
+    (r"tizim qanday ishlaydi", "how_it_works"),
     (r"^\s*yordam\s*[.!?]*\s*$", "help"),
+    (r"нима(?:лар)?(?:ни)? қила ол(?:асан|асиз)", "what_can_you_do"),
+    (r"қандай ҳисобот\w*", "available_reports"),
+    (r"қандай ёрдам", "how_can_you_help"),
+    (r"(?:сендан|сиздан) нима\w* сўра", "what_to_ask"),
+    (r"имконият\w*", "features"),
+    (r"(?:сен )?кимсан|(?:сиз )?кимсиз|ўзинг(?:из)? ҳақин(?:гиз)?да|тизим ҳақида", "who_are_you"),
+    (r"тизим қандай ишлайди", "how_it_works"),
+    (r"^\s*ёрдам\s*[.!?]*\s*$", "help"),
 ]
 # "Can you compare cameras?" - an ABILITY question; only data if it also names a concrete scope
 ABILITY = (r"^\s*(?:can|could|do|will) (?:you|u) (?:also )?(?:compare|find|show|list|rank|count|check|track|detect|"
@@ -63,10 +76,13 @@ VAGUE = (r"^\s*(?:show(?: me)?(?: it| that)?|tell me|list|report|give me|display
          r"ko'rsat(?:ing)?|ayt(?:ing)?|ber)\s*[.!?]*\s*$")
 QUANTITY = (r"\bhow (?:much|many|long|often)\b|\bwho (?:used|was|spent|had)\b|\bwhich (?:camera|employee|person|incident)|"
             r"\b(?:total|longest|latest|most|compare|comparison|trend|incidents?|alerts?|notifications?|coverage|"
-            r"phone use|phone usage|usage)\b|\bwas detection\b|\bis detection\b|\bdetection (?:running|working|on)\b|"
-            r"сколько|кто (?:больше|чаще|использ)|как(?:ая|ой) камер|сравни|инцидент|уведомлен|использован|"
+            r"phone use|phone usage|usage|peak|which hours?)\b|\bwas detection\b|\bis detection\b|\bdetection (?:running|working|on)\b|"
+            r"сколько|кто (?:больше|чаще|использ)|как(?:ая|ой) камер|сравни|инцидент|уведомлен|использован|пик|в какие час|нарушен|"
             r"обнаружение работал|работало ли обнаружение|работает ли обнаружение|"
-            r"qancha|nechta|kim (?:ko'p|eng)|qaysi kamera|solishtir|hodisa|foydalanish|foydalan|aniqlash ishla")
+            r"qancha|nechta|kim (?:ko'p|eng)|qaysi kamera|solishtir|hodisa|foydalanish|foydalan|aniqlash ishla|pik|qaysi soat|"
+            r"sleep|sleeping|posture|сон|спящ|уснул|uyqu|uxla|uxlagan|uxlash|"
+            r"zone|zones|workstation|danger|hazard|zona|zonalar|ish o'rni|ish joyi|"
+            r"shift|shifts|break|breaks|смена|перерыв|smena|smenalar|tanaffus|tushlik")
 
 
 @dataclass

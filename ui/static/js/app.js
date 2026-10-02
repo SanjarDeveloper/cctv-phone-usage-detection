@@ -36,13 +36,16 @@ export function summarize(h) {
 }
 
 // ------------------------------------------------------------------ router
+const BUILD_V = new URL(import.meta.url).searchParams.get('v') || Date.now();
 const ROUTES = {
-  live: {title: 'Live', load: () => import('./live.js')},
-  incidents: {title: 'Incidents', load: () => import('./incidents.js')},
-  twin: {title: 'Digital twin', load: () => import('./twin.js')},
-  assistant: {title: 'Assistant', load: () => import('./assistant.js')},
-  system: {title: 'System', load: () => import('./system.js')},
-  settings: {title: 'Settings', load: () => import('./settings.js')},
+  live: {title: 'Live', load: () => import(`./live.js?v=${BUILD_V}`)},
+  incidents: {title: 'Incidents', load: () => import(`./incidents.js?v=${BUILD_V}`)},
+  twin: {title: 'Digital twin', load: () => import(`./twin.js?v=${BUILD_V}`)},
+  zones: {title: 'Zones', load: () => import(`./zones_view.js?v=${BUILD_V}`)},
+  shifts: {title: 'Shifts', load: () => import(`./shifts_view.js?v=${BUILD_V}`)},
+  assistant: {title: 'Assistant', load: () => import(`./assistant.js?v=${BUILD_V}`)},
+  system: {title: 'System', load: () => import(`./system.js?v=${BUILD_V}`)},
+  settings: {title: 'Settings', load: () => import(`./settings.js?v=${BUILD_V}`)},
 };
 let current = null;
 let assistantOn = false;

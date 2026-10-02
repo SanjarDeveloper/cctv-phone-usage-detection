@@ -68,7 +68,7 @@ watchdog:
 
 # HTTPS address of the console (Tailscale Funnel). Enables the Telegram Mini App button; the session cookie
 # is Secure + SameSite=None on this host so the console also works inside Telegram Desktop/Web.
-public_url: ""                  # set at runtime from data/tunnel_url (Cloudflare quick tunnel, numenor-tunnel.service)
+public_url: "https://vision.numenor.world"
 
 alerting:
   max_alerts_per_hour: 60      # overload threshold: beyond it alerts are stored as "suppressed" + one notice/hour
@@ -130,17 +130,14 @@ assistant:
   employee_report_roles: [superadmin]     # who may see named employee rankings
   people_manage_roles: [admin, superadmin]  # who may maintain the people directory / assign reviewed incidents
   provider:
-    name: rules                 # rules = local matcher, no AI, no data leaves the server
-    # name: local_llama         # CPU-only llama.cpp on 127.0.0.1 (deploy/llm/README.md) - enable only after the
-    # enabled: false            #   approved hardware trial; non-localhost base_url is refused by the code
-    # base_url: "http://127.0.0.1:8766/v1"
-    # model: "qwen3-1.7b-q8_0"
-    # api_key_file: "/media/egox/42/NUMENOR_LLM/run/api_key"
-    # timeout_s: 20
-    # max_tokens: 320           # interpretation JSON
-    # narrate_max_tokens: 160   # conversational reply
-    # max_concurrency: 1
-    # max_waiting: 4
+    name: local_llama           # CPU-only llama.cpp on 127.0.0.1:8766 (deploy/llm/README.md); falls back to rules
+    enabled: true               # rollback: set name: rules (no restart of detection needed beyond the container)
+    base_url: "http://127.0.0.1:8766/v1"   # non-localhost URLs are refused by the code
+    model: "qwen3.5-4b-q4_k_m"
+    api_key_file: "/app/data/llm_api_key"  # 0600, copy of /media/egox/42/NUMENOR_LLM/run/api_key
+    timeout_s: 45
+    max_concurrency: 1
+    max_waiting: 4              # queued requests beyond this get a clear busy answer
     # name: openai_compatible   # enable ONLY after an external-data policy is approved:
     # base_url: "https://..."   #   any /chat/completions endpoint
     # model: "..."
@@ -149,17 +146,65 @@ assistant:
     # timeout_s: 15
     # max_tokens: 400
     # max_concurrency: 2
-    # max_waiting: 4            # queued requests beyond this get a clear 'busy' answer
   retention_days: 90            # conversations
   audit_retention_days: 180     # query audit (metadata only, no question text)
   rate_per_minute: 20           # per user
   isolate_reports: true         # report arithmetic runs in a separate worker process (no GIL contention with detection)
-  report_timeout_s: 30          # longer -> explicit 'incomplete' answer, never a partial total
-  report_capacity: 4            # report jobs admitted at once (a timed-out job keeps its slot until it ends)
-  turn_deadline_s: 60           # whole turn: understanding + reports + narration
-  narrate: "model"              # typed-claim replies (REPORTING.md §11.8)
   report_workers: 2
+  report_timeout_s: 30          # longer -> explicit incomplete answer, never a partial total
+  report_capacity: 4            # report jobs admitted at once (a timed-out job keeps its slot until it ends)
+  turn_deadline_s: 120          # whole turn: understanding + reports + narration
+  narrate: "template"           # typed-claim replies (REPORTING.md §11.8)
+  general_answers: false        # false: unrelated requests get a short decline
+  mode: "agent"                 # agent = tool calling (REPORTING.md §11.10)
 
 analytics:
   collect_s: 10                 # evidence / coverage checkpoint interval (async writer thread)
   retention_days: 400           # evidence segments + coverage intervals
+
+sleep_posture:                 # EXPERIMENTAL possible sleeping posture - dashboard only (docs/POSTURE.md)
+  enabled: true                 # live switch in Settings; off = no posture analysis (tracking/phones unaffected)
+  cameras: [office2]
+  mode: shadow                   # dashboard only; any other value is refused
+  telegram_enabled: false        # refused if true
+  sample_interval_s: 0.4         # one observation per camera at most every 0.4 s (pose runs at 5/s)
+  max_people: 12
+  retention_days: 14             # events, reviews and evidence images
+  store_image: true              # one downscaled person crop per qualified event (no face crop, no template)
+  image_dir: data/posture
+  episode:
+    threshold_s: 10              # supported evidence needed (experimental)
+    max_credit_s: 1.0
+    max_gap_s: 2.0
+    reset_gap_s: 6.0
+    neg_reset_n: 2
+    recover_s: 4.0
+    end_gap_s: 8.0
+    min_quality: 0.66
+    max_obs_age_s: 2.0
+
+reid:                           # EXPERIMENTAL anonymous same-day global identity (docs/REID.md) - dashboard only
+  enabled: true
+  dashboard: false
+  db: data/reid.db
+  url: http://127.0.0.1:8768/embed
+  key_file: /app/data/reid_api_key
+  model: osnet_x0_25_msmt17
+  model_sha256: c973bbe02fb808ed1e2624e58c40ddaa6cbe1b608339a78030625e4e9fd83d8b
+  compare_encoders: false         # the continuous x0.25/x0.5 comparison ended 2026-09-28 (docs/REID.md §0a)
+  max_embeds_per_s: 8
+  max_pending: 16
+  max_job_age_s: 3.0
+  batch: 4
+  gallery_grace_h: 2
+  keep_days: 30
+  engine:
+    sync_measured: false          # no measured inter-camera time alignment yet -> geometry matching off
+    appearance_auto_confirm: false  # possible matches only until tuning clips calibrate the thresholds
+    auto_reappear: false
+    short_gap_auto: false         # short-gap same-camera reassociation: recorded + counted only
+
+# danger-zone Telegram alerts - explicitly approved by the user 2026-09-28
+zones:
+  telegram_enabled: true
+  notifications_approved: true

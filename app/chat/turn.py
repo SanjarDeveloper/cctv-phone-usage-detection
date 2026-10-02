@@ -185,14 +185,45 @@ def enforce(req: dict, c: Constraints, question: str, *, idx: int, from_model: b
                 return req, "which_period"
             req["compare_to"] = c.periods[0]
         elif req.get("report") == "compare_usage":
-            if not req.get("period"):
-                req["period"] = c.periods[0]
-            elif not policy_period_eq(req["period"], c.periods[0], c.today):
-                return req, "which_period"
             if len(c.periods) > 1:
-                if not req.get("compare_to"):
-                    req["compare_to"] = c.periods[1]
-                elif not policy_period_eq(req["compare_to"], c.periods[1], c.today):
+                p0, p1 = c.periods[0], c.periods[1]
+                req_p, req_c = req.get("period"), req.get("compare_to")
+                if req_p and req_c:
+                    if policy_period_eq(req_p, p1, c.today) and policy_period_eq(req_c, p0, c.today):
+                        req["period"], req["compare_to"] = p1, p0
+                    elif policy_period_eq(req_p, p0, c.today) and policy_period_eq(req_c, p1, c.today):
+                        req["period"], req["compare_to"] = p0, p1
+                    else:
+                        return req, "which_period"
+                elif req_p and not req_c:
+                    if policy_period_eq(req_p, p0, c.today):
+                        req["period"], req["compare_to"] = p0, p1
+                    elif policy_period_eq(req_p, p1, c.today):
+                        req["period"], req["compare_to"] = p0, p1
+                    else:
+                        return req, "which_period"
+                elif req_c and not req_p:
+                    if policy_period_eq(req_c, p1, c.today):
+                        req["period"], req["compare_to"] = p0, p1
+                    elif policy_period_eq(req_c, p0, c.today):
+                        req["period"], req["compare_to"] = p1, p0
+                    else:
+                        return req, "which_period"
+                else:
+                    req["period"], req["compare_to"] = p0, p1
+            else:
+                p0 = c.periods[0]
+                if req.get("compare_to") and policy_period_eq(req["compare_to"], p0, c.today):
+                    if not req.get("period"):
+                        req["period"] = {"kind": "today"}
+                elif req.get("period") and policy_period_eq(req["period"], p0, c.today):
+                    if not req.get("compare_to"):
+                        req["period"], req["compare_to"] = {"kind": "today"}, p0
+                elif not req.get("period") and not req.get("compare_to"):
+                    req["period"], req["compare_to"] = {"kind": "today"}, p0
+                elif not req.get("period"):
+                    req["period"] = p0
+                elif not policy_period_eq(req["period"], p0, c.today):
                     return req, "which_period"
         elif not req.get("period") or (uses_context and not from_model):
             req["period"] = want
@@ -257,7 +288,7 @@ def plan_turn(turn: TurnPlan, state: dict, access, c: Constraints, question: str
               day_parts, work, people: list[dict] | None, from_model: bool,
               clause_constraints: list | None = None) -> TurnResult:
     if turn.intent in ("greeting", "capabilities"):
-        return TurnResult(turn.intent)
+        return TurnResult(turn.intent, code=turn.clarify or "")
     if turn.intent == "out_of_scope":
         return TurnResult("out_of_scope", code=turn.out_of_scope_reason or "unrelated")
     if turn.intent == "metric_help":

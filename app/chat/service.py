@@ -118,6 +118,12 @@ def execute_report(db_path, as_of, session, access, cams_cfg, tz, spec, periods)
             return R.get_notification_summary(P, cameras=spec.get("cameras"))
         if rep == "monitoring_coverage":
             return R.get_monitoring_coverage(P, cameras=spec.get("cameras"))
+        if rep == "sleep_summary":
+            return R.get_sleep_summary(P, cameras=spec.get("cameras"))
+        if rep == "zone_summary":
+            return R.get_zone_summary(P, cameras=spec.get("cameras"))
+        if rep == "shift_summary":
+            return R.get_shift_summary(P)
         raise ValueError("unsupported report")
 
 
@@ -187,11 +193,21 @@ class Assistant:
         """assistant.isolate_reports (default on in production config): a spawned worker process pool."""
         if not self.cfg.get("isolate_reports", False):
             return None
+        pool = getattr(self, "_proc_pool", None)
+        if pool is not None and getattr(pool, "_broken", False):
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self._proc_pool = None
         if getattr(self, "_proc_pool", None) is None:
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
-            self._proc_pool = ProcessPoolExecutor(max_workers=int(self.cfg.get("report_workers", 2)),
-                                                  mp_context=multiprocessing.get_context("spawn"))
+            try:
+                self._proc_pool = ProcessPoolExecutor(max_workers=int(self.cfg.get("report_workers", 2)),
+                                                      mp_context=multiprocessing.get_context("spawn"))
+            except Exception:
+                return None
         return self._proc_pool
 
     # ------------------------------------------------------------ permissions
@@ -519,7 +535,7 @@ class Assistant:
                                                uses_context=True), "rules"
                     routing.update(selected="name_follow_up", reason="directory_name_only")
                 elif rt_.intent in ("greeting", "capabilities"):
-                    tp, interpreter = TurnPlan(intent=rt_.intent), "rules"          # no model call, no report
+                    tp, interpreter = TurnPlan(intent=rt_.intent, clarify=rt_.reason), "rules"          # no model call, no report
                     routing.update(selected=rt_.intent, reason="router_confident")
                 elif rt_.intent == "vague":
                     tp, interpreter = TurnPlan(intent="clarify", clarify="ambiguous"), "rules"
@@ -740,7 +756,9 @@ class Assistant:
         if spec.get("report") == "usage_summary" and len(cams) > 1 and res.get("incidents") \
                 and not spec.get("employees") and res.get("unassigned") is None:
             key, new = "fu_by_camera", {**base, "report": "usage_ranking", "group_by": "camera"}
-        elif spec.get("report") in ("usage_summary", "usage_ranking") and res.get("incidents"):
+        elif spec.get("report") == "usage_summary" and res.get("incidents") and (spec.get("period") or {}).get("kind") == "today":
+            key, new = "fu_compare_yesterday", {**base, "report": "compare_usage", "compare_to": {"kind": "yesterday"}}
+        elif spec.get("report") in ("usage_summary", "usage_ranking", "compare_usage") and res.get("incidents"):
             key, new = "fu_incidents", {**base, "report": "find_incidents"}
         else:
             return None
@@ -761,6 +779,11 @@ class Assistant:
             answer["followup"] = {"key": offer[0], "text": txt}
             if answer.get("reply"):
                 answer["reply"] = answer["reply"].rstrip() + " " + txt
+        if not answer.get("text") and answer.get("reply"):
+            answer["text"] = answer["reply"]
+        elif not answer.get("text") and answer.get("headline"):
+            answer["text"] = answer["headline"]
+
         if script == "cyrl":
             localized = LANG.localize_answer(answer, "cyrl", self._protected(people))
             answer.clear()
@@ -813,6 +836,8 @@ class Assistant:
         if tr.kind == "greeting":
             return simple("greeting", t(MSG, "greeting", lang)), keep_all, "ok", None, []
         if tr.kind == "capabilities":
+            if tr.code in ("who_are_you", "how_it_works"):
+                return responses.who_are_you_answer(lang), keep_all, "ok", None, []
             return responses.capabilities_answer(lang, access.employee_reports), keep_all, "ok", None, []
         if tr.kind == "out_of_scope":
             return simple("out_of_scope", t(MSG, "judgement" if tr.code == "judgement" else "out_of_scope", lang)), \
@@ -961,8 +986,11 @@ class Assistant:
         try:
             job = pool.submit(execute_report, *args)                      # concurrent.futures.Future of the JOB itself
         except Exception:
-            self.report_cap.release()
-            raise
+            try:
+                job = self._thread_pool().submit(execute_report, *args)
+            except Exception:
+                self.report_cap.release()
+                raise
         job.add_done_callback(self.report_cap.release)                  # fires only when the job really ends
         fut = asyncio.wrap_future(job)
         t1 = time.perf_counter()
@@ -984,6 +1012,12 @@ class Assistant:
         except TooLarge as e:
             a = simple("incomplete", t(MSG, "e_too_large", lang, n=e.n, limit=e.limit), code="too_large")
             return a, None, "too_large", "too_large"
+        except Exception:
+            # Automatic fallback: if spawned process died, execute in thread pool safely
+            try:
+                out = execute_report(*args)
+            except Exception:
+                raise
         self.stats["report_ms_max"] = max(self.stats["report_ms_max"], int((time.perf_counter() - t1) * 1000))
         if cancel.is_set():
             raise Cancelled()

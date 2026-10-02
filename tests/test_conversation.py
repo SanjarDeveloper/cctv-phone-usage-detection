@@ -258,6 +258,23 @@ def test_greeting_and_capabilities(env):
     assert len(cap["suggestions"]) == 4 and not cap["notes"]
 
 
+def test_who_are_you_multilingual(env):
+    c = login()
+    cid = conv(c)
+    who_uz = ask(c, cid, "Siz kimsiz?", lang="uz")
+    assert who_uz["kind"] == "capabilities"
+    assert "Numenor" in who_uz["headline"] and "yordamchisiman" in who_uz["headline"]
+    assert len(who_uz["suggestions"]) == 4
+
+    who_ru = ask(c, cid, "Кто ты?", lang="ru")
+    assert who_ru["kind"] == "capabilities"
+    assert "Numenor" in who_ru["headline"] and "ассистент" in who_ru["headline"]
+
+    who_en = ask(c, cid, "Who are you?", lang="en")
+    assert who_en["kind"] == "capabilities"
+    assert "Numenor" in who_en["headline"] and "Assistant" in who_en["headline"]
+
+
 def test_day_parts_attach_to_their_own_period(env):
     c = login()
     a = ask(c, conv(c), "Compare this morning with yesterday afternoon.")

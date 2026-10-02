@@ -40,12 +40,12 @@ MATERIAL = ("live_in_progress", "missing_durations", "interrupted", "boundary_am
 S = {  # extra fact sentences; every value is formatted by the card formatters
     "camera_split": {"en": "By camera: {parts}.", "ru": "По камерам: {parts}.", "uz": "Kameralar bo'yicha: {parts}."},
     "top_camera": {"en": "Most of it was recorded on {cam} ({v}).", "ru": "Больше всего — на камере {cam} ({v}).",
-                   "uz": "Eng ko'pi {cam} kamerasida qayd etilgan ({v})."},
+                   "uz": "Eng ko'p telefon ishlatilgan kamera — {cam} ({v})."},
     "runner_up": {"en": "Next is {who} with {v}.", "ru": "Далее — {who}: {v}.", "uz": "Keyingisi — {who}: {v}."},
     "unassigned": {"en": "{v} is not assigned to anyone yet.", "ru": "{v} пока ни за кем не закреплено.",
                    "uz": "{v} hali hech kimga biriktirilmagan."},
-    "cmp_more": {"en": "That is {d} more than {b}.", "ru": "Это на {d} больше, чем {b}.", "uz": "Bu {b}ga nisbatan {d} ko'proq."},
-    "cmp_less": {"en": "That is {d} less than {b}.", "ru": "Это на {d} меньше, чем {b}.", "uz": "Bu {b}ga nisbatan {d} kamroq."},
+    "cmp_more": {"en": "That is {d} more than {b}.", "ru": "Это на {d} больше, чем {b}.", "uz": "Bu {b} davriga nisbatan {d} ko'proq."},
+    "cmp_less": {"en": "That is {d} less than {b}.", "ru": "Это на {d} меньше, чем {b}.", "uz": "Bu {b} davriga nisbatan {d} kamroq."},
     "cmp_same": {"en": "That is the same as {b}.", "ru": "Это столько же, сколько {b}.", "uz": "Bu {b} bilan bir xil."},
     # ONE caveat sentence for every material limitation (all of them can only make the real figure higher)
     "caveat": {"en": "Please note: {items}, so the true figure may be higher.",
@@ -56,7 +56,7 @@ S = {  # extra fact sentences; every value is formatted by the card formatters
     # natural direct answer for a plain usage total (no person filter / exclusion / zero case)
     "sum_nat": {"en": "{lead}, Numenor has recorded {d} of supported phone use {where}, in {inc}.",
                 "ru": "{lead} Numenor зафиксировал {d} подтверждённого использования телефона {where} ({inc}).",
-                "uz": "{lead} Numenor {where} {n} ta hodisada {d} tasdiqlangan telefon foydalanishini qayd etdi."},
+                "uz": "{lead} {where} jami {n} ta hodisada {d} telefon ishlatilishi qayd etildi."},
     "so_far_today": {"en": "So far today ({w})", "ru": "Сегодня на данный момент ({w})", "uz": "Bugun hozirgacha ({w})"},
     "where_all": {"en": "across the monitored cameras", "ru": "по всем отслеживаемым камерам", "uz": "kuzatilayotgan kameralarda"},
     "where_cams": {"en": "on {c}", "ru": "на камере {c}", "uz": "{c} kamerasida"},
@@ -113,9 +113,12 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
                 incidents=res.get("incidents"))
         elif card.get("headline"):
             head = card["headline"]
-            if period and rep != "compare_usage":
-                # every direct answer states its own period AND any restricted scope (cameras / person), so a
-                # reply read on its own can never be taken for the whole office or another day
+            already_scoped = any(head.lower().startswith(x) for x in (
+                "bugun", "kecha", "ofisda", "eng ko'p", "eng uzun", "eng birinchi", "oxirgi",
+                "сегодня", "вчера", "в офисе", "больше всего", "самый", "первое", "последнее",
+                "today", "yesterday", "in the office", "the first", "the last", "the longest"
+            ))
+            if period and rep != "compare_usage" and not already_scoped:
                 spec = (rec.get("plan").spec if rec.get("plan") is not None else {}) or {}
                 scope = [period]
                 if spec.get("cameras") or spec.get("exclude_cameras"):
@@ -123,21 +126,29 @@ def build_claims(records: list[dict], lang: str) -> list[Claim]:
                 if base["employees"]:
                     scope.append(S["for_people"][lang].format(p=", ".join(base["employees"])))
                 sep = ", " if re.match(r"^[^.:]{0,40}:", head) else ": "
-                head = ", ".join(scope) + sep + (_lower_first(head) if lang != "uz" else head)
+                head = ", ".join(scope) + sep + _lower_first(head)
             add("headline", head, True, **base)
         # 2. extra typed facts
         if rep == "usage_summary":
             per = res.get("per_camera") or {}
             nz = {c: v for c, v in per.items() if v["supported_s"] > 0}
-            if len(per) > 1 and len(nz) > 1:
+            if len(per) > 1 and len(nz) >= 1:
                 top = max(nz.items(), key=lambda kv: kv[1]["supported_s"])
                 tie = [c for c, v in nz.items() if v["supported_s"] == top[1]["supported_s"]]
-                if len(tie) == 1:
+                zero_cams = [c for c, v in per.items() if v["supported_s"] == 0]
+                if len(nz) == 1 and zero_cams:
+                    zero_str = ", ".join(zero_cams)
+                    zero_msg = {"en": f"On {zero_str} no phone use was recorded.",
+                                "ru": f"На {zero_str} использование телефона не зафиксировано.",
+                                "uz": f"{zero_str} kamerasida telefon foydalanishi qayd etilmadi."}[lang]
+                    add("top_camera", S["top_camera"][lang].format(cam=top[0], v=R.fmt_dur(top[1]["supported_s"], lang)) + " " + zero_msg,
+                        **base, camera=top[0], metric="supported_s", value=top[1]["supported_s"], unit="s")
+                elif len(tie) == 1:
                     add("top_camera", S["top_camera"][lang].format(cam=top[0], v=R.fmt_dur(top[1]["supported_s"], lang)),
                         **base, camera=top[0], metric="supported_s", value=top[1]["supported_s"], unit="s")
                 parts = ", ".join(f"{c} {R.fmt_dur(v['supported_s'], lang)}" for c, v in per.items())
                 if len(tie) == 1 and len(per) == 2:
-                    parts = None                          # "most of it on X" already says everything for 2 cameras
+                    parts = None
             if len(per) > 1 and len(nz) > 1 and parts:
                 add("camera_split", S["camera_split"][lang].format(parts=parts), **base, metric="supported_s",
                     value={c: v["supported_s"] for c, v in per.items()}, unit="s")
@@ -213,7 +224,7 @@ def _natural_summary(r: dict, rec: dict, lang: str, cams: list) -> str | None:
     return S["sum_nat"][lang].format(lead=lead, d=R.fmt_dur(res["supported_s"], lang), where=where, inc=inc, n=n)
 
 
-def compose(claims: list[Claim], max_optional: int = 2) -> str:
+def compose(claims: list[Claim], max_optional: int = 4) -> str:
     """Deterministic natural reply: every direct answer, up to `max_optional` supporting facts, every required
     limitation - in that order. Used when the model is off, fails or is rejected."""
     heads = [c for c in claims if c.kind == "headline"]

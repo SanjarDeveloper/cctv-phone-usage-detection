@@ -124,9 +124,13 @@ class ZoneStore:
             return cur.rowcount == 1
 
     def reconcile_open(self, now=None) -> int:
-        """Startup: visits open in a previous process end as `restart` (end time unknown - not invented)."""
+        """Startup: visits open in a previous process end as `restart`."""
         with self._lock:
-            n = self.db.execute("UPDATE zone_events SET state='closed', end_reason='restart' WHERE state='open'").rowcount
+            n = self.db.execute(
+                "UPDATE zone_events SET state='closed', end_reason='restart', "
+                "ended_at=COALESCE(last_supported_at, qualified_at, at) "
+                "WHERE state='open'"
+            ).rowcount
             self.db.commit()
             return n
 

@@ -195,6 +195,15 @@ def test_router_unit_decisions():
     assert r("hello") == "greeting"
 
 
+def test_russian_instrumental_day_does_not_attach_afternoon():
+    c1 = extract("Сравни со вчерашним днем", ["office2", "office3"], __import__("datetime").date(2026, 9, 24), [])
+    assert c1.periods == [{"kind": "yesterday"}]
+    c2 = extract("сегодня днем", ["office2", "office3"], __import__("datetime").date(2026, 9, 24), [])
+    assert c2.periods == [{"kind": "today", "part": "afternoon"}]
+    c3 = extract("вчера днем", ["office2", "office3"], __import__("datetime").date(2026, 9, 24), [])
+    assert c3.periods == [{"kind": "yesterday", "part": "afternoon"}]
+
+
 def test_routing_diagnostics_are_structured_and_private(tmp_path, ex, caplog):
     a = make(tmp_path, turns=[REPORT])
     with caplog.at_level("INFO", logger="phonewatch.assistant"):

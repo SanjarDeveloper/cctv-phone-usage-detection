@@ -27,8 +27,15 @@ import os
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ_TASHKENT = ZoneInfo("Asia/Tashkent")
+    datetime.now(TZ_TASHKENT)
+except Exception:
+    TZ_TASHKENT = timezone(timedelta(hours=5))
 
 import httpx
 
@@ -91,12 +98,12 @@ def _L(lang: str) -> dict:
 
 def format_alert(a: Alert, lang: str = "en") -> str:
     L = _L(lang)
-    t = datetime.fromtimestamp(a.started_at)
+    t = datetime.fromtimestamp(a.started_at, tz=TZ_TASHKENT)
     head = f"🔴 <b>{L['title']}</b>" if a.verified else f"🟠 <b>{L['unverified']}</b>\n<i>{L['note_unverified']}</i>"
     lines = [head, "",
              f"📍 <b>{L['camera']}:</b> {html.escape(a.camera)}",
              f"👤 <b>{L['person']}:</b> {L['track'].format(id=a.track_id)}",
-             f"🕒 <b>{L['time']}:</b> {t:%H:%M:%S} · {t.day} {L['months'][t.month - 1]} {t.year}",
+             f"🕒 <b>{L['time']}:</b> {t:%H:%M:%S} · {t.day} {L['months'][t.month - 1]} {t.year} (GMT+5)",
              f"⏱ <b>{L['confirmed']}:</b> {a.duration:.1f} {L['sec']}",
              "", f"<i>{L['footer']}</i>"]
     return "\n".join(lines)
@@ -112,7 +119,7 @@ def _open_button(public_url: str, event_id: int | None, lang: str) -> dict | Non
     if not public_url or not public_url.startswith("https://"):
         return None
     url = public_url.rstrip("/") + (f"/#/incidents/{event_id}" if event_id else "/")
-    return {"text": f"🖥 {_L(lang)['open']}", "web_app": {"url": url}}
+    return {"text": "Open", "web_app": {"url": url}}
 
 
 def _keyboard(event_id: int, public_url: str = "", lang: str = "en") -> str:
@@ -205,8 +212,11 @@ class Telegram:
         """Danger-zone alert: its own outbox kind ('zone') - never counted as a phone incident / phone alert limit."""
         if not self.configured:
             return "off"
-        self.store.outbox_add(zone_event_id, self.chat_ids, "zone", OUTBOX_ALERT,
-                              {"caption": caption, "photo": image_path or ""})
+        payload = {"caption": caption, "photo": image_path or ""}
+        if self.public_url and self.public_url.startswith("https://"):
+            url = self.public_url.rstrip("/") + "/#/zones"
+            payload["keyboard"] = json.dumps({"inline_keyboard": [[{"text": "Open", "web_app": {"url": url}}]]})
+        self.store.outbox_add(zone_event_id, self.chat_ids, "zone", OUTBOX_ALERT, payload)
         self._wake.set()
         return "queued"
 
@@ -218,7 +228,7 @@ class Telegram:
         payload = {"caption": caption, "photo": image_path or ""}
         if self.public_url and self.public_url.startswith("https://"):
             url = self.public_url.rstrip("/") + f"/#/incidents/sleep/{posture_event_id}"
-            payload["keyboard"] = json.dumps({"inline_keyboard": [[{"text": "🖥 Open", "web_app": {"url": url}}]]})
+            payload["keyboard"] = json.dumps({"inline_keyboard": [[{"text": "Open", "web_app": {"url": url}}]]})
         self.store.outbox_add(posture_event_id, self.chat_ids, "sleep", OUTBOX_ALERT, payload)
         self._wake.set()
         return "queued"
@@ -334,7 +344,7 @@ class Telegram:
         b = _open_button(self.public_url, None, self.lang)
         if b:
             ok = self._post("setChatMenuButton", data={"menu_button": json.dumps(
-                {"type": "web_app", "text": "Numenor", "web_app": b["web_app"]})})
+                {"type": "web_app", "text": "Open", "web_app": b["web_app"]})})
             log.info("Telegram menu button -> Mini App %s", "set" if ok is not None else "NOT set")
 
     # ---------------------------------------------------------------- polling

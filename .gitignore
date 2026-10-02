@@ -11,3 +11,11 @@ models/nvdsinfer_custom_impl_Yolo/
 __pycache__/
 .pytest_cache/
 .venv/
+
+# local tooling / strays
+.claude/
+graphify-out/
+k1Krse_mGr2UAGhF
+config.yaml.bak*
+bin/
+*.tgz

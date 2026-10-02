@@ -69,6 +69,37 @@ export function unmount() {
   curType = null;
 }
 
+async function loadReviewStats() {
+  if (!root) return;
+  try {
+    const stats = await api('/api/reviews/stats');
+    const pEl = $('#rev-stat-pending', root);
+    if (pEl) pEl.textContent = stats.pending;
+    const bEl = $('#rev-stat-badge', root);
+    if (bEl) {
+      bEl.textContent = stats.pending > 0 ? `${stats.pending} waiting` : 'Clear';
+      bEl.className = stats.pending > 0 ? 'pill warn' : 'pill ok';
+    }
+    const aEl = $('#rev-stat-acc', root);
+    if (aEl) aEl.textContent = stats.accuracy_pct != null ? `${stats.accuracy_pct}%` : '—';
+    const asEl = $('#rev-stat-acc-sub', root);
+    if (asEl) asEl.textContent = `${stats.confirmed} confirmed · ${stats.rejected} false`;
+    const fEl = $('#rev-stat-fa', root);
+    if (fEl) fEl.textContent = `${stats.rejected} (${stats.false_alarm_pct ?? 0}%)`;
+    const eEl = $('#rev-stat-excused', root);
+    if (eEl) eEl.textContent = stats.excused;
+
+    const btn = $('#btn-quick-pending', root);
+    if (btn) {
+      const isUnreviewed = state.review === 'unreviewed';
+      btn.style.boxShadow = isUnreviewed ? '0 0 0 2px var(--warn)' : '';
+      btn.style.background = isUnreviewed ? 'var(--surface-3)' : 'var(--surface)';
+      const lbl = $('#rev-stat-pending-label', root);
+      if (lbl) lbl.textContent = isUnreviewed ? 'Filtering active (click to reset)' : 'Click to filter queue';
+    }
+  } catch {}
+}
+
 async function mountPhone(el, rest) {
   root = el;
   cfg = await api('/api/config');
@@ -78,6 +109,40 @@ async function mountPhone(el, rest) {
            ids: (q.get('ids') || '').split(',').filter(x => /^\d+$/.test(x)).slice(0, 50).join(','),
            page: +(q.get('page') || 0)};
   el.innerHTML = `
+    <!-- Supervisor Review Summary & Quick Action Bar -->
+    <div class="review-stats-row" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:18px">
+      <!-- Pending Review card (Interactive quick toggle) -->
+      <button type="button" class="panel stat-card" id="btn-quick-pending" style="padding:14px 18px;text-align:left;border-left:4px solid var(--warn);cursor:pointer;background:var(--surface);width:100%" title="Click to show only unreviewed incidents">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <span class="faint" style="font-size:12px;text-transform:uppercase;letter-spacing:.5px">Pending Review</span>
+          <span class="pill warn" style="font-size:11px" id="rev-stat-badge">Queue</span>
+        </div>
+        <div style="font-size:26px;font-weight:700;margin:4px 0" id="rev-stat-pending">—</div>
+        <div class="faint" style="font-size:11px" id="rev-stat-pending-label">Click to filter queue</div>
+      </button>
+
+      <!-- Verified Accuracy -->
+      <div class="panel stat-card" style="padding:14px 18px;border-left:4px solid var(--ok)">
+        <div class="faint" style="font-size:12px;text-transform:uppercase;letter-spacing:.5px">Model Accuracy</div>
+        <div style="font-size:26px;font-weight:700;color:var(--ok);margin:4px 0" id="rev-stat-acc">—%</div>
+        <div class="faint" style="font-size:11px" id="rev-stat-acc-sub">Confirmed vs false alarms</div>
+      </div>
+
+      <!-- False Alarms -->
+      <div class="panel stat-card" style="padding:14px 18px;border-left:4px solid var(--danger)">
+        <div class="faint" style="font-size:12px;text-transform:uppercase;letter-spacing:.5px">False Alarms</div>
+        <div style="font-size:26px;font-weight:700;color:var(--danger);margin:4px 0" id="rev-stat-fa">—</div>
+        <div class="faint" style="font-size:11px">Retraining samples</div>
+      </div>
+
+      <!-- Excused / Breaks -->
+      <div class="panel stat-card" style="padding:14px 18px;border-left:4px solid var(--info)">
+        <div class="faint" style="font-size:12px;text-transform:uppercase;letter-spacing:.5px">Excused / Breaks</div>
+        <div style="font-size:26px;font-weight:700;color:var(--info);margin:4px 0" id="rev-stat-excused">—</div>
+        <div class="faint" style="font-size:11px">Allowed breaks & work</div>
+      </div>
+    </div>
+
     <button class="btn sm filter-toggle" id="f-toggle" aria-expanded="false" aria-controls="flt">${icon('filter', 'sm')}Filters<span id="f-n"></span></button>
     <form class="filters" id="flt" aria-label="Filter incidents">
       <div class="field"><label for="f-from">From</label><input class="input sm" type="date" id="f-from" name="date_from"></div>
@@ -88,7 +153,7 @@ async function mountPhone(el, rest) {
         <option value="">Any</option><option value="active">Active</option><option value="resolved">Resolved</option></select></div>
       <div class="field"><label for="f-review">Review</label><select class="input sm" id="f-review" name="review">
         <option value="">Any</option><option value="unreviewed">Not reviewed</option><option value="correct">Confirmed</option>
-        <option value="false_alarm">False alarm</option></select></div>
+        <option value="false_alarm">False alarm</option><option value="excused">Excused</option></select></div>
       <div class="field"><label for="f-delivery">Notification</label><select class="input sm" id="f-delivery" name="delivery">
         <option value="">Any</option><option value="delivered">Delivered</option><option value="partial">Partly delivered</option>
         <option value="pending">Sending</option><option value="failed">Failed</option><option value="suppressed">Suppressed (limit)</option>
@@ -109,6 +174,13 @@ async function mountPhone(el, rest) {
         <button class="btn sm" id="prev">${icon('chevron-left', 'sm')}Previous</button>
         <button class="btn sm" id="next">Next${icon('chevron-right', 'sm')}</button></div>
     </div>`;
+  $('#btn-quick-pending', el)?.addEventListener('click', () => {
+    state.review = state.review === 'unreviewed' ? '' : 'unreviewed';
+    state.page = 0;
+    const revSel = $('#f-review', el);
+    if (revSel) revSel.value = state.review;
+    load();
+  });
   for (const [k, id] of [['date_from', 'f-from'], ['date_to', 'f-to'], ['camera', 'f-cam'], ['status', 'f-status'],
                          ['review', 'f-review'], ['delivery', 'f-delivery']]) {
     const inp = $('#' + id, el);
@@ -172,6 +244,7 @@ async function load() {
     tr.addEventListener('click', () => { location.hash = `#/incidents/${tr.dataset.id}` + (location.hash.includes('?') ? '?' + location.hash.split('?')[1] : ''); });
     tr.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tr.click(); } });
   });
+  loadReviewStats();
 }
 
 const statePill = i => i.ended_at ? `<span class="pill">${icon('check', 'sm')}Resolved</span>`
@@ -219,6 +292,17 @@ function closeDrawer(silent) {
 
 function drawerKeys(e) {
   if (e.key === 'Escape') closeDrawer();
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+  if (e.key === 'c' || e.key === 'C') {
+    const btn = $('#drawer [data-action="confirm"]');
+    if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+  } else if (e.key === 'x' || e.key === 'X') {
+    const btn = $('#drawer [data-action="reject"]');
+    if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+  } else if (e.key === 'e' || e.key === 'E') {
+    const btn = $('#drawer [data-action="excuse"]');
+    if (btn && !btn.disabled) { e.preventDefault(); btn.click(); }
+  }
   if (e.key === 'Tab') {                                 // keep focus inside the dialog
     const f = $$('#drawer button, #drawer a, #drawer [tabindex="0"]').filter(x => !x.disabled);
     if (!f.length) return;
@@ -285,7 +369,8 @@ function render(d, r) {
         <div class="faint" style="font-size:12px">Time backed by consecutive positive checks</div></dd>
       <dt>Elapsed</dt><dd>${i.duration != null ? fmtDur(i.duration) : t.span_s != null ? `${fmtDur(t.span_s)} at confirmation` : '—'}
         <div class="faint" style="font-size:12px">First to last positive check, including pauses</div></dd>
-      ${i.feedback ? `<dt>Reviewed by</dt><dd>${esc(String(i.feedback_by || '').replace(/^console:/, ''))}</dd>` : ''}
+      ${i.review_reason ? `<dt>Review reason</dt><dd>${esc(i.review_reason)}</dd>` : ''}
+      ${i.feedback ? `<dt>Reviewed by</dt><dd>${esc(String(i.feedback_by || i.reviewed_by || '').replace(/^console:/, ''))}</dd>` : ''}
       <dt>Reference</dt><dd class="mono" style="font-size:12px">#${i.id}${i.episode ? ` · ${esc(i.episode)}` : ''}</dd>
     </dl>
     <section><h3 style="margin-bottom:8px">Notifications</h3>
@@ -301,23 +386,34 @@ function render(d, r) {
     </section>
     <p class="note">Only a single snapshot is stored for each incident. Video recordings are not kept, and people are linked only through reviewed assignments.</p>`;
   const f = document.createElement('div'); f.className = 'drawer-f';
-  f.innerHTML = canReview ? `<span class="faint" style="font-size:12px;flex:1">Was this real phone use?</span>
-    <button class="btn" data-kind="false_alarm" aria-pressed="${i.feedback === 'false_alarm'}">${icon('x-circle', 'sm')}False alarm</button>
-    <button class="btn" data-kind="correct" aria-pressed="${i.feedback === 'correct'}">${icon('check-circle', 'sm')}Correct</button>` : '';
+  f.innerHTML = canReview ? `<span class="faint" style="font-size:12px;flex:1">Supervisor Review:</span>
+    <button class="btn sm" data-action="excuse" title="Shortcut: E" aria-pressed="${i.feedback === 'excused'}">${icon('shield-check', 'sm')}Excuse (E)</button>
+    <button class="btn sm" data-action="reject" title="Shortcut: X" aria-pressed="${i.feedback === 'false_alarm'}">${icon('x-circle', 'sm')}False alarm (X)</button>
+    <button class="btn sm" data-action="confirm" title="Shortcut: C" aria-pressed="${i.feedback === 'correct'}">${icon('check-circle', 'sm')}Confirm (C)</button>` : '';
   d.appendChild(f);
   assignment(d, i);
-  $$('[data-kind]', f).forEach(b => b.addEventListener('click', async () => {
-    $$('[data-kind]', f).forEach(x => { x.disabled = true; });
+  $$('[data-action]', f).forEach(b => b.addEventListener('click', async () => {
+    $$('[data-action]', f).forEach(x => { x.disabled = true; });
+    const action = b.dataset.action;
+    let reason = '';
+    if (action === 'excuse') {
+      const res = prompt('Enter review reason (e.g. Work call, Allowed break):', i.review_reason || 'Work call');
+      if (res === null) {
+        $$('[data-action]', f).forEach(x => { x.disabled = false; });
+        return;
+      }
+      reason = res;
+    }
     try {
-      await api(`/api/incidents/${i.id}/feedback`, {method: 'POST', body: {kind: b.dataset.kind}});
-      toast(b.dataset.kind === 'correct' ? 'Marked as correct.' : 'Marked as false alarm.');
+      await api(`/api/reviews/${i.id}/action`, {method: 'POST', body: {action, reason}});
+      toast(action === 'confirm' ? 'Incident confirmed.' : (action === 'reject' ? 'Marked as false alarm.' : 'Incident excused.'));
       const fresh = await api(`/api/incidents/${i.id}`);
       d.querySelector('.drawer-f').remove();
       render(d, fresh);
       load();
     } catch (e) {
       toast(e.message, 'err');
-      $$('[data-kind]', f).forEach(x => { x.disabled = false; });
+      $$('[data-action]', f).forEach(x => { x.disabled = false; });
     }
   }));
 }

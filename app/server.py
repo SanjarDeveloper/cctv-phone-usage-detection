@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import ClientDisconnect
@@ -67,6 +67,34 @@ app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 _core = None
 _auth: Auth | None = None
 _g2r = httpx.Client(timeout=httpx.Timeout(8.0, connect=2.0))
+
+from app.incidents.adapter import IncidentAdapter
+from app.coverage import CoverageStore
+
+_incident_adapter: IncidentAdapter | None = None
+_coverage_store: CoverageStore | None = None
+
+
+def _get_incident_adapter() -> IncidentAdapter | None:
+    global _incident_adapter
+    if _core is None:
+        return None
+    if _incident_adapter is None or getattr(_incident_adapter, "core", None) is not _core:
+        _incident_adapter = IncidentAdapter(_core)
+    return _incident_adapter
+
+
+def _get_coverage_store() -> CoverageStore | None:
+    global _coverage_store
+    if _core is None:
+        return None
+    cov = getattr(_core, "coverage_store", None)
+    if cov is not None:
+        return cov
+    if _coverage_store is None:
+        db_path = (_core.cfg.get("storage") or {}).get("db", "data/phonewatch_ds.db")
+        _coverage_store = CoverageStore(db_path)
+    return _coverage_store
 
 
 @app.on_event("startup")
@@ -232,8 +260,16 @@ def _camera_ok(p, camera: str) -> bool:
 
 def _page(name: str) -> HTMLResponse:
     # framing is allowed ONLY for Telegram's own clients (Mini App in Telegram Web / Desktop)
-    return HTMLResponse((ROOT / name).read_text(encoding="utf-8"),
-                        headers={"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
+    content = (ROOT / name).read_text(encoding="utf-8")
+    v = int(time.time())
+    if name == "app.html":
+        content = content.replace('/static/css/numenor.css', f'/static/css/numenor.css?v={v}')
+        content = content.replace('/static/js/app.js', f'/static/js/app.js?v={v}')
+    return HTMLResponse(content,
+                        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                                 "Pragma": "no-cache",
+                                 "Expires": "0",
+                                 "Referrer-Policy": "same-origin",
                                  "X-Content-Type-Options": "nosniff",
                                  "Content-Security-Policy": "frame-ancestors 'self' https://web.telegram.org "
                                                             "https://*.telegram.org"})
@@ -246,24 +282,48 @@ async def _headers(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         resp.headers.setdefault("Cache-Control", "no-store")
     elif request.url.path.startswith("/static/"):
-        # revalidate (ETag) on every load: a deploy never leaves browsers on stale JS modules
-        resp.headers["Cache-Control"] = "no-cache"
+        # Always re-fetch freshest JS modules: prevent browser disk cache from serving stale modules
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["Expires"] = "0"
     return resp
 
 
 # ---------------------------------------------------------------- pages
+@app.get("/landing", response_class=HTMLResponse)
+@app.get("/portal", response_class=HTMLResponse)
+def landing_page(req: Request):
+    return _page("landing.html")
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(req: Request):
     if _session(req):
-        return RedirectResponse("/", 303)
+        host = req.headers.get("host", "").lower().split(":")[0]
+        target = "/" if host.startswith("vision.") else "https://vision.numenor.tech/"
+        return RedirectResponse(target, 303)
     return _page("login.html")
 
 
 @app.get("/", response_class=HTMLResponse)
 def index(req: Request):
+    host = req.headers.get("host", "").lower().split(":")[0]
+    if host.startswith("erp."):
+        return _page("erp.html")
+    # Root apex domain numenor.tech and www.numenor.tech serve the Ecosystem Landing Page
+    if not host.startswith("vision."):
+        return _page("landing.html")
+    # vision.numenor.tech routes directly to Vision Console
     if not _session(req):
         return RedirectResponse("/login", 303)
     return _page("app.html")
+
+
+@app.get("/erp", response_class=HTMLResponse)
+@app.get("/employee", response_class=HTMLResponse)
+@app.get("/kiosk", response_class=HTMLResponse)
+def erp_kiosk_page(req: Request):
+    return _page("erp.html")
 
 
 @app.get("/identities", response_class=HTMLResponse)
@@ -558,9 +618,12 @@ def incidents_summary(p: Principal = Depends(reader)):
     phone = _core.store.search(judges=("vlm", "yolo"), offset=0, limit=1, cameras=cams)["total"]
     ps = getattr(_core, "posture", None)
     zs = getattr(_core, "zone_store", None)
+    rev = _core.store.review_stats(cameras=cams) if hasattr(_core.store, "review_stats") else {"pending": 0}
     return {"phone": phone,
             "sleep": ps.store.count(cams) if ps is not None else 0,
             "zone": zs.count(cams) if zs is not None else 0,
+            "pending_review": rev.get("pending", 0),
+            "review_stats": rev,
             "sleep_available": ps is not None, "zone_available": zs is not None}
 
 
@@ -627,12 +690,13 @@ def incident(eid: int, p: Principal = Depends(reader)):
 def incident_feedback(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
     """Same as the Telegram buttons: store the review on the incident and label its crops."""
     kind = body.get("kind")
-    if kind not in ("correct", "false_alarm"):
-        raise HTTPException(400, "kind must be correct or false_alarm")
+    if kind not in ("correct", "false_alarm", "excused"):
+        raise HTTPException(400, "kind must be correct, false_alarm, or excused")
     _event_camera_ok(eid, p)
     who = f"console:{p.session.username}"
     _core.store.set_feedback(eid, kind, who)
-    return {"ok": True, "crops_labelled": _core.on_feedback(eid, kind, who)}
+    crops = _core.on_feedback(eid, kind, who) if kind in ("correct", "false_alarm") else 0
+    return {"ok": True, "crops_labelled": crops}
 
 
 # kept for the Advanced tools page / older clients
@@ -648,6 +712,146 @@ def event_image(eid: int, p: Principal = Depends(viewer)):
         raise HTTPException(404)
     # no-store: a shared browser must not show one user's cached image to the next user
     return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/shifts")
+def get_shifts(p: Principal = Depends(viewer)):
+    if not hasattr(_core, "shifts") or _core.shifts is None:
+        raise HTTPException(503, "Shift engine not available")
+    return {
+        "schedule": _core.shifts.schedule.to_dict(),
+        "status": _core.shifts.status(),
+    }
+
+
+@app.post("/api/shifts")
+def update_shifts(body: dict = Body(...), p: Principal = Depends(admin)):
+    if not hasattr(_core, "shifts") or _core.shifts is None:
+        raise HTTPException(503, "Shift engine not available")
+    try:
+        _core.shifts.update_schedule(body)
+    except Exception as e:
+        raise HTTPException(400, f"Invalid shift schedule: {e}")
+    return {"ok": True, "status": _core.shifts.status()}
+
+
+@app.get("/api/shifts/status")
+def get_shifts_status(p: Principal = Depends(viewer)):
+    if not hasattr(_core, "shifts") or _core.shifts is None:
+        raise HTTPException(503, "Shift engine not available")
+    return _core.shifts.status()
+
+
+@app.get("/api/reviews/pending")
+def get_pending_reviews(limit: int = 50, p: Principal = Depends(viewer)):
+    """Pending events awaiting human review by supervisor."""
+    cams = cameras_for(p)
+    rows = _core.store.pending_reviews(limit=max(1, min(limit, 100)), cameras=cams)
+    for r in rows:
+        r["has_image"] = bool(r.get("image_path") and Path(r["image_path"]).exists())
+        r.pop("image_path", None)
+        try:
+            r["timing"] = json.loads(r.get("timing") or "{}")
+        except ValueError:
+            r["timing"] = {}
+    return {"total": len(rows), "items": rows}
+
+
+@app.post("/api/reviews/{eid}/action")
+def review_action(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
+    """Supervisor review action: confirm (true incident), reject (false alarm -> model training), excuse (break/work)."""
+    action = body.get("action")
+    if action not in ("confirm", "reject", "excuse"):
+        raise HTTPException(400, "action must be 'confirm', 'reject', or 'excuse'")
+    reason = str(body.get("reason", "")).strip()[:200]
+    ev = _event_camera_ok(eid, p)
+    who = f"console:{p.session.username}"
+
+    status = "confirmed" if action == "confirm" else ("rejected" if action == "reject" else "excused")
+    _core.store.set_review(eid, status=status, reason=reason, by=who)
+
+    crops_labelled = 0
+    if action == "reject":
+        crops_labelled = _core.on_feedback(eid, "false_alarm", who)
+    elif action == "confirm":
+        crops_labelled = _core.on_feedback(eid, "correct", who)
+
+    hub.publish({"type": "review_update", "id": eid, "action": action, "status": status, "who": who})
+    return {"ok": True, "action": action, "status": status, "crops_labelled": crops_labelled}
+
+
+@app.get("/api/reviews/stats")
+def get_review_stats(p: Principal = Depends(viewer)):
+    """Summary statistics for supervisor reviews: pending count, confirmed, rejected, excused, and accuracy percentage."""
+    cams = cameras_for(p)
+    return _core.store.review_stats(cameras=cams)
+
+
+# ---------------------------------------------------------------- Common Incident Contract v1 (Phase 4)
+@app.get("/api/v1/incidents")
+def get_incidents_v1(modules: str | None = None, date_from: str | None = None, date_to: str | None = None,
+                     camera: str | None = None, review: str | None = None, offset: int = 0, limit: int = 50,
+                     p: Principal = Depends(reader)):
+    adapter = _get_incident_adapter()
+    if not adapter:
+        raise HTTPException(503, "incident service unavailable")
+    since, until = _range(date_from, date_to)
+    mods = [m.strip() for m in modules.split(",") if m.strip()] if modules else None
+    return adapter.search(modules=mods, since=since, until=until, camera=camera or None,
+                          cameras=cameras_for(p), review=review or None,
+                          offset=max(0, offset), limit=max(1, min(limit, 100)))
+
+
+@app.get("/api/v1/incidents/{incident_id}")
+def get_incident_v1(incident_id: str, p: Principal = Depends(reader)):
+    adapter = _get_incident_adapter()
+    if not adapter:
+        raise HTTPException(503, "incident service unavailable")
+    inc = adapter.get(incident_id, cameras=cameras_for(p))
+    if not inc:
+        raise HTTPException(404, "incident not found")
+    return inc.to_dict()
+
+
+# ---------------------------------------------------------------- Coverage & Health v1 (Phase 1)
+@app.get("/api/v1/coverage")
+def get_coverage_v1(p: Principal = Depends(reader)):
+    if _core is None:
+        raise HTTPException(503, "service starting")
+    cams = cameras_for(p)
+    out = []
+    now = time.monotonic()
+    for c in _core.cams:
+        if cams is not None and c.name not in cams:
+            continue
+        tracker = getattr(c, "coverage_tracker", None)
+        if tracker is not None:
+            out.append(tracker.snapshot(now))
+        else:
+            out.append({
+                "site_id": "default",
+                "camera_id": c.name,
+                "stream_epoch": getattr(c, "epoch", 0),
+                "state": c.state(now, 20.0),
+                "fps": round(c.fps_now(now), 1),
+                "is_monitored": c.state(now, 20.0) in ("healthy", "degraded")
+            })
+    return {"cameras": out}
+
+
+@app.get("/api/v1/coverage/{camera_id}/breakdown")
+def get_coverage_breakdown_v1(camera_id: str, module: str = "video", hours: float = 24.0,
+                              p: Principal = Depends(reader)):
+    cams = cameras_for(p)
+    if cams is not None and camera_id not in cams:
+        raise HTTPException(404, "camera not accessible")
+    cs = _get_coverage_store()
+    if cs is None:
+        raise HTTPException(503, "coverage store unavailable")
+    now = time.time()
+    since = now - min(hours, 24 * 90) * 3600
+    site_id = getattr(_core, "site_id", "default")
+    return cs.coverage_breakdown(site_id=site_id, camera_id=camera_id, module=module, since=since, until=now)
 
 
 # ---------------------------------------------------------------- EXPERIMENTAL possible sleeping posture (dashboard only)
@@ -806,6 +1010,70 @@ def zone_event_image(eid: int, p: Principal = Depends(viewer)):
     return FileResponse(ev["image_path"], media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
+@app.api_route("/api/zones/sessions/{eid}/video", methods=["GET", "HEAD"])
+def zone_session_video(
+    eid: int,
+    duration: float = Query(10.0, ge=3.0, le=60.0),
+    pre_roll: float = Query(2.0, ge=0.0, le=10.0),
+    p: Principal = Depends(viewer),
+):
+    """Returns a 10-second evidence video clip for a zone session/event."""
+    ev = _zones().zone_store.event(eid)
+    if not ev or not _camera_ok(p, ev["camera"]):
+        raise HTTPException(404, "Session not found or camera access denied")
+    from app.zones.video import extract_evidence_clip
+    start_ts = float(ev.get("first_inside_at") or ev.get("at"))
+    clip = extract_evidence_clip(
+        camera=ev["camera"],
+        start_ts=start_ts,
+        duration_s=duration,
+        pre_roll_s=pre_roll,
+        clip_id=str(eid),
+    )
+    if not clip or not clip.exists():
+        raise HTTPException(404, "Evidence video is not available for this session")
+    return FileResponse(
+        str(clip),
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": f'inline; filename="evidence_{ev["camera"]}_{eid}.mp4"',
+        },
+    )
+
+
+@app.api_route("/api/zones/video", methods=["GET", "HEAD"])
+def zone_video(
+    camera: str = Query(...),
+    ts: float = Query(...),
+    duration: float = Query(10.0, ge=3.0, le=60.0),
+    pre_roll: float = Query(2.0, ge=0.0, le=10.0),
+    p: Principal = Depends(viewer),
+):
+    """Returns a short evidence video clip around arbitrary camera timestamp."""
+    if not _camera_ok(p, camera):
+        raise HTTPException(403, "Camera access denied")
+    from app.zones.video import extract_evidence_clip
+    clip = extract_evidence_clip(
+        camera=camera,
+        start_ts=ts,
+        duration_s=duration,
+        pre_roll_s=pre_roll,
+    )
+    if not clip or not clip.exists():
+        raise HTTPException(404, "Evidence video is not available for this timestamp")
+    return FileResponse(
+        str(clip),
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": f'inline; filename="evidence_{camera}_{int(ts)}.mp4"',
+        },
+    )
+
+
 @app.post("/api/zones/events/{eid}/review")
 def zone_event_review(eid: int, body: dict = Body(...), p: Principal = Depends(writer)):
     c = _zones()
@@ -817,6 +1085,88 @@ def zone_event_review(eid: int, body: dict = Body(...), p: Principal = Depends(w
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
+
+
+@app.get("/api/zones/analytics")
+def zone_analytics(
+    from_ts: float | None = Query(None),
+    to_ts: float | None = Query(None),
+    camera: str | None = Query(None),
+    zone_id: str | None = Query(None),
+    zone_type: str | None = Query(None),
+    min_dwell_s: float = Query(2.0),
+    p: Principal = Depends(viewer),
+):
+    from app.zones.analytics import aggregate_zone_analytics
+    c = _zones()
+    a = cameras_for(p)
+    if camera:
+        if a is not None and camera not in a:
+            raise HTTPException(403, "Camera access denied")
+        cams = [camera]
+    else:
+        cams = a
+    return aggregate_zone_analytics(
+        zone_store=c.zone_store,
+        zone_set=c.zones.zs,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        cameras=cams,
+        zone_id=zone_id,
+        zone_type=zone_type,
+        min_dwell_s=min_dwell_s,
+        zone_engine=getattr(c, "zones", None),
+    )
+
+
+@app.get("/api/zones/analytics/export.csv")
+def zone_analytics_csv(
+    from_ts: float | None = Query(None),
+    to_ts: float | None = Query(None),
+    camera: str | None = Query(None),
+    zone_id: str | None = Query(None),
+    zone_type: str | None = Query(None),
+    min_dwell_s: float = Query(2.0),
+    p: Principal = Depends(viewer),
+):
+    from app.zones.analytics import aggregate_zone_analytics, export_zone_analytics_csv
+    c = _zones()
+    a = cameras_for(p)
+    if camera:
+        if a is not None and camera not in a:
+            raise HTTPException(403, "Camera access denied")
+        cams = [camera]
+    else:
+        cams = a
+    data = aggregate_zone_analytics(
+        zone_store=c.zone_store,
+        zone_set=c.zones.zs,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        cameras=cams,
+        zone_id=zone_id,
+        zone_type=zone_type,
+        min_dwell_s=min_dwell_s,
+        zone_engine=getattr(c, "zones", None),
+    )
+    csv_text = export_zone_analytics_csv(data)
+    filename = f"numenor_zones_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/reports/send-daily")
+def trigger_daily_report(
+    date: str | None = Query(None),
+    p: Principal = Depends(admin),
+):
+    """Manually trigger daily report generation and dispatch to Telegram."""
+    if _core is None:
+        raise HTTPException(503, "System core not ready")
+    return _core.send_daily_report(date_str=date)
 
 
 _SNAPS: dict = {}          # snapshot id -> (camera, path, src size, captured_at) - calibration wizard, bounded

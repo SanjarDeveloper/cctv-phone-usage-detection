@@ -1,0 +1,87 @@
+{
+ "label": "v2-agent4b",
+ "provider": "local",
+ "model": "qwen3.5-4b-q4_k_m",
+ "mode": "agent",
+ "app_commit": "98be607",
+ "seconds": 251.9,
+ "turns": 50,
+ "categories": {
+  "correct": 48,
+  "silent_scope": 0,
+  "wrong_intent": 2
+ },
+ "fallbacks": {
+  "no_fallback": 34,
+  "fallback": 16
+ },
+ "latency_by_kind": {
+  "greeting": {
+   "n": 2,
+   "median_ms": 24,
+   "max_ms": 29
+  },
+  "report": {
+   "n": 35,
+   "median_ms": 6088,
+   "max_ms": 36809
+  },
+  "thanks": {
+   "n": 1,
+   "median_ms": 15,
+   "max_ms": 15
+  },
+  "clarify": {
+   "n": 2,
+   "median_ms": 799,
+   "max_ms": 1588
+  },
+  "metric_help": {
+   "n": 1,
+   "median_ms": 1986,
+   "max_ms": 1986
+  },
+  "capabilities": {
+   "n": 3,
+   "median_ms": 10,
+   "max_ms": 13
+  },
+  "reset": {
+   "n": 1,
+   "median_ms": 17,
+   "max_ms": 17
+  },
+  "denied": {
+   "n": 1,
+   "median_ms": 1637,
+   "max_ms": 1637
+  },
+  "out_of_scope": {
+   "n": 4,
+   "median_ms": 8275,
+   "max_ms": 15868
+  }
+ },
+ "latency_by_lang": {
+  "uz": {
+   "n": 11,
+   "median_ms": 1940,
+   "max_ms": 15868
+  },
+  "ru": {
+   "n": 5,
+   "median_ms": 1693,
+   "max_ms": 14820
+  },
+  "en": {
+   "n": 11,
+   "median_ms": 7710,
+   "max_ms": 9910
+  },
+  "unspecified": {
+   "n": 23,
+   "median_ms": 1626,
+   "max_ms": 36809
+  }
+ }
+}

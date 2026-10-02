@@ -67,6 +67,11 @@ from app.spatial.service import parse_people_cameras  # noqa: E402
 from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
 from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
+from app.shifts.engine import ShiftEngine  # noqa: E402
+from app.coverage import (  # noqa: E402
+    CameraCoverageTracker, CoverageStore, REASON_HEALTHY, REASON_CONFIG_CHANGED,
+    REASON_RECONNECTING, REASON_SHUTDOWN
+)
 
 log = logging.getLogger("phonewatch")
 # compact JSON diagnostics (stats, stream epochs, watchdog) in data/logs/diag.jsonl: the docker log rotates within an
@@ -119,6 +124,11 @@ class Camera:
         self.reset_pending = False
         self.epoch_reasons: dict[str, int] = {}
         self.reconnect_warnings = 0
+        self.coverage_tracker = CameraCoverageTracker(
+            camera_id=self.name,
+            site_id=cfg.get("site_id", "default"),
+            stall_s=float(cfg.get("stall_s", 20.0))
+        )
 
     def fps_now(self, now: float | None = None) -> float:
         """Frames processed in the last FPS_WINDOW_S - 0.0 as soon as frames stop (no stale value survives)."""
@@ -157,7 +167,19 @@ class App:
         st = self.cfg["storage"]
         Path(st["events_dir"]).mkdir(parents=True, exist_ok=True)
         self.store = Store(st["db"])
+        self.started_mono = time.monotonic()
+        self.started = time.time()
+        self.site_id = self.cfg.get("site_id", "default")
+        self.coverage_store = CoverageStore(st["db"])
+        self.coverage_store.reconcile_restart(
+            site_id=self.site_id,
+            current_session=self.mgr.session,
+            restart_utc=self.started
+        )
+        for c in self.cams:
+            c.coverage_tracker.site_id = self.site_id
         al = self.cfg["alerting"]
+        self.shifts = ShiftEngine(storage_path=st.get("shifts_path", "data/shifts.json"))
         self.tg = Telegram(self.store, al["max_alerts_per_hour"], public_url=self.cfg.get("public_url", ""),
                            lang=al.get("language", "en"))
         self.tg.on_delivered = self._on_delivered
@@ -168,8 +190,6 @@ class App:
         self.tg.on_feedback = self.on_feedback
         self._snap_req: dict | None = None
         self.W, self.H = self.cfg["video"]["width"], self.cfg["video"]["height"]
-        self.started_mono = time.monotonic()
-        self.started = time.time()
         self.loop = None
         self.pipeline = None
         self.lat = {k: Lat() for k in ("probe_ms", "frame_age_ms", "result_age_ms", "decide_ms", "persist_ms",
@@ -443,6 +463,8 @@ class App:
             cam.first_frame_mono = mono
             log.info("%s: first frame", cam.name)
         cam.last_frame_mono, cam.last_frame_wall = mono, wall
+        if hasattr(cam, "coverage_tracker"):
+            cam.coverage_tracker.record_frame(frame_seq=fnum, now_mono=mono, now_utc=wall)
         frame_ts = fm.ntp_timestamp / 1e9 if fm.ntp_timestamp else None
         if frame_ts:
             self.lat["frame_age_ms"].add((wall - frame_ts) * 1000)
@@ -548,11 +570,15 @@ class App:
         server.hub.publish({"type": "tracks", "camera": cam.name, "fps": round(cam.fps, 1),
                             "people": cam.people, "phones": cam.phones, "t": wall, "frame_ts": frame_ts,
                             "frame": cam.frames, "epoch": cam.epoch, "tracks": view, "phone_boxes": phones_view[:40]})
+        if hasattr(cam, "coverage_tracker"):
+            cam.coverage_tracker.update_module("phone", "healthy", REASON_HEALTHY, now_mono=mono, now_utc=wall)
 
     def _new_epoch(self, cam: Camera, why: str):
         """The camera's stream restarted: experimental layers must not carry tracker-id state across it."""
         cam.epoch += 1
         cam.reset_pending = False
+        if hasattr(cam, "coverage_tracker"):
+            cam.coverage_tracker.stream_epoch = cam.epoch
         cam.epoch_reasons[why] = cam.epoch_reasons.get(why, 0) + 1
         log.info("%s: stream epoch %d (%s)", cam.name, cam.epoch, why)
         diag.info(json.dumps({"event": "stream_epoch", "camera": cam.name, "epoch": cam.epoch, "why": why}))
@@ -616,6 +642,8 @@ class App:
                 server.hub.publish({"type": "spatial", "camera": cam.name, "t": wall, "epoch": cam.epoch,
                                     "frame": int(fm.frame_num), "people": pv})
             self.lat.setdefault("spatial_ms", Lat()).add((time.perf_counter() - t0) * 1000)
+            if hasattr(cam, "coverage_tracker"):
+                cam.coverage_tracker.update_module("zones", "healthy", REASON_HEALTHY, now_mono=mono, now_utc=wall)
             return view
         except Exception:
             self.counts["zone_errors"] = self.counts.get("zone_errors", 0) + 1
@@ -648,6 +676,8 @@ class App:
                         roi = np.array(surf[max(0, y1):min(self.H, y2), max(0, x1):min(self.W, x2)], copy=True, order="C")
                         self.posture.give_crop(cam.name, tid, roi, judged[tid], frame.number, frame.mono,
                                                (time.perf_counter() - t0) * 1000)
+            if hasattr(cam, "coverage_tracker"):
+                cam.coverage_tracker.update_module("posture", "healthy", REASON_HEALTHY, now_mono=frame.mono, now_utc=time.time())
         except Exception:
             self.counts["posture_hook_errors"] = self.counts.get("posture_hook_errors", 0) + 1
 
@@ -694,6 +724,8 @@ class App:
                     small = np.array(surf[::12, ::12, 1], copy=True)          # green channel, 192 x 108
                     threading.Thread(target=self.reid.check_movement, args=(cam.name, small), daemon=True).start()
             # labels always travel with the frame; the WebSocket hub strips them for non-superadmins
+            if hasattr(cam, "coverage_tracker"):
+                cam.coverage_tracker.update_module("reid", "healthy", REASON_HEALTHY, now_mono=mono, now_utc=wall)
             return {tid: v for tid, v in labels.items() if v}
         except Exception:
             self.counts["reid_errors"] = self.counts.get("reid_errors", 0) + 1
@@ -891,12 +923,31 @@ class App:
                       "decided_wall": round(ep.alert_wall, 3), "snapshot_age_s":
                       round(t_dec - cam.snap[1], 2) if (authoritative and cam.snap) else None}
             timing.update(supported_s=round(ep.credit, 2), span_s=round(ep.span_s, 2))
+            # Factory Evolution: Shifts, Breaks, and Zone Check
+            in_break, break_name = self.shifts.is_in_break(ep.alert_wall)
+            in_break_zone = False
+            if self.zones and cam.name and ep.box:
+                x1, y1, x2, y2 = ep.box
+                foot = [(x1 + x2) / (2.0 * self.W), y2 / float(self.H)]
+                for z in getattr(self.zones.zs, "zones", []):
+                    if z.enabled and getattr(z, "zone_type", "hazard") == "break_area":
+                        if z.space == "image" and cam.name in (z.cameras or []):
+                            if z.contains(foot):
+                                in_break_zone = True
+                                break
+
+            excused = in_break or in_break_zone
+            excuse_reason = f"Break ({break_name})" if in_break else ("Break area" if in_break_zone else None)
+            use_status = "excused_break" if excused else "live"
+            review_status = "excused" if excused else "unreviewed"
+
             eid = self.store.open_event(cam.name, ep.key.tid, ep.first_pos_wall, str(path) if path else None,
                                         judge, episode=ep.id, verified=verified, timing=timing,
-                                        session=self.mgr.session)
+                                        session=self.mgr.session, use_status=use_status,
+                                        review_status=review_status, review_reason=excuse_reason)
             t_pers = time.time()
             self.lat["persist_ms"].add((t_pers - ep.alert_wall) * 1000)
-            send = authoritative and cam.alerts and self.cfg["alerting"].get("telegram_enabled", True)
+            send = authoritative and cam.alerts and self.cfg["alerting"].get("telegram_enabled", True) and not excused
             outcome = "not_sent"
             if send:
                 if not verified:
@@ -996,11 +1047,33 @@ class App:
                 if c.vlm:
                     cov.append((c.name, "verification", ver))
             self.analytics.collect([self.mgr, self.fpi], cov, [c.name for c in self.cams])
+            if hasattr(self, "coverage_store") and self.coverage_store is not None:
+                site_id = getattr(self, "site_id", "default")
+                config_ver = str(getattr(self.settings, "version", self.cfg.get("config_version", "1")))
+                now_m = time.monotonic()
+                now_w = time.time()
+                for c in self.cams:
+                    if hasattr(c, "coverage_tracker"):
+                        state, reason = c.coverage_tracker.update_video_state(now_mono=now_m)
+                        self.coverage_store.record_transition(
+                            site_id=site_id,
+                            camera_id=c.name,
+                            module="video",
+                            new_state=state,
+                            reason=reason,
+                            stream_epoch=c.coverage_tracker.stream_epoch,
+                            session_id=self.mgr.session,
+                            config_version=config_ver,
+                            now_utc=now_w
+                        )
+                self.coverage_store.heartbeat(site_id=site_id, session_id=self.mgr.session, now_utc=now_w)
         except Exception:
             log.exception("analytics collect failed")
         return True
 
     def _restart_source(self, c: Camera) -> bool:
+        if hasattr(c, "coverage_tracker"):
+            c.coverage_tracker.trigger_reconnect(now_mono=time.monotonic(), attempt=c.restarts + 1)
         src = self.pipeline.get_by_name(getattr(c, "src_name", f"src{c.idx}"))
         if src is None:
             return False
@@ -1164,6 +1237,61 @@ class App:
             log.exception("stats line failed")
         return True
 
+    def _check_daily_report(self):
+        try:
+            from zoneinfo import ZoneInfo
+            from datetime import datetime
+            now_dt = datetime.now(ZoneInfo("Asia/Tashkent"))
+            # Shift ends at 21:00 (Asia/Tashkent). Dispatch daily report at 21:00 (within 2-minute window)
+            today_str = now_dt.strftime("%Y-%m-%d")
+            if now_dt.hour == 21 and now_dt.minute <= 2:
+                if getattr(self, "_last_daily_report_date", None) != today_str:
+                    self._last_daily_report_date = today_str
+                    log.info("Triggering scheduled 21:00 daily shift report for %s...", today_str)
+                    self.send_daily_report(date_str=today_str)
+        except Exception:
+            log.exception("Daily report check failed")
+        return True
+
+    def send_daily_report(self, date_str=None, shift_name="Day Shift") -> dict:
+        try:
+            from app.zones.daily_report import (
+                build_daily_report_data,
+                generate_all_reports,
+                send_daily_report_to_telegram,
+            )
+            if not getattr(self, "zone_store", None) or not getattr(self, "zones", None):
+                return {"ok": False, "error": "Zone store not initialized"}
+            data = build_daily_report_data(
+                zone_store=self.zone_store,
+                zone_set=self.zones.zs,
+                date_str=date_str,
+                shift_name=shift_name,
+            )
+            # Generate PDF reports in 3 languages (UZ, RU, EN)
+            pdf_paths = {}
+            try:
+                pdf_paths = generate_all_reports(data, "data/reports")
+            except Exception as e:
+                log.exception("PDF generation failed: %s", e)
+
+            # Send via Telegram
+            token = self.tg.token
+            chat_ids = self.tg.chat_ids
+            public_url = getattr(self.tg, "public_url", "")
+            res = send_daily_report_to_telegram(
+                token=token,
+                chat_ids=chat_ids,
+                report_data=data,
+                public_url=public_url,
+                pdf_paths=pdf_paths,
+            )
+            log.info("Daily reports (3 languages) dispatched to Telegram: %s", res)
+            return {"ok": True, "report_data": data, "dispatch": res, "pdf_paths": pdf_paths}
+        except Exception as e:
+            log.exception("send_daily_report failed: %s", e)
+            return {"ok": False, "error": str(e)}
+
     def run(self):
         self.build()
         self.loop = GLib.MainLoop()
@@ -1175,6 +1303,7 @@ class App:
         GLib.timeout_add_seconds(3600, self._purge)
         GLib.timeout_add_seconds(5, self._watchdog)
         GLib.timeout_add_seconds(60, self._log_stats)
+        GLib.timeout_add_seconds(30, self._check_daily_report)
         GLib.timeout_add(250, self._tick)
         self._start_analytics()
         self._purge()
@@ -1187,6 +1316,15 @@ class App:
             self.loop.run()
         finally:
             self.pipeline.set_state(Gst.State.NULL)
+            if hasattr(self, "coverage_store") and self.coverage_store is not None:
+                try:
+                    self.coverage_store.close_all(
+                        site_id=getattr(self, "site_id", "default"),
+                        now_utc=time.time(),
+                        reason=REASON_SHUTDOWN
+                    )
+                except Exception:
+                    log.exception("coverage close_all failed on shutdown")
             log.info("shutdown complete")
         sys.exit(1)   # any loop exit is abnormal -> docker restarts us
 

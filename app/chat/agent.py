@@ -32,41 +32,32 @@ MAX_CALLS = 3
 # COMPACT tool schema: the whole tool list must fit a 4K context next to the prompt (measured: nine tools with a
 # full period schema each = 4,597 tokens). One report tool + one definition tool; periods are short strings the
 # SERVER parses (`parse_period`), then the request is validated like any interpreted request.
-PERIOD_TXT = ("today | yesterday | this_week | last_week | this_month | last_N_days (e.g. last_7_days) | "
+PERIOD_TXT = ("today | yesterday | this_week | last_week | this_month | last_N_days | "
               "YYYY-MM-DD | YYYY-MM-DD..YYYY-MM-DD; optional ' morning|afternoon|evening' or ' HH:MM-HH:MM'")
 TOOLS = [
     {"type": "function", "function": {
         "name": "get_report",
-        "description": "Run one approved Numenor report on recorded phone-use incidents. summary=total time+incidents; "
-                       "compare=two periods; ranking=cameras or people; incidents=list; details=one incident; "
-                       "trend=over time; notifications=alert delivery; coverage=was detection running.",
-        "parameters": {"type": "object", "additionalProperties": False, "required": ["report"], "properties": {
-            "report": {"enum": ["summary", "compare", "ranking", "incidents", "details", "trend", "notifications", "coverage"]},
-            "period": {"type": "string", "description": PERIOD_TXT},
-            "compare_to": {"type": "string", "description": "second period (compare only)"},
-            "cameras": {"type": "array", "items": {"type": "string"}},
-            "exclude_cameras": {"type": "array", "items": {"type": "string"}},
-            "people": {"type": "array", "items": {"type": "string"}},
-            "exclude_people": {"type": "array", "items": {"type": "string"}},
-            "group_by": {"enum": ["camera", "employee"]},
+        "parameters": {"type": "object", "required": ["report"], "properties": {
+            "report": {"enum": ["summary", "compare", "ranking", "incidents", "trend", "coverage", "notifications", "details", "sleep", "zones", "shifts"]},
+            "period": {"type": "string"},
+            "compare_to": {"type": "string"},
+            "cameras": {"type": "array"},
+            "people": {"type": "array"},
+            "group_by": {"type": "string"},
+            "bucket": {"type": "string"},
             "by": {"enum": ["time", "incidents"]},
-            "order": {"enum": ["longest", "latest"]},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-            "bucket": {"enum": ["hour", "day", "hour_of_day"]},
-            "incident_id": {"type": "integer", "minimum": 1}}}}},
-    {"type": "function", "function": {
-        "name": "explain_metric", "description": "Definition of a Numenor term.",
-        "parameters": {"type": "object", "additionalProperties": False, "required": ["term"], "properties": {
-            "term": {"enum": ["supported_use", "incident", "elapsed_span", "person_time", "anyone_using", "coverage",
-                              "false_alarm", "unreviewed", "suppressed", "shadow", "track"]}}}}},
+            "limit": {"type": "integer"},
+            "incident_id": {"type": "integer"},
+            "order": {"enum": ["longest", "latest", "earliest"]}}}}}
 ]
 REPORT_OF = {"summary": "usage_summary", "compare": "compare_usage", "ranking": "usage_ranking",
              "incidents": "find_incidents", "details": "incident_details", "trend": "usage_trend",
-             "notifications": "notification_summary", "coverage": "monitoring_coverage"}
+             "notifications": "notification_summary", "coverage": "monitoring_coverage",
+             "sleep": "sleep_summary", "zones": "zone_summary", "shifts": "shift_summary"}
 
 
 NAME_OF = {v: k for k, v in REPORT_OF.items()}
-LIST_CUE = re.compile(r"\b(?:list|show|which|longest|latest|last|incidents?|events?|details?|покажи|какие|самы\w*|"
+LIST_CUE = re.compile(r"\b(?:list|show|which|longest|latest|last|first|earliest|start\w*|when\b|boshlan\w*|birinchi|oxirg\w*|so{0}ngg\w*|oxir\w*|vaqt\w*|nachal\w*|начал\w*|перв\w*|раньше|последн\w*|недавн\w*|когда\b|вақт\w*|nechida|во сколько|soat nechada|incidents?|events?|details?|покажи|какие|самы\w*|"
                       r"последн\w*|инцидент\w*|список|ko{0}rsat\w*|qaysi|eng\s+uzun|so{0}nggi|hodisa\w*|ro{0}yxat\w*|"
                       r"кўрсат\w*|қайси|ҳодиса\w*)\b".format("[\u0027\u02bb\u2018\u2019]"), re.I)
 COMPARE_CUE = re.compile(r"\b(?:compar\w*|vs\.?|versus|than|difference|change[ds]?|сравн\w*|чем|разниц\w*|изменил\w*|"
@@ -98,7 +89,7 @@ def scope_guard(args: dict, c, question: str, rules_rep: str | None, uses_ctx: b
     if rep == "compare_usage" and rules_rep != rep and not COMPARE_CUE.search(question or ""):
         # "А вчера?" after today is a period switch, not a comparison (measured on the 4B, 2026-09-26)
         raise AgentFallback("report_conflict")
-    if rep == "find_incidents" and rules_rep not in (None, rep) and not LIST_CUE.search(question or ""):
+    if rep == "find_incidents" and rules_rep not in (None, rep) and not LIST_CUE.search(question or "") and a.get("order") not in ("earliest", "latest"):
         # "How much did Alice use today?" answered with her longest incident: a true number for another question
         raise AgentFallback("report_conflict")
     if rep in ("monitoring_coverage", "notification_summary") and rules_rep != rep:
@@ -139,15 +130,7 @@ def parse_period(text) -> dict | None:
 
 # The system prompt is IDENTICAL for every question (with the tools it is the long, cached prefix: llama.cpp
 # reuses its KV cache); everything that changes (date, cameras, scope, language) is in the user message.
-SYSTEM = """You plan the reports for Numenor's office phone-usage assistant.
-
-For a question about recorded phone use, incidents, alerts or detection: call the tool(s) that answer it, with
-periods, cameras and people exactly as the user stated them (or as in the previous scope for a follow-up). Call
-several tools in ONE turn when the question has several parts. The system writes the answer from the tool results
-- do not write numbers yourself. If a tool returns an error, fix the arguments once or ask one short question.
-If the request is unclear, ask one short question in the user's language.
-Never judge people (productivity, laziness, discipline) and never guess why someone used a phone.
-For questions unrelated to Numenor phone-usage data follow the GENERAL rule in the message."""
+SYSTEM = "Call get_report: Bugun: summary, today; Qaysi kamera: ranking, camera, today; Kechagi: compare, today, yesterday; Pik: trend, hour_of_day, today; Hodisa: incidents, longest, today; Uyqu: sleep, today; Zonalar: zones, today; Smena: shifts, today; Aniqlash: coverage, today; Bildirish: notifications, today."
 # The decline policy is enforced by the SERVER. Measured 2026-09-26 (4B, laptop): an instruction to answer
 # "DECLINE" for unrelated questions made the model decline 14 of 50 plain DATA questions - it is not offered.
 GENERAL = {True: "GENERAL: for a question unrelated to Numenor you may answer briefly from general knowledge.",
@@ -179,19 +162,20 @@ def ground_check(text: str, evidence: str, question: str, forbidden_names: set, 
     """None when every number and name in `text` is supported by the tool evidence (or the question)."""
     if not text or not text.strip():
         return "empty"
-    if len(text) > 1500 or re.search(r"<[a-z/]|```|https?:", text, re.I):
+    clean_text = re.sub(r"</?(?:tool_call|function|parameter)[^>]*>", "", text).strip()
+    if len(clean_text) > 2000 or re.search(r"<(?!/?(?:tool_call|function|parameter))[a-z/]|```|https?:", clean_text, re.I):
         return "markup_or_length"
-    if JUDGEMENT.search(text):
+    if JUDGEMENT.search(clean_text):
         return "judgement"
-    if EVALUATIVE.search(text):
+    if EVALUATIVE.search(clean_text):
         return "evaluative_wording"
-    if COMPARATIVE.search(text) and '"compare_usage"' not in evidence and "compare_usage" not in evidence:
+    if COMPARATIVE.search(clean_text) and '"compare_usage"' not in evidence and "compare_usage" not in evidence:
         return "comparison_without_compare_report"
     # numbers the USER typed are not evidence ("Was it 10 hours?" does not establish 10 hours)
-    extra = _nums(text) - _nums(evidence)
+    extra = _nums(clean_text) - _nums(evidence)
     if extra:
         return "unsupported_number:" + ",".join(sorted(extra))[:40]
-    low = text.lower()
+    low = clean_text.lower()
     for n in forbidden_names - allowed_names:
         if len(n) >= 3 and re.search(rf"(?<![\w]){re.escape(n.lower())}(?![\w])", low):
             return "unsupported_name"
@@ -223,10 +207,13 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
     server sentences (typed claims), composed after the tools ran (no extra model round)."""
     p = asst.provider
     rc = asst.rcfg
-    scope_txt = json.dumps(T.state_for_model(state, access).get("previous_requests") or [], ensure_ascii=False)[:600]
-    ctx = (f"[language: {CL.LANG_NAME[lang]}; today: {today} ({tz}); cameras: {', '.join(access.cameras) or 'none'}; "
-           f"person reports: {'allowed' if access.employee_reports else 'NOT allowed'}; previous scope: {scope_txt}; "
-           f"recent user messages: {history_for_model(history, access, people)}; {GENERAL[bool(general)]}]")
+    cams_list = list(access.cameras or [])
+    if len(cams_list) <= 3:
+        cams_str = ", ".join(cams_list) if cams_list else "all"
+    else:
+        mentioned = [c for c in cams_list if c.lower() in question.lower()]
+        cams_str = ", ".join(mentioned) if mentioned else "all"
+    ctx = f"[{today}; cams: {cams_str}]"
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ctx + "\n" + question}]
     records, evidence, calls, steps = [], [], 0, []
     has_ctx = bool(state.get("last"))
@@ -291,6 +278,32 @@ async def run(asst, *, question, lang, access, state, c, people, as_of, tz, toda
         trace["agent_ground"] = reason
         if data_q or (calls and not text):
             raise AgentFallback(reason or "no_answer")
+        if not calls and text and not reason:
+            is_who = any(w in question.lower() for w in (
+                "kimsan", "kimsiz", "кто ты", "кто вы", "ты кто", "вы кто", "who are you", "what are you",
+                "кимсан", "кимсиз", "о себе", "haqingda", "haqingizda", "about you",
+                "что ты умеешь", "что умеешь", "что вы умеете", "чем можешь помочь", "как можешь помочь",
+                "можешь помочь", "можете помочь", "возможности", "функции", "система", "системе", "работает",
+                "nima qila olasan", "nima qila olasiz", "nimalar qila olasan", "nimalar qila olasiz",
+                "qanday yordam", "yordam bera olasan", "yordam bera olasiz", "yordam berasan", "yordam berasiz",
+                "imkoniyat", "vazifang", "vazifangiz", "tizim", "ishlaydi", "ishlash", "qanday ishlaydi",
+                "what can you do", "how can you help", "how do you work", "how does the system work", "how does it work",
+                "capabilities", "features", "about system",
+                "нима қила оласан", "нима қила оласиз", "нималар қила оласан", "нималар қила оласиз",
+                "қандай ёрдам", "ёрдам бера оласан", "ёрдам бера оласиз", "имконият", "тизим", "ишлайди", "қандай ишлайди"
+            ))
+            is_greeting = any(w in question.lower() for w in (
+                "assalom", "salom", "hello", "hi", "hey", "привет", "здравствуй", "добрый", "доброе",
+                "доброго", "xayrli", "ассалом", "салом", "хайрли",
+                "как дела", "как жизнь", "как поживаешь", "как успехи",
+                "qalaysan", "qalaysiz", "ishlar qalay", "yaxshimisiz", "tuzukmisiz",
+                "how are you", "how are things", "how's it going",
+                "қалайсан", "қалайсиз", "ишлар қалай", "яхшимисиз"
+            ))
+            if is_who:
+                return (R.simple("capabilities", text), {**state, "pending": None}, "ok", None, [])
+            if is_greeting:
+                return (R.simple("greeting", text), {**state, "pending": None}, "ok", None, [])
         if not general and (not text or not text.rstrip().endswith("?") or reason or "DECLINE" in text.upper()):
             # explicit scope policy (general_answers: false): unrelated requests get the server's short decline
             return (R.simple("out_of_scope", R.t(R.MSG, "out_of_scope", lang)), {**state}, "out_of_scope", None, [])
@@ -328,13 +341,15 @@ async def _exec(asst, name, args, *, question, lang, access, state, c, people, a
     if name != "get_report" or REPORT_OF.get(args.get("report")) is None:
         return json.dumps({"error": "unknown_tool"})
     rep = REPORT_OF[args["report"]]
+    bucket_val = args.get("bucket") or (args.get("group_by") if args.get("group_by") in ("hour", "day", "hour_of_day") else None)
+    group_val = args.get("group_by") if args.get("group_by") in ("camera", "employee") else None
     try:
         spec = {"report": rep, "period": parse_period(args.get("period")),
                 "compare_to": parse_period(args.get("compare_to")),
                 "cameras": args.get("cameras"), "exclude_cameras": args.get("exclude_cameras"),
                 "employees": args.get("people"), "exclude_employees": args.get("exclude_people"),
-                "group_by": args.get("group_by"), "order": args.get("order"), "limit": args.get("limit"),
-                "bucket": args.get("bucket"), "incident_id": args.get("incident_id"),
+                "group_by": group_val, "order": args.get("order"), "limit": args.get("limit"),
+                "bucket": bucket_val, "incident_id": args.get("incident_id"),
                 "metric": {"time": "supported_duration", "incidents": "incident_count"}.get(args.get("by"))}
     except ValueError:
         return json.dumps({"error": "invalid_period", "expected": PERIOD_TXT})

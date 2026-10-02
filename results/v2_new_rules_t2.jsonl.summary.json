@@ -1,0 +1,85 @@
+{
+ "label": "v2-rules-t2",
+ "provider": "rules",
+ "model": "",
+ "mode": null,
+ "app_commit": "325e566+dirty",
+ "seconds": 2.1,
+ "turns": 50,
+ "categories": {
+  "correct": 50,
+  "silent_scope": 0
+ },
+ "fallbacks": {
+  "no_fallback": 50
+ },
+ "latency_by_kind": {
+  "greeting": {
+   "n": 2,
+   "median_ms": 19,
+   "max_ms": 28
+  },
+  "report": {
+   "n": 35,
+   "median_ms": 14,
+   "max_ms": 76
+  },
+  "thanks": {
+   "n": 1,
+   "median_ms": 12,
+   "max_ms": 12
+  },
+  "clarify": {
+   "n": 2,
+   "median_ms": 10,
+   "max_ms": 10
+  },
+  "metric_help": {
+   "n": 1,
+   "median_ms": 12,
+   "max_ms": 12
+  },
+  "capabilities": {
+   "n": 3,
+   "median_ms": 11,
+   "max_ms": 12
+  },
+  "reset": {
+   "n": 1,
+   "median_ms": 12,
+   "max_ms": 12
+  },
+  "denied": {
+   "n": 1,
+   "median_ms": 9,
+   "max_ms": 9
+  },
+  "out_of_scope": {
+   "n": 4,
+   "median_ms": 10,
+   "max_ms": 11
+  }
+ },
+ "latency_by_lang": {
+  "uz": {
+   "n": 11,
+   "median_ms": 16,
+   "max_ms": 76
+  },
+  "ru": {
+   "n": 5,
+   "median_ms": 12,
+   "max_ms": 16
+  },
+  "en": {
+   "n": 11,
+   "median_ms": 13,
+   "max_ms": 16
+  },
+  "unspecified": {
+   "n": 23,
+   "median_ms": 13,
+   "max_ms": 23
+  }
+ }
+}

@@ -126,6 +126,7 @@ export function ago(t) {
 export const REVIEW = {
   correct: ['ok', 'check-circle', 'Confirmed'],
   false_alarm: ['', 'x-circle', 'False alarm'],
+  excused: ['warn', 'shield-check', 'Excused'],
   null: ['', 'clock', 'Not reviewed'],
 };
 export const DELIVERY = {

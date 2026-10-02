@@ -5,6 +5,12 @@ import {$, $$, api, esc, icon, toast, confirmDialog, live} from './core.js';
 import {MAX_POINTS, MIN_AREA, area, centroid, clamp01, freehandToPolygon, pointInPolygon, rectPoly, validatePoly} from './zone_geom.js';
 
 const RULES = [['standing', 'Standing people (feet and knees seen)'], ['anyone', 'Anyone inside, also seated']];
+const ZONE_TYPES = [
+  ['hazard', 'Danger / Hazard (Xavfli zona)'],
+  ['workstation', 'Workstation (Ish o\'rni)'],
+  ['break_area', 'Break Area (Dam olish / Oshxona)'],
+  ['restricted_area', 'Restricted Area (Taqiqlangan)']
+];
 const clone = v => JSON.parse(JSON.stringify(v));
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const fmtT = t => new Date(t * 1000).toLocaleTimeString('en-GB', {timeZone: 'Asia/Tashkent'});
@@ -76,7 +82,9 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave}) {
     let h = '';
     for (const z of mine()) {
       const bad = validatePoly(z.polygon), on = z.enabled, s = z.id === sel;
-      const col = bad ? '#ffb020' : !on ? '#9aa4b2' : '#ff4d4f';
+      const typeCols = {hazard: '#ff4d4f', break_area: '#52c41a', workstation: '#1890ff', restricted_area: '#eb2f96'};
+      const baseCol = typeCols[z.zone_type] || '#ff4d4f';
+      const col = bad ? '#ffb020' : !on ? '#9aa4b2' : baseCol;
       h += `<polygon data-z="${esc(z.id)}" points="${z.polygon.map(p => px(p, W, H)).join(' ')}" fill="${col}" fill-opacity="${s ? .3 : .18}"
         stroke="${col}" stroke-width="${s ? 4 : 2.5}" vector-effect="non-scaling-stroke" ${bad ? 'stroke-dasharray="10 6"' : ''} style="cursor:${canEdit && tool === 'select' ? 'move' : 'default'}"/>`;
       const [cx, cy] = centroid(z.polygon);
@@ -130,6 +138,7 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave}) {
           <div class="faint" style="font-size:12px">${z.polygon.length} points · ${(area(z.polygon) * 100).toFixed(1)}% of the picture · v${z.version || 'new'}</div>
           ${bad ? `<div class="zed-err">${icon('warn', 'sm')} ${esc(bad)}</div>` : ''}
           <div class="zed-grid">
+            <label>Zone Type <select class="input sm" data-zf="${esc(z.id)}|zone_type" ${canEdit ? '' : 'disabled'}>${ZONE_TYPES.map(([v, l]) => `<option value="${v}" ${(z.zone_type || 'hazard') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
             ${f(z, 'confirm_s', 'Alert after inside for (s)', 0.1, 0, 30)}${f(z, 'exit_s', 'Counts as left after (s)', 0.1, 0.2, 30)}
             <label>Who counts <select class="input sm" data-zf="${esc(z.id)}|rule" ${canEdit ? '' : 'disabled'}>${RULES.map(([v, l]) => `<option value="${v}" ${z.rule === v || (!z.rule && v === 'standing') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
             <label>Notify <select class="input sm" data-zf="${esc(z.id)}|notify" ${canEdit ? '' : 'disabled'}>
@@ -145,7 +154,7 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave}) {
     $$('[data-zf]', side).forEach(i => i.addEventListener('change', () => {
       const [id, k] = i.dataset.zf.split('|'), z = byId(id); if (!z) return;
       pushUndo();
-      z[k] = i.type === 'checkbox' ? i.checked : ['name', 'notify', 'rule'].includes(k) ? i.value : Number(i.value);
+      z[k] = i.type === 'checkbox' ? i.checked : ['name', 'notify', 'rule', 'zone_type'].includes(k) ? i.value : Number(i.value);
       markDirty(); paintShapes(); paintSide();
     }));
     $$('[data-zdel]', side).forEach(b => b.addEventListener('click', e => { e.stopPropagation(); removeZone(b.dataset.zdel); }));
@@ -162,8 +171,8 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave}) {
     pushUndo();
     const n = work.filter(z => z.space === 'image' && (z.cameras || [])[0] === cam).length + 1;
     const id = 'z' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    work.push({id, name: `Danger zone ${n} (${cam})`, polygon: poly.map(p => [Math.round(p[0] * 1e4) / 1e4, Math.round(p[1] * 1e4) / 1e4]), enabled: true, cameras: [cam], space: 'image',
-               rule: 'standing', confirm_s: 2, exit_s: 1.5, max_gap_s: 0.6, min_obs: 3, margin_m: 0.15, max_sigma_m: 0.4, notify: 'dashboard', allow_outside_room: false, version: 0});
+    work.push({id, name: `Zone ${n} (${cam})`, polygon: poly.map(p => [Math.round(p[0] * 1e4) / 1e4, Math.round(p[1] * 1e4) / 1e4]), enabled: true, cameras: [cam], space: 'image',
+               rule: 'standing', zone_type: 'hazard', confirm_s: 2, exit_s: 1.5, max_gap_s: 0.6, min_obs: 3, margin_m: 0.15, max_sigma_m: 0.4, notify: 'dashboard', allow_outside_room: false, version: 0});
     sel = id; tool = 'select'; draft = null; markDirty(); paintShapes(); paintSide();
   }
   function removeZone(id) { pushUndo(); work = work.filter(z => z.id !== id); if (sel === id) sel = null; markDirty(); paintShapes(); paintSide(); }

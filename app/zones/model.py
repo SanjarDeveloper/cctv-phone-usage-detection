@@ -16,6 +16,7 @@ from app.reid.geometry import point_in_polygon
 
 NOTIFY = ("dashboard", "telegram")
 RULES = ("standing", "anyone")          # camera-image zones: standing people only (feet + knees seen) | anyone whose foot point is inside
+ZONE_TYPES = ("hazard", "workstation", "break_area", "restricted_area")
 LIMITS = {"confirm_s": (0.0, 30.0), "exit_s": (0.2, 30.0), "max_gap_s": (0.1, 2.0), "min_obs": (1, 50),
           "margin_m": (0.0, 2.0), "max_sigma_m": (0.05, 3.0)}
 
@@ -37,6 +38,7 @@ class Zone:
     allow_outside_room: bool = False
     space: str = "world"                   # world | image (one camera's picture; needs no calibration)
     rule: str = "standing"                 # image zones only: standing (default, fewest false alarms) | anyone (also seated / feet hidden)
+    zone_type: str = "hazard"              # hazard | workstation | break_area | restricted_area
     version: int = 1
     updated_at: float = 0.0
     updated_by: str = ""
@@ -93,7 +95,7 @@ def migrate(d: dict) -> dict:
     d = dict(d or {})
     return {"room": {"width_m": d.get("width_m", 12.0), "depth_m": d.get("depth_m", 8.0), "height_m": d.get("height_m", 3.0),
                      "measured": False},
-            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras", "space", "rule") if k in z} for z in d.get("zones") or []],
+            "zones": [{k: z[k] for k in ("id", "name", "polygon", "enabled", "cameras", "space", "rule", "zone_type") if k in z} for z in d.get("zones") or []],
             "version": d.get("version", 0)}
 
 
@@ -151,9 +153,11 @@ def validate(d: dict, cameras: list, prev: ZoneSet | None = None, who: str = "")
             raise ValueError(f"{z.name}: notify must be one of {NOTIFY}")
         if z.rule not in RULES:
             raise ValueError(f"{z.name}: rule must be one of {RULES}")
+        if z.zone_type not in ZONE_TYPES:
+            raise ValueError(f"{z.name}: zone_type must be one of {ZONE_TYPES}")
         old = prev_by.get(z.id)
         rule = lambda x: (x.polygon, x.enabled, x.cameras, x.confirm_s, x.exit_s, x.max_gap_s, x.min_obs,  # noqa: E731
-                          x.margin_m, x.max_sigma_m, x.notify, x.space, x.rule)
+                          x.margin_m, x.max_sigma_m, x.notify, x.space, x.rule, getattr(x, "zone_type", "hazard"))
         if old is None:
             z.version, z.updated_at, z.updated_by = 1, time.time(), who[:80]
         elif rule(old) != rule(z) or old.name != z.name:

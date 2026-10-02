@@ -176,7 +176,7 @@ MSG = {
     "out_of_scope": {
         "en": "I can help with Numenor phone-usage incidents, reports, and monitoring status. I can’t answer unrelated questions.",
         "ru": "Я могу помочь с инцидентами использования телефона, отчётами и состоянием мониторинга Numenor. На посторонние вопросы я не отвечаю.",
-        "uz": "Men Numenor'dagi telefon foydalanish hodisalari, hisobotlar va kuzatuv holati bo'yicha yordam bera olaman. Boshqa mavzudagi savollarga javob bermayman."},
+        "uz": "Men faqat Numenor tizimidagi ofis telefon kuzatuvi, hodisalar va monitoring statistikasi bo'yicha yordam bera olaman. Iltimos, ofisdagi telefon foydalanishiga oid savol bering."},
     "judgement": {
         "en": "I can report recorded phone-use incidents, but I can’t judge anyone’s motivation, productivity, conduct or discipline.",
         "ru": "Я могу сообщать о зафиксированных инцидентах использования телефона, но не оцениваю мотивацию, продуктивность, поведение или дисциплину сотрудников.",
@@ -615,7 +615,8 @@ def render(r: dict, lang: str, rule: dict) -> dict:
     lang = lang if lang in LANGS else "en"
     fn = {"usage_summary": _summary, "compare_usage": _compare, "usage_ranking": _ranking,
           "find_incidents": _incidents, "usage_trend": _trend, "notification_summary": _notifications,
-          "monitoring_coverage": _coverage, "incident_details": _details}[r["report"]]
+          "monitoring_coverage": _coverage, "incident_details": _details,
+          "sleep_summary": _sleep_summary, "zone_summary": _zone_summary, "shift_summary": _shift_summary}[r["report"]]
     out = {"kind": "report", "report": r["report"], "blocks": [], "notes": []}
     fn(r, lang, out)
     tz = r.get("timezone", "")
@@ -729,13 +730,13 @@ def _ranking(r, lang, out):
                                    "ru": f"У камер {names} одинаковый результат: {val}.",
                                    "uz": f"{names} kameralarida natija bir xil: {val}."}[lang]
             elif by_count:
-                out["headline"] = {"en": f"{top['label']} recorded the most incidents: {val}.",
-                                   "ru": f"Больше всего инцидентов зафиксировала камера {top['label']}: {val}.",
-                                   "uz": f"Eng ko'p hodisani {top['label']} kamerasi qayd etdi: {val}."}[lang]
+                out["headline"] = {"en": f"The camera with the most incidents was {top['label']} ({val} incidents).",
+                                   "ru": f"В офисе больше всего инцидентов зафиксировано на камере {top['label']} ({val}).",
+                                   "uz": f"Ofisda eng ko'p hodisa qayd etilgan kamera — {top['label']} ({val} ta hodisa)."}[lang]
             else:
                 out["headline"] = {"en": f"{top['label']} recorded the most supported phone use: {val}.",
-                                   "ru": f"Больше всего подтверждённого использования телефона зафиксировала камера {top['label']}: {val}.",
-                                   "uz": f"Eng ko'p tasdiqlangan telefon foydalanishini {top['label']} kamerasi qayd etdi: {val}."}[lang]
+                                   "ru": f"Больше всего телефон использовался на камере {top['label']} ({val}).",
+                                   "uz": f"Eng ko'p telefon ishlatilgan kamera — {top['label']} ({val})."}[lang]
         out["blocks"].append({"type": "bars", "items": [
             {"label": x["label"], "value": x["incidents"] if by_count else x["supported_s"],
              "display": str(x["incidents"]) if by_count else fmt_dur(x["supported_s"], lang)} for x in rows]})
@@ -777,21 +778,52 @@ def _incidents(r, lang, out):
     if not rows:
         out["headline"] = {"en": "No incidents match.", "ru": "Подходящих инцидентов нет.", "uz": "Mos hodisalar yo'q."}[lang]
         return
+    tz = r.get("timezone", "")
+    top = rows[0]
+    t_str = fmt_hm(top["started_at"], tz)
+    dur = fmt_dur(top["supported_s"], lang)
+    cam = top["camera"]
+    k = top["key"]
+    
     if rv == "false_alarm":
         out["headline"] = {"en": f"{n_inc(n, 'en')[0].upper()}{n_inc(n, 'en')[1:]} marked as false alarm{'s' if n != 1 else ''}.",
                            "ru": f"Отмечено как ложная тревога: {n_inc(n, 'ru')}.",
                            "uz": f"Yolg'on signal deb belgilangan: {n} ta hodisa."}[lang]
+    elif r.get("order") == "earliest":
+        if len(rows) == 1:
+            out["headline"] = {
+                "en": f"Today in the office (camera {cam}), the first phone use started at {t_str} and lasted {dur} (incident #{k}).",
+                "ru": f"Сегодня в офисе (камера {cam}) первое использование телефона началось в {t_str} и длилось {dur} (инцидент №{k}).",
+                "uz": f"Bugun ofisda ({cam} kamerasida) birinchi telefon ishlatilishi soat {t_str} da boshlandi va {dur} davom etdi (#{k}-hodisa)."
+            }[lang]
+        else:
+            out["headline"] = {
+                "en": f"Today in the office, the first phone use started at {t_str} on {cam} (#{k}) and lasted {dur}. Earliest incidents are shown below:",
+                "ru": f"Сегодня в офисе первое использование телефона началось в {t_str} на камере {cam} (№{k}) и длилось {dur}. Ниже список первых инцидентов:",
+                "uz": f"Bugun ofisda birinchi telefon ishlatilishi soat {t_str} da ({cam} kamerasida) boshlandi va {dur} davom etdi (#{k}-hodisa). Dastlabki hodisalar quyidagi jadvalda:"
+            }[lang]
     elif r.get("order") == "latest":
-        out["headline"] = {"en": "Most recent incidents.", "ru": "Последние инциденты.", "uz": "Eng so'nggi hodisalar."}[lang]
-    else:
-        top = rows[0]
-        out["headline"] = {"en": f"Longest incident: #{top['key']} on {top['camera']}, {fmt_dur(top['supported_s'], lang)} of supported use.",
-                           "ru": f"Самый длинный инцидент: №{top['key']} ({top['camera']}), подтверждённое использование — {fmt_dur(top['supported_s'], lang)}.",
-                           "uz": f"Eng uzun hodisa: {top['key']}-hodisa ({top['camera']}), tasdiqlangan foydalanish — {fmt_dur(top['supported_s'], lang)}."}[lang]
+        if len(rows) == 1:
+            out["headline"] = {
+                "en": f"In the office (camera {cam}), the last phone use was recorded at {t_str} and lasted {dur} (incident #{k}).",
+                "ru": f"В офисе (камера {cam}) последнее использование телефона зафиксировано в {t_str} и длилось {dur} (инцидент №{k}).",
+                "uz": f"Ofisda ({cam} kamerasida) oxirgi telefon ishlatilishi soat {t_str} da qayd etildi va {dur} davom etdi (#{k}-hodisa)."
+            }[lang]
+        else:
+            out["headline"] = {
+                "en": f"In the office, the last phone use was recorded at {t_str} on {cam} (#{k}) and lasted {dur}. The most recent incidents are shown below:",
+                "ru": f"В офисе последнее использование телефона зафиксировано в {t_str} на камере {cam} (№{k}) и длилось {dur}. Ниже последние инциденты:",
+                "uz": f"Ofisda oxirgi telefon ishlatilishi soat {t_str} da ({cam} kamerasida, #{k}) qayd etildi va {dur} davom etdi. Quyida so'nggi hodisalar:"
+            }[lang]
+    else:  # longest
+        out["headline"] = {
+            "en": f"Longest incident: #{k} on {cam}, {dur}.",
+            "ru": f"Самый длинный инцидент: №{k} на камере {cam}, {dur}.",
+            "uz": f"Eng uzun hodisa: #{k}, {cam} kamerasida, {dur}."
+        }[lang]
     out["blocks"].append(_incident_table(r, lang, rows))
     if n > len(rows):
         out["notes"].append(W[lang]["shown"].format(k=len(rows), n=n))
-
 
 def _trend(r, lang, out):
     w, res = W[lang], r["result"]
@@ -889,6 +921,66 @@ def _details(r, lang, out):
     out["chips"] = [W[lang]["tz"].format(tz=tz), w["cams"].format(c=e["camera"])]
 
 
+def _sleep_summary(r, lang, out):
+    w, res = W[lang], r["result"]
+    n, d = res["incidents"], fmt_dur(res["supported_s"], lang)
+    if n == 0:
+        out["headline"] = {"en": "No sleeping posture events were recorded in this period.",
+                           "ru": "Поз сна или неподвижности за этот период не зафиксировано.",
+                           "uz": "Bu davrda uyqu yoki harakatsizlik holatlari qayd etilmadi."}[lang]
+    else:
+        out["headline"] = {"en": f"Recorded sleeping/posture events: {n} (total duration {d}).",
+                           "ru": f"Зафиксировано поз сна/неподвижности: {n} (общее время {d}).",
+                           "uz": f"Qayd etilgan uyqu/postura holatlari: {n} ta (jami {d})."}[lang]
+    lbl_ev = {"en": "Sleep events", "ru": "События сна", "uz": "Uyqu holatlari"}[lang]
+    lbl_dur = {"en": "Total duration", "ru": "Общая длительность", "uz": "Jami davomiylik"}[lang]
+    out["blocks"].append(_metrics([(lbl_ev, str(n)), (lbl_dur, d)]))
+    if res.get("by_camera"):
+        rows = [[cam, str(cnt)] for cam, cnt in sorted(res["by_camera"].items(), key=lambda x: -x[1])]
+        col_cam = "Kamera" if lang == "uz" else ("Камера" if lang == "ru" else "Camera")
+        col_cnt = "Hodisalar" if lang == "uz" else ("События" if lang == "ru" else "Events")
+        out["blocks"].append({"type": "table", "columns": [col_cam, col_cnt], "rows": rows, "row_links": [None] * len(rows)})
+
+
+def _zone_summary(r, lang, out):
+    w, res = W[lang], r["result"]
+    v, d = res["visits"], fmt_dur(res["dwell_s"], lang)
+    if v == 0:
+        out["headline"] = {"en": "No zone presence recorded in this period.",
+                           "ru": "Присутствия в зонах за этот период не зафиксировано.",
+                           "uz": "Bu davrda zonalarda bo'lish holatlari qayd etilmadi."}[lang]
+    else:
+        out["headline"] = {"en": f"Total time in zones: {d} ({v} visits).",
+                           "ru": f"Общее время в зонах: {d} ({v} посещений).",
+                           "uz": f"Zonalarda umumiy bo'lish vaqti: {d} ({v} ta kirish)."}[lang]
+    lbl_vis = {"en": "Zone visits", "ru": "Посещений зон", "uz": "Zonaga kirishlar"}[lang]
+    lbl_dwell = {"en": "Total presence", "ru": "Время присутствия", "uz": "Bo'lish vaqti"}[lang]
+    out["blocks"].append(_metrics([(lbl_vis, str(v)), (lbl_dwell, d)]))
+    if res.get("by_zone"):
+        rows = [[z, fmt_dur(sec, lang)] for z, sec in sorted(res["by_zone"].items(), key=lambda x: -x[1])]
+        col_zone = "Zona / Ish o'rni" if lang == "uz" else ("Зона / Рабочее место" if lang == "ru" else "Zone / Workstation")
+        out["blocks"].append({"type": "table", "columns": [col_zone, lbl_dwell], "rows": rows, "row_links": [None] * len(rows)})
+
+
+def _shift_summary(r, lang, out):
+    res = r["result"]
+    sh_name = res.get("shift_name", "Shift")
+    p_inc, p_dur = res["phone_incidents"], fmt_dur(res["phone_duration_s"], lang)
+    s_inc, s_dur = res["sleep_incidents"], fmt_dur(res["sleep_duration_s"], lang)
+    z_vis, z_dur = res["zone_visits"], fmt_dur(res["zone_dwell_s"], lang)
+    out["headline"] = {"en": f"{sh_name} summary: {p_inc} phone uses ({p_dur}), {s_inc} sleep events ({s_dur}).",
+                       "ru": f"Итоги ({sh_name}): {p_inc} исп. телефона ({p_dur}), {s_inc} поз сна ({s_dur}).",
+                       "uz": f"{sh_name} xulosasi: {p_inc} ta telefon hodisasi ({p_dur}), {s_inc} ta uyqu holati ({s_dur})."}[lang]
+    lbl_phone = "Telefon (hodisa/vaqt)" if lang == "uz" else ("Телефон" if lang == "ru" else "Phone")
+    lbl_sleep = "Uyqu holatlari" if lang == "uz" else ("Сон / позы" if lang == "ru" else "Sleep events")
+    lbl_zone = "Zonalarda bo'lish" if lang == "uz" else ("Присутствие в зонах" if lang == "ru" else "Zone presence")
+    out["blocks"].append(_metrics([
+        (lbl_phone, f"{p_inc} ({p_dur})"),
+        (lbl_sleep, f"{s_inc} ({s_dur})"),
+        (lbl_zone, f"{z_dur} ({z_vis} ta)")
+    ]))
+
+
 CAPABILITIES = {
     "base": {
         "en": "I can summarize recorded phone use for a period, compare periods, rank cameras, find the longest or "
@@ -915,6 +1007,22 @@ def capabilities_answer(lang: str, employee_reports: bool) -> dict:
     lang = lang if lang in LANGS else "en"
     text = CAPABILITIES["base"][lang] + (CAPABILITIES["people"][lang] if employee_reports else "")
     keys = ["usage_today", "camera_most", "longest_today", "people_today" if employee_reports else "coverage_today"]
+    return simple("capabilities", text, suggestions=[{"key": k, "text": SUGGESTIONS[k][lang]} for k in keys],
+                  suggestions_label=CAPABILITIES["try"][lang])
+
+
+WHO_ARE_YOU = {
+    "en": "Hello! I am Numenor Vision AI Assistant. I help you track and analyze office phone-usage incidents, camera rankings, period comparisons, and monitoring status.",
+    "ru": "Здравствуйте! Я ассистент Numenor Vision AI. Я помогаю анализировать зафиксированные данные использования телефонов: отчёты по камерам, сравнения периодов, длительность инцидентов и работу системы.",
+    "uz": "Assalomu alaykum! Men Numenor Vision AI yordamchisiman. Telefon foydalanish monitoringi bo'yicha hisobotlar, kameralar bo'yicha tahlil, eng uzun hodisalar va tizim holati haqida ma'lumot beraman.",
+}
+
+
+def who_are_you_answer(lang: str) -> dict:
+    """Friendly greeting and system introduction without boilerplate disclaimers."""
+    lang = lang if lang in LANGS else "en"
+    text = WHO_ARE_YOU[lang]
+    keys = ["usage_today", "camera_most", "longest_today", "coverage_today"]
     return simple("capabilities", text, suggestions=[{"key": k, "text": SUGGESTIONS[k][lang]} for k in keys],
                   suggestions_label=CAPABILITIES["try"][lang])
 

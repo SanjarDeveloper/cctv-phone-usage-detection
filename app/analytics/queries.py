@@ -506,7 +506,7 @@ class Reports:
             raise ValueError("unsupported ranking")
         limit = max(1, min(int(limit), MAX_LIMIT))
         out = self._base(period, cameras, review, include_detector_only, "usage_ranking")
-        if order not in ("longest", "latest"):
+        if order not in ("longest", "latest", "earliest"):
             raise ValueError("unsupported order")
         out["ranking"] = {"group_by": group_by, "metric": metric, "limit": limit, "order": order,
                           "tie_break": ("newer id first" if order == "latest" else "earlier start, then lower incident id")
@@ -534,6 +534,8 @@ class Reports:
             # every eligible incident is ordered first; the limit is applied only afterwards
             if order == "latest":
                 rows.sort(key=lambda r: (-r["started_at"], -r["key"]))
+            elif order == "earliest":
+                rows.sort(key=lambda r: (r["started_at"], r["key"]))
             else:
                 rows.sort(key=lambda r: (r["supported_s"] is None, -(r["supported_s"] or 0), r["started_at"], r["key"]))
         else:  # employee
@@ -854,3 +856,94 @@ class Reports:
         return {"monitored_share": round(sum(v["monitored_s"] for v in mon) / tot, 3) if tot else 0.0,
                 "unknown_share": round(sum(v["unknown_s"] for v in mon) / tot, 3) if tot else 1.0,
                 "coverage_data_since": c["coverage_data_since"]}
+
+    def get_sleep_summary(self, period: Period, cameras=None) -> dict:
+        cams = self._query_cams(cameras)
+        out = self._base(period, cameras, "default", False, "sleep_summary")
+        if not self.s.has_table("posture_events") or not cams:
+            out["result"] = {"incidents": 0, "supported_s": 0.0, "by_camera": {}, "by_category": {}}
+            out["rows"] = []
+            return out
+        windows = period.windows
+        if not windows:
+            out["result"] = {"incidents": 0, "supported_s": 0.0, "by_camera": {}, "by_category": {}}
+            out["rows"] = []
+            return out
+        lo, hi = windows[0][0], windows[-1][1]
+        q = ",".join("?" * len(cams))
+        rows = self.s.q(f"""
+            SELECT id, camera, onset_at, ended_at, supported_s, category
+            FROM posture_events
+            WHERE ended_at >= ? AND onset_at < ? AND camera IN ({q})
+            ORDER BY onset_at DESC
+        """, (lo, hi, *cams))
+        total_s = sum(r["supported_s"] or 0.0 for r in rows)
+        by_cam = {}
+        by_cat = {}
+        for r in rows:
+            c = r["camera"]
+            by_cam[c] = by_cam.get(c, 0) + 1
+            cat = r["category"] or "posture"
+            by_cat[cat] = by_cat.get(cat, 0) + 1
+        out["result"] = {
+            "incidents": len(rows),
+            "supported_s": round(total_s, 1),
+            "by_camera": by_cam,
+            "by_category": by_cat,
+        }
+        out["rows"] = [{"id": r["id"], "camera": r["camera"], "supported_s": r["supported_s"], "category": r["category"]} for r in rows[:10]]
+        return out
+
+    def get_zone_summary(self, period: Period, cameras=None) -> dict:
+        cams = self._query_cams(cameras)
+        out = self._base(period, cameras, "default", False, "zone_summary")
+        if not self.s.has_table("zone_events") or not cams:
+            out["result"] = {"visits": 0, "dwell_s": 0.0, "by_zone": {}, "by_camera": {}}
+            out["rows"] = []
+            return out
+        windows = period.windows
+        if not windows:
+            out["result"] = {"visits": 0, "dwell_s": 0.0, "by_zone": {}, "by_camera": {}}
+            out["rows"] = []
+            return out
+        lo, hi = windows[0][0], windows[-1][1]
+        q = ",".join("?" * len(cams))
+        rows = self.s.q(f"""
+            SELECT id, zone, camera, at, dwell_s
+            FROM zone_events
+            WHERE at >= ? AND at <= ? AND camera IN ({q}) AND duplicate = 0
+            ORDER BY at DESC
+        """, (lo, hi, *cams))
+        total_dwell = sum(r["dwell_s"] or 0.0 for r in rows)
+        by_zone = {}
+        by_cam = {}
+        for r in rows:
+            zn = r["zone"] or "unnamed"
+            c = r["camera"]
+            by_zone[zn] = round(by_zone.get(zn, 0.0) + (r["dwell_s"] or 0.0), 1)
+            by_cam[c] = round(by_cam.get(c, 0.0) + (r["dwell_s"] or 0.0), 1)
+        out["result"] = {
+            "visits": len(rows),
+            "dwell_s": round(total_dwell, 1),
+            "by_zone": by_zone,
+            "by_camera": by_cam,
+        }
+        out["rows"] = [{"zone": r["zone"], "camera": r["camera"], "dwell_s": r["dwell_s"]} for r in rows[:10]]
+        return out
+
+    def get_shift_summary(self, period: Period) -> dict:
+        out = self._base(period, None, "default", False, "shift_summary")
+        phone_rep = self.get_usage_summary(period)
+        sleep_rep = self.get_sleep_summary(period)
+        zone_rep = self.get_zone_summary(period)
+        
+        out["result"] = {
+            "shift_name": "Kunduzgi smena (08:00 - 17:00)",
+            "phone_incidents": phone_rep["result"]["incidents"],
+            "phone_duration_s": round(phone_rep["result"]["supported_s"], 1),
+            "sleep_incidents": sleep_rep["result"]["incidents"],
+            "sleep_duration_s": sleep_rep["result"]["supported_s"],
+            "zone_visits": zone_rep["result"]["visits"],
+            "zone_dwell_s": zone_rep["result"]["dwell_s"],
+        }
+        return out

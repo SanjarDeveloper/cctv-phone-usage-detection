@@ -1,0 +1,43 @@
+{
+ "set": "regression",
+ "label": "v2-rules",
+ "provider": "rules",
+ "model": "rules",
+ "model_revision": "",
+ "runtime": "",
+ "prompt_version": "-",
+ "app_commit": "5b5dc38",
+ "seconds": 0.7,
+ "by_lang": {
+  "en": {
+   "turns": 12,
+   "C_ok": 12,
+   "B_ok": 12,
+   "silent": 0,
+   "ms": 206,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "all": {
+   "turns": 15,
+   "C_ok": 15,
+   "B_ok": 15,
+   "silent": 0,
+   "ms": 245,
+   "rules_override": 0,
+   "model_error": 0,
+   "clarified_instead_of_answer": 1
+  },
+  "uz": {
+   "turns": 3,
+   "C_ok": 3,
+   "B_ok": 3,
+   "silent": 0,
+   "ms": 39,
+   "rules_override": 0,
+   "model_error": 0
+  }
+ },
+ "rule_overrides": {}
+}

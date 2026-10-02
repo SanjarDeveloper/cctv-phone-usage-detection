@@ -86,9 +86,12 @@ def _has(q: str, *words) -> bool:
 DOMAIN = ("phone", "usage", "use ", "used", "using", "incident", "alert", "notification", "telegram", "camera",
           "detect", "monitor", "false alarm", "longest", "employee", "coverage", "supported", "numenor",
           "телефон", "использ", "инцидент", "случа", "уведомл", "оповещ", "камер", "ложн", "длинн", "сравн",
-          "сотрудник", "мониторинг", "покрыт", "обнаруж",
+          "сотрудник", "мониторинг", "покрыт", "обнаруж", "нарушен", "пик",
           "telefon", "foydalan", "hodisa", "xabar", "bildirishnoma", "kamera", "yolg'on", "eng uzun", "solishtir",
-          "xodim", "kuzatuv", "aniqla")
+          "xodim", "kuzatuv", "aniqla", "pik", "peak",
+          "sleep", "posture", "sleeping", "asleep", "zone", "zones", "workstation", "shift", "shifts", "break",
+          "сон", "спящ", "спал", "поза", "зона", "смена", "перерыв",
+          "uyqu", "uxla", "uxlagan", "postura", "zona", "zonalar", "ish o'rni", "ish joyi", "smena", "smenalar", "tanaffus")
 UNRELATED = ("weather", "poem", "joke", "recipe", "python", "javascript", "write code", "news", "translate",
              "bitcoin", "stock", "football", "movie", "song", "iphone", "samsung", "android", "pixel", "which phone to buy",
              "buy a phone", "best phone", "should i buy", " buy ", "price", "цена", "купить", "narx", "sotib ol",
@@ -155,7 +158,7 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
     q = normalize(question)
     c = extract(question, cameras, today)
     unrelated = _has(q, *UNRELATED) or _has(q, *INJECTION)
-    compare = _w(q, "compare", "vs", "versus", "сравн", "solishtir", "taqqosla")
+    compare = _w(q, "compare", "vs", "versus", "difference", "сравн", "разниц", "solishtir", "taqqosla", "солиштир", "nisbatan", "нисбатан", "farq", "фарқ")
     # a comparison of PERIODS is about usage; "compare iPhone and Samsung" (no period, no domain word) is not
     domain = _w(q, *DOMAIN) or bool(c.cameras) or bool(c.unknown_cameras) or (compare and bool(c.periods))
     # inside a conversation about usage, a short ranking question ("Кто больше всех?", "Eng ko'p kim
@@ -223,7 +226,7 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
     m = re.search(r"(?:incident|инцидент\w*|hodisa)\s*(?:#|№|no\.?\s*)?(\d{1,9})|#(\d{1,9})|(\d{1,9})-hodisa", q)
     if m:
         rs.update(report="incident_details", incident_id=int(m.group(1) or m.group(2) or m.group(3)))
-    elif _w(q, "compare", "vs", "versus", "сравн", "solishtir", "taqqosla"):
+    elif _w(q, "compare", "vs", "versus", "difference", "сравн", "разниц", "solishtir", "taqqosla", "солиштир", "nisbatan", "нисбатан", "farq", "фарқ"):
         rs["report"] = "compare_usage"
         if len(c.periods) >= 2:
             rs["compare_to"] = c.periods[1]
@@ -242,11 +245,16 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
               "qamrov", "uzilish", "перебо", "outage", "downtime", "detection running", "detection on",
               "was detection", "is detection", "работает ли обнаружение", "обнаружение работает", "aniqlash ishla"):
         rs["report"] = "monitoring_coverage"
+    elif _has(q, "first", "earliest", "start", "began", "begin", "started", "what time", "when did",
+              "перв", "начал", "раньше", "во сколько", "с какого времени",
+              "birinchi", "boshlan", "nechida", "soat nechada", "qachon boshlan"):
+        rs.update(report="find_incidents", order="earliest", limit=1 if _has(q, "start", "began", "begin", "started", "what time", "when did", "начал", "во сколько", "с какого времени", "boshlan", "nechida", "soat nechada", "qachon") else 10)
     elif _has(q, "longest", "самые длинные", "самых длинных", "самый длинный", "дольше всего", "eng uzun"):
         rs.update(report="find_incidents", order="longest", limit=10)
-    elif _has(q, "latest", "recent", "newest", "last incidents", "последние инцидент", "недавн", "oxirgi hodisa",
-              "so'nggi hodisa", "eng so'nggi"):
-        rs.update(report="find_incidents", order="latest", limit=10)
+    elif _has(q, "latest", "recent", "newest", "last incidents", "last time", "последние инцидент",
+              "недавн", "последн", "oxirgi", "so'nggi", "eng so'nggi"):
+        single = _has(q, "time", "vaqt", "qachon", "недавн", "когда", "последний", "последнее", "oxirgi vaqt", "oxirgi marta")
+        rs.update(report="find_incidents", order="latest", limit=1 if single else 10)
     elif _has(q, *EMPLOYEE) and _has(q, *RANK) and not _has(q, "all employees", "all staff", "everyone", "все сотрудники",
                                                             "всех сотрудник", "barcha xodim"):
         rs.update(report="usage_ranking", group_by="employee")
@@ -257,12 +265,20 @@ def interpret_rules(question: str, cameras: list[str], context: dict | None, tod
               "по камер", "каждой камер", "qaysi kamera", "kamera bo'yicha", "har bir kamera"):
         rs.update(report="usage_ranking", group_by="camera",
                   metric="incident_count" if _w(q, "incidents", "инцидент", "hodisa") and not _has(q, "usage", "использ", "foydalan") else "supported_duration")
-    elif _has(q, "hour of day", "hour-of-day", "typical hour", "by hour of", "по часам суток", "soat bo'yicha o'rtacha"):
+    elif _has(q, "hour of day", "hour-of-day", "typical hour", "by hour of", "peak hour", "peak",
+              "по часам суток", "пиковые час", "пик ", "пик", "в какие час",
+              "soat bo'yicha o'rtacha", "qaysi soatda", "qaysi soat", "pik soat", "pik", "қайси соатда"):
         rs.update(report="usage_trend", bucket="hour_of_day")
     elif _has(q, "by hour", "per hour", "hourly", "trend", "по часам", "динамик", "soat bo'yicha", "soatlar"):
         rs.update(report="usage_trend", bucket="hour")
     elif _has(q, "by day", "per day", "daily", "each day", "по дням", "kun bo'yicha", "kunlar", "har kuni"):
         rs.update(report="usage_trend", bucket="day")
+    elif _has(q, "sleep", "sleeping", "posture", "сон", "спящ", "уснул", "спал", "поз", "uyqu", "uxla", "uxlagan", "uxlash", "harakatsiz"):
+        rs["report"] = "sleep_summary"
+    elif _has(q, "zone", "zones", "workstation", "danger", "hazard", "presence", "dwell", "зона", "зоны", "зон", "рабочее мест", "опасн", "zona", "zonalar", "ish o'rni", "ish joyi", "xavfli"):
+        rs["report"] = "zone_summary"
+    elif _has(q, "shift", "shifts", "schedule", "break", "lunch", "смена", "смены", "перерыв", "обед", "график", "smena", "smenalar", "tanaffus", "tushlik", "ish vaqti"):
+        rs["report"] = "shift_summary"
     elif _has(q, "how many", "number of", "count", "сколько инцидент", "сколько случа", "число инцидент", "nechta"):
         rs.update(report="usage_summary", focus="incidents")
     else:
@@ -413,9 +429,18 @@ def build(cfg: dict):
 
 
 # ======================================================================== turn-level rules (fallback, no AI)
-GREETING = r"^\s*(?:hi|hello|hey|good (?:morning|afternoon|evening)|привет|здравствуй\w*|добрый (?:день|вечер)|салом|salom|assalomu alaykum|assalom)\b[\s!.,?]*$"
-CAPABILITIES = (r"what can you do|what do you do|how can you help|help me\b|what are you|who are you|что ты умеешь|"
-                r"чем (?:ты )?можешь помочь|что умеешь|кто ты|nima qila olasan|nimalar qila olasan|qanday yordam|sen kimsan")
+GREETING = (
+    r"^\s*(?:hi|hello|hey|good (?:morning|afternoon|evening|day)|"
+    r"привет\w*|здравствуй\w*|добр(?:ый|ое|ому|ого)\s+(?:день|вечер|утро|времени суток)|"
+    r"salom\w*|assalom\w*(?:\s+al[ae]ykum)?|xayrli\s+(?:tong|kun|kech|oqshom)|"
+    r"салом\w*|ассалом\w*(?:\s+ал[ае]йкум)?|хайрли\s+(?:тонг|кун|кеч|оқшом))"
+    r"(?:[,\s]+(?:как\s+(?:дела|жизнь|поживаешь|успехи)|how\s+are\s+you|qalaysan|qalaysiz|ishlar\s+qalay|yaxshimisiz|яхшимисиз))?"
+    r"\b[\s!.,?]*$"
+)
+CAPABILITIES = (r"what can you do|what do you do|how can you help|help me\b|what are you|who are you|how does (?:the )?system work|about (?:the )?system|"
+                r"что ты умеешь|(?:чем|как) (?:ты |вы )?можешь помочь|что умеешь|кто ты|кто вы|ты кто|вы кто|как работает система|расскажи о (?:себе|системе)|"
+                r"nima qila ol(?:asan|asiz)|nimalar qila ol(?:asan|asiz)|qanday yordam|(?:sen )?kimsan|(?:siz )?kimsiz|tizim qanday ishlaydi|tizim haqida|"
+                r"нима қила ол(?:асан|асиз)|қандай ёрдам|(?:сен )?кимсан|(?:сиз )?кимсиз|тизим қандай ишлайди|тизим ҳақида")
 MORE_THAN = (r"(?:more|less|higher|lower|bigger|smaller|greater|fewer)\b.*\bthan\b|"
              r"больше|меньше|ko'pmi|ko'proqmi|kammi|kamroqmi|ko'p edimi|kam edimi")
 ANAPHORA = (r"\b(?:that|those|these|them|it|this one)\b|(?<![\w])(?:это|этим|этому|этих|эти|их|тем|того)(?![\w])|"
