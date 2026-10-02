@@ -12,8 +12,10 @@ and the Zones page / zone analytics / daily PDF ignore them. The older area-wide
 
 ## How a desk's state is decided (`app/workspaces/tracker.py`)
 - Each person gives their visible **torso keypoints** from the existing YOLO pose model (left/right shoulder,
-  left/right hip, confidence >= `pose.kp_conf`, inside that person's detector box). The person is at a desk when
-  **at least half** of those points are inside its outline. Only when pose found **no** torso point for that person,
+  left/right hip, confidence >= `pose.kp_conf`, inside that person's detector box). A desk is a candidate when
+  **at least one** of those points is inside its outline; each person is given to **one** desk only - the candidate
+  with most of their points, ties to the desk under their hips (the camera looks down at an angle, so a farther desk
+  covers the shoulders of someone at the nearer one). Tracker-only (shadow) boxes are ignored. Only when pose found **no** torso point for that person,
   one point 80 % down the detector box is used instead. Desk state is updated **only on frames where pose ran**
   (`pose_interval`, ~5 fps), so a frame without pose is never mistaken for "no torso". No detector, pose, tracker or
   pipeline setting was changed for this - it reuses the phone-detection configuration as is.

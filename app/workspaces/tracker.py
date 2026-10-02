@@ -2,8 +2,8 @@
 
 A desk is a camera-image zone of zone_type "desk" (one employee's workspace, labelled by name - nobody is identified).
 Per frame every person contributes their visible TORSO keypoints from pose (shoulders + hips, conf >= kp_conf);
-a person is at a desk when at least half of those points are inside its polygon, and every person belongs to AT
-MOST ONE desk: the one holding most of their points, ties going to the desk under their hips (the camera looks down
+a desk is a candidate when at least one of those points is inside its polygon, and every person belongs to AT
+MOST ONE desk: the candidate holding most of their points, ties going to the desk under their hips (the camera looks down
 at an angle, so a farther desk can cover the shoulders of someone sitting at the nearer one). Only when pose found no torso
 point for that person at all, one point 80 % down the detector box is used. The desk state is updated only on frames
 where pose ran (pose_interval), so a frame without pose is never mistaken for "no torso". A desk is "occupied" when
@@ -57,19 +57,18 @@ def torso_points(box, kps, W: int, H: int, kp_conf: float = 0.3):
 
 
 def at_desk(points, polygon) -> bool:
-    """At least half of the person's torso points are inside the desk outline."""
-    inside = sum(1 for p in points if point_in_polygon(p, polygon))
-    return inside * 2 >= len(points) and inside > 0
+    """At least one of the person's torso points is inside the desk outline (candidate; see assign)."""
+    return any(point_in_polygon(p, polygon) for p in points)
 
 
 def assign(points, hips, desks) -> str | None:
-    """The ONE desk this person is at: among desks holding at least half of their points, the one with most points,
-    then most hip points, then the first drawn. None when no desk qualifies."""
+    """The ONE desk this person is at: among desks holding at least one of their points, the one with most points,
+    then most hip points, then the first drawn. None when no desk holds any point."""
     best, key = None, None
     for d in desks:
         ins = [point_in_polygon(p, d.polygon) for p in points]
         n = sum(ins)
-        if n == 0 or n * 2 < len(points):
+        if n == 0:
             continue
         k = (n, sum(1 for i, h in zip(ins, hips) if i and h))
         if key is None or k > key:

@@ -578,7 +578,7 @@ class App:
         for om, b in phone_objs:
             self._style_phone(om, any(u == b or u == tuple(float(x) for x in b) for u in used))
         cam.tracks_view, cam.people, cam.phones = view, len(persons), len(phone_objs)
-        if self.workspaces is not None and pose is not None:
+        if self.workspaces is not None and pose is not None and cam.name in self.workspaces.cameras:
             self._workspace_frame(cam, view, torso, wall)
         owners = {e.phone_box: tid for tid, e in ev.items() if e.phone_box is not None and e.has_phone}
         phones_view = []

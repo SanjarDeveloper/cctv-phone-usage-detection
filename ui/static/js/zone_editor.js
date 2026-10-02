@@ -23,7 +23,7 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave, mode = 
   let cam = camera, snap = null, snapErr = null, work = clone(zones), sel = null, tool = 'select', draft = null, drag = null;
   let undo = [], dirty = false, showLive = true, tracks = [], liveT = 0, raf = 0, busy = false;
   const torsoSeen = new Map();       // track id -> [points, time]: pose runs every 2nd frame, keep the last for display
-  const atDesk = (pts, poly) => { const n = pts.filter(p => pointInPolygon(p, poly)).length; return n > 0 && n * 2 >= pts.length; };
+  const atDesk = (pts, poly) => pts.some(p => pointInPolygon(p, poly));          // candidate desk (backend picks one)
   const mine = () => work.filter(z => z.space === 'image' && (z.cameras || [])[0] === cam && ((z.zone_type === 'desk') === desk));
   const byId = id => work.find(z => z.id === id);
   const markDirty = () => { dirty = true; };

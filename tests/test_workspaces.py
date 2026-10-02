@@ -133,11 +133,13 @@ def test_torso_points_use_pose_and_box_only_without_any_torso_point():
     assert torso_points(box, None, 1000, 1000)[1] == "box"
 
 
-def test_at_desk_needs_half_of_the_torso_inside():
-    assert at_desk([(0.2, 0.2), (0.3, 0.2), (0.2, 0.3), (0.3, 0.3)], DESK)
-    assert at_desk([(0.2, 0.2), (0.3, 0.2), (0.8, 0.8), (0.9, 0.8)], DESK)        # 2 of 4: leaning over the edge
-    assert not at_desk([(0.2, 0.2), (0.8, 0.8), (0.9, 0.8), (0.7, 0.9)], DESK)    # 1 of 4: passing by / neighbour
-    assert not at_desk([(0.8, 0.8)], DESK)
+def test_one_torso_point_makes_a_candidate_most_points_wins():
+    assert at_desk([(0.2, 0.2), (0.8, 0.8), (0.9, 0.8)], DESK)                    # 1 point: candidate
+    assert not at_desk([(0.8, 0.8), (0.9, 0.8)], DESK)
+    a = desk("a"); b = desk("b", poly=[[0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9]])
+    pts = [(0.2, 0.2), (0.6, 0.6), (0.7, 0.6), (0.8, 0.8)]                          # 1 in a, 3 in b
+    assert assign(pts, [False] * 4, [a, b]) == "b"
+    assert assign([(0.95, 0.05)], [True], [a, b]) is None
 
 
 def test_shift_clipping_and_breaks():
