@@ -8,7 +8,7 @@ import numpy as np
 from app.shifts.engine import ShiftEngine
 from app.shifts.model import BreakInterval, Shift, ShiftSchedule
 from app.workspaces.store import counted, summarise, work_windows
-from app.workspaces.tracker import WorkspaceTracker, at_desk, torso_points
+from app.workspaces.tracker import WorkspaceTracker, assign, at_desk, torso_points
 
 DESK = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.4], [0.1, 0.4]]
 IN, OUT = [(0.2, 0.2)], [(0.8, 0.8)]
@@ -123,10 +123,10 @@ def test_torso_points_use_pose_and_box_only_without_any_torso_point():
     box = (100, 100, 300, 500)
     k = np.zeros((17, 3))
     k[5] = (150, 200, 0.9); k[6] = (250, 200, 0.9); k[11] = (180, 380, 0.9); k[12] = (220, 380, 0.2)
-    pts, src = torso_points(box, k, 1000, 1000)
+    pts, src, _ = torso_points(box, k, 1000, 1000)
     assert src == "pose" and pts == [(0.15, 0.2), (0.25, 0.2), (0.18, 0.38)]       # low-confidence hip dropped
     k[[5, 6, 11, 12], 2] = 0.1
-    pts, src = torso_points(box, k, 1000, 1000)
+    pts, src, _ = torso_points(box, k, 1000, 1000)
     assert src == "box" and pts == [(0.2, 0.42)]
     k[5] = (900, 900, 0.9)                          # a keypoint of SOMEONE ELSE (outside this box) is ignored
     assert torso_points(box, k, 1000, 1000)[1] == "box"
@@ -160,3 +160,23 @@ def test_shift_clipping_and_breaks():
     assert s["a"]["utilisation"] == round(5 / 6, 3) and s["b"]["utilisation"] is None
     sunday = datetime(2026, 10, 4, tzinfo=tz)
     assert work_windows(eng, sunday) == ([], [])
+
+
+def test_one_person_one_desk_hips_break_the_tie():
+    """Camera looks down at an angle: the FAR desk covers the shoulders of the person at the NEAR desk."""
+    near = desk("near", poly=[[0.1, 0.5], [0.5, 0.5], [0.5, 0.9], [0.1, 0.9]])
+    far = desk("far", poly=[[0.1, 0.1], [0.5, 0.1], [0.5, 0.49], [0.1, 0.49]])
+    shoulders_far_hips_near = [(0.2, 0.4), (0.3, 0.4), (0.2, 0.6), (0.3, 0.6)]
+    hips = [False, False, True, True]
+    assert assign(shoulders_far_hips_near, hips, [far, near]) == "near"
+    tr = WorkspaceTracker({"present_s": 5, "away_s": 60})
+    tr.set_desks([far, near], 0.0)
+    for t in range(0, 20):
+        tr.update("office2", [(1, shoulders_far_hips_near, False, False, hips)], float(t))
+    assert tr.desks["near"].label == "working" and tr.desks["far"].label == "unknown"
+    assert tr.desks["far"].occupants == []
+
+
+def test_box_fallback_counts_as_hip():
+    k = np.zeros((17, 3))
+    assert torso_points((100, 100, 300, 500), k, 1000, 1000)[2] == [True]

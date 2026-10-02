@@ -243,6 +243,7 @@ class App:
             log.exception("spatial / danger zones disabled: storage or configuration error")
         # per-desk workspace occupancy (desk zones; dashboard only, docs/WORKSPACES.md) - failure never stops detection
         self.workspaces = self.workspace_store = None
+        self._ws_diag: dict[str, float] = {}
         try:
             self.workspace_store = WorkspaceStore(st["db"])
             self.workspaces = WorkspaceTracker(self.cfg.get("workspaces") or {}, self.workspace_store.add)
@@ -549,7 +550,9 @@ class App:
         # ---- overlay metadata, every processed frame
         auth = self.mgr if self.judge_mode == "vlm" else self.fpi
         kpc = self.cfg["pose"].get("kp_conf", 0.3)
-        torso = {tid: torso_points(box, kp.get(tid), self.W, self.H, kpc) for tid, box in judged.items()}             if pose is not None else {}                 # pose not run on this frame: no desk evidence at all
+        torso = {tid: torso_points(box, kp.get(tid), self.W, self.H, kpc) for tid, box in judged.items()
+                 if detb.get(tid, True)} if pose is not None else {}
+        # ^ pose not run on this frame: no desk evidence at all; tracker-only (shadow) boxes are never desk evidence
         view = []
         for om, box in persons:
             tid = int(om.object_id)
@@ -596,8 +599,17 @@ class App:
             sleep = {t["id"] for m in (self.posture.view() if self.posture is not None else [])
                      if m.get("camera") == cam.name for t in m.get("tracks", [])
                      if t.get("state") == "possible_sleeping_posture"}
-            people = [(v["id"], torso[v["id"]][0], v["state"] == ACTIVE, v["id"] in sleep) for v in view if v["id"] in torso]
+            people = [(v["id"], torso[v["id"]][0], v["state"] == ACTIVE, v["id"] in sleep, torso[v["id"]][2])
+                      for v in view if v["id"] in torso]
             self.workspaces.update(cam.name, people, wall)
+            if wall - self._ws_diag.get(cam.name, 0.0) >= 30:          # evidence trail for checking desk decisions
+                self._ws_diag[cam.name] = wall
+                diag.info(json.dumps({"event": "workspaces", "camera": cam.name, "t": round(wall, 1),
+                                      "desks": [{"id": d["id"], "label": d["label"], "occ": d["occupants"]}
+                                                for d in self.workspaces.view(cam.name)],
+                                      "people": [{"id": p[0], "src": torso[p[0]][1],
+                                                  "pts": [[round(x, 3), round(y, 3)] for x, y in p[1]]}
+                                                 for p in people]}))
         except Exception:
             self.counts["workspace_errors"] = self.counts.get("workspace_errors", 0) + 1
             if self.counts["workspace_errors"] in (1, 100, 10000):
