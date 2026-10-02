@@ -1007,10 +1007,10 @@ def _desk_day(c, camera: str, day: str | None):
 def workspaces_get(camera: str = "", date: str = "", p: Principal = Depends(viewer)):
     c = _workspaces()
     a = cameras_for(p)
-    allowed = [x.name for x in c.cams if a is None or x.name in a]
+    allowed = [x.name for x in c.cams if (a is None or x.name in a) and x.name in c.workspaces.cameras]
     if not allowed:
-        raise HTTPException(403, "no camera access")
-    cam = camera if camera in allowed else ("office2" if "office2" in allowed else allowed[0])
+        raise HTTPException(403, "no access to a workspace camera")
+    cam = camera if camera in allowed else allowed[0]
     if date and (len(date) != 10 or date[4] != "-" or date[7] != "-"):
         raise HTTPException(400, "date must be YYYY-MM-DD")
     try:

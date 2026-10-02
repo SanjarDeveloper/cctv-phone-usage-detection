@@ -99,6 +99,14 @@ def test_other_camera_and_other_desk_unaffected():
     assert tr.desks["d1"].label == "unknown"
 
 
+def test_only_workspace_cameras_are_tracked():
+    tr = WorkspaceTracker({"cameras": ["office2"]})
+    tr.set_desks([desk("a", cam="office1"), desk("b", cam="office2")], 0.0)
+    assert list(tr.desks) == ["b"]
+    tr.update("office1", [(1, IN, False, False)], 1.0)
+    assert "office1" not in tr.last_frame
+
+
 def test_redrawn_desk_closes_segment_rename_does_not():
     tr, segs = mk()
     run(tr, 0, 30, IN)

@@ -111,6 +111,7 @@ async function load() {
     const sel = $('#ws-cam', root);
     if (sel.options.length !== d.cameras.length) sel.innerHTML = d.cameras.map(c => `<option>${esc(c)}</option>`).join('');
     sel.value = cam;
+    sel.closest('.ws-field').hidden = d.cameras.length < 2;          // one workspace camera: no picker
     if (camChanged) restartVideo();
     $('#ws-edit', root).hidden = !d.can_edit;
     $('#ws-rule', root).textContent = `At desk after ${d.rules.present_s} s · away after ${Math.round(d.rules.away_s)} s`;
@@ -264,7 +265,7 @@ async function edit() {
   let z;
   try { z = await api('/api/zones'); } catch (e) { toast(`Cannot load workspaces: ${e.message}`, 'err'); return; }
   openZoneEditor({
-    mode: 'desk', camera: cam, cameras: z.cameras, zones: z.zoneset.zones, canEdit: z.can_edit,
+    mode: 'desk', camera: cam, cameras: data.cameras, zones: z.zoneset.zones, canEdit: z.can_edit,
     onSave: async zones => {
       try {
         const zs = {...z.zoneset, zones};

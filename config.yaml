@@ -212,6 +212,7 @@ zones:
 # per-desk workspace occupancy (Workspaces page, docs/WORKSPACES.md) - dashboard only, no alerts
 workspaces:
   enabled: true
+  cameras: ["office2"] # workspaces only on these cameras
   present_s: 5        # at the desk after this long inside the outline
   away_s: 60          # away after this long with nobody inside (back-dated to when they left)
   gap_s: 3            # detector flicker shorter than this keeps a sitting-down run going

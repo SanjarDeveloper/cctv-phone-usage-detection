@@ -86,6 +86,7 @@ class WorkspaceTracker:
         self.gap_s = float(cfg.get("gap_s", 3.0))
         self.lost_s = float(cfg.get("lost_s", 15.0))
         self.min_segment_s = float(cfg.get("min_segment_s", 1.0))
+        self.cameras = [str(c) for c in (cfg.get("cameras") or ["office2"])]   # workspaces run on these cameras only
 
     # ---------------------------------------------------------------- configuration
     def set_desks(self, zones, wall: float):
@@ -93,7 +94,8 @@ class WorkspaceTracker:
         camera closes the desk's segment and restarts it as unknown (renames keep the history: same id)."""
         with self.lock:
             want = {z.id: z for z in zones
-                    if getattr(z, "zone_type", "") == "desk" and z.enabled and z.space == "image" and z.cameras}
+                    if getattr(z, "zone_type", "") == "desk" and z.enabled and z.space == "image" and z.cameras
+                    and z.cameras[0] in self.cameras}
             for did in list(self.desks):
                 d, z = self.desks[did], want.get(did)
                 if z is None or z.polygon != d.polygon or z.cameras[0] != d.camera:
@@ -107,7 +109,7 @@ class WorkspaceTracker:
     # ---------------------------------------------------------------- per frame (video thread, cheap)
     def update(self, camera: str, people: list, wall: float):
         """people: [(tid, [(x, y), ...] normalised torso points, phone: bool, sleeping: bool)]"""
-        if not self.enabled:
+        if not self.enabled or camera not in self.cameras:
             return
         with self.lock:
             prev = self.last_frame.get(camera)
