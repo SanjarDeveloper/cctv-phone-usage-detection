@@ -185,11 +185,13 @@ def tracks_loop(core: DevCore):
                 box = [round(x, 4), round(y, 4), round(x + .08, 4), round(y + .42, 4)]
                 tr.append({"id": 5 + j + 2 * ci, "state": st, "ep": None, "credit": round(credit, 1), "use": round(use, 1),
                            "box": box, "evidence": "no_phone", "vlm": None, "vlm_age": None,
-                           "anc": [round((box[0] + box[2]) / 2, 4), round(box[1] + .55 * (box[3] - box[1]), 4)]})
+                           "torso": [[round(box[0] + .02, 4), round(box[1] + .12, 4)], [round(box[2] - .02, 4), round(box[1] + .12, 4)],
+                                     [round(box[0] + .025, 4), round(box[1] + .3, 4)], [round(box[2] - .025, 4), round(box[1] + .3, 4)]],
+                           "torso_src": "pose"})
             # person 2 of each camera leaves for 90 s every 3 minutes (away), person 1 has phone episodes (above)
             if (now % 180) < 90 and len(tr) > 2:
                 tr.pop(2)
-            core.workspaces.update(c.name, [(t["id"], tuple(t["anc"]), t["state"] == "active", False) for t in tr], now)
+            core.workspaces.update(c.name, [(t["id"], [tuple(p) for p in t["torso"]], t["state"] == "active", False) for t in tr], now)
             core.workspaces.tick(now)
             if not (core.scenario == "camera_down" and ci == len(core.cams) - 1):
                 server.hub.publish({"type": "tracks", "camera": c.name, "fps": 10.0, "people": len(tr), "phones": 0,

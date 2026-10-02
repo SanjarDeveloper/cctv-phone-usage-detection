@@ -1,9 +1,11 @@
 """Desk occupancy state machine (backend only; the browser never decides). docs/WORKSPACES.md.
 
 A desk is a camera-image zone of zone_type "desk" (one employee's workspace, labelled by name - nobody is identified).
-Per frame every person contributes ONE anchor point: the hip midpoint from pose (works for seated people whose feet
-are hidden by the desk), else a point 80 % down the person box. A desk is "occupied" in a frame when any anchor is
-inside its polygon - independent of tracker ids, so track fragmentation does not matter.
+Per frame every person contributes their visible TORSO keypoints from pose (shoulders + hips, conf >= kp_conf);
+a person is at a desk when at least half of those points are inside its polygon. Only when pose found no torso
+point for that person at all, one point 80 % down the detector box is used. The desk state is updated only on frames
+where pose ran (pose_interval), so a frame without pose is never mistaken for "no torso". A desk is "occupied" when
+any person is at it - independent of tracker ids, so track fragmentation does not matter.
 
 States per desk (what the timeline records):
   unknown   camera not delivering frames / just started / desk just (re)drawn - never counted as away
@@ -24,25 +26,34 @@ from app.reid.geometry import point_in_polygon
 
 PRESENT = ("working", "phone", "sleeping")
 LABELS = ("unknown", "away") + PRESENT
-L_HIP, R_HIP = 11, 12
+TORSO = (5, 6, 11, 12)          # COCO: left/right shoulder, left/right hip
 
 
-def anchor(box, kps, W: int, H: int, kp_conf: float = 0.3):
-    """Normalised (x, y) point that decides which desk a person occupies."""
+def _n(x, y, W, H):
+    return (min(max(x / W, 0.0), 1.0), min(max(y / H, 0.0), 1.0))
+
+
+def torso_points(box, kps, W: int, H: int, kp_conf: float = 0.3):
+    """(normalised points, source). source "pose": the visible torso keypoints of this person; "box": pose found no
+    torso point, one point 80 % down the detector box."""
+    pts = []
     if kps is not None:
         try:
-            lh, rh = kps[L_HIP], kps[R_HIP]
-            vis = [p for p in (lh, rh) if float(p[2]) >= kp_conf]
-            if vis:
-                x = sum(float(p[0]) for p in vis) / len(vis)
-                y = sum(float(p[1]) for p in vis) / len(vis)
-                if box[0] - 5 <= x <= box[2] + 5 and box[1] - 5 <= y <= box[3] + 5:   # a keypoint of THIS person
-                    return (min(max(x / W, 0.0), 1.0), min(max(y / H, 0.0), 1.0)), "hip"
+            for i in TORSO:
+                x, y, c = float(kps[i][0]), float(kps[i][1]), float(kps[i][2])
+                if c >= kp_conf and box[0] - 5 <= x <= box[2] + 5 and box[1] - 5 <= y <= box[3] + 5:  # THIS person's
+                    pts.append(_n(x, y, W, H))
         except (IndexError, TypeError, ValueError):
-            pass
-    x = (box[0] + box[2]) / 2
-    y = box[1] + 0.8 * (box[3] - box[1])
-    return (min(max(x / W, 0.0), 1.0), min(max(y / H, 0.0), 1.0)), "box"
+            pts = []
+    if pts:
+        return pts, "pose"
+    return [_n((box[0] + box[2]) / 2, box[1] + 0.8 * (box[3] - box[1]), W, H)], "box"
+
+
+def at_desk(points, polygon) -> bool:
+    """At least half of the person's torso points are inside the desk outline."""
+    inside = sum(1 for p in points if point_in_polygon(p, polygon))
+    return inside * 2 >= len(points) and inside > 0
 
 
 @dataclass
@@ -95,7 +106,7 @@ class WorkspaceTracker:
 
     # ---------------------------------------------------------------- per frame (video thread, cheap)
     def update(self, camera: str, people: list, wall: float):
-        """people: [(tid, (x, y) normalised anchor, phone: bool, sleeping: bool)]"""
+        """people: [(tid, [(x, y), ...] normalised torso points, phone: bool, sleeping: bool)]"""
         if not self.enabled:
             return
         with self.lock:
@@ -108,7 +119,7 @@ class WorkspaceTracker:
                     if d.label != "unknown":
                         self._switch(d, "unknown", prev if prev is not None else wall)
                     d.first_seen, d.run_start, d.last_in = wall, None, None
-                inside = [p for p in people if point_in_polygon(p[1], d.polygon)]
+                inside = [p for p in people if at_desk(p[1], d.polygon)]
                 d.occupants = [p[0] for p in inside]
                 if inside:
                     if d.run_start is None or (d.last_in is not None and wall - d.last_in > self.gap_s):

@@ -17,6 +17,7 @@ const pref = (k, d) => { try { return localStorage.getItem('nm.ws.' + k) ?? d; }
 const setPref = (k, v) => { try { localStorage.setItem('nm.ws.' + k, v); } catch {} };
 
 let gen = 0, root = null, data = null, cam = null, day = '', player = null, unsub = null, poll = null, raf = 0;
+const torsoSeen = new Map();       // track id -> [points, time]; pose runs every 2nd frame, keep the last for display
 let tracks = [], trackT = 0, skew = 0, showPeople = pref('people', '1') === '1', hover = null, loading = false;
 
 const today = () => new Date().toLocaleDateString('en-CA', {timeZone: 'Asia/Tashkent'});
@@ -34,7 +35,7 @@ export async function mount(el) {
       <div class="toolbar ws-bar">
         <label class="ws-field">Camera <select class="input sm" id="ws-cam"></select></label>
         <label class="ws-field">Day <input class="input sm" type="date" id="ws-day" max="${today()}" value="${today()}"></label>
-        <button class="btn sm" id="ws-people" aria-pressed="${showPeople}" title="Show the detected people and the point that decides their desk">${icon('person', 'sm')}People</button>
+        <button class="btn sm" id="ws-people" aria-pressed="${showPeople}" title="Show the detected people and the torso points that decide their desk">${icon('person', 'sm')}People</button>
         <div style="flex:1"></div>
         <span class="faint ws-rule" id="ws-rule"></span>
         <button class="btn sm primary" id="ws-edit" hidden>${icon('scan', 'sm')}Edit workspaces</button>
@@ -183,7 +184,14 @@ function renderTimeline() {
 // ------------------------------------------------------------------ live overlay
 function onMsg(m) {
   if (m.type === 'tracks' && m.camera === cam) {
-    tracks = m.tracks || []; trackT = m.t;
+    const now = performance.now();
+    tracks = (m.tracks || []).map(t => {
+      if (t.torso) torsoSeen.set(t.id, [t.torso, t.torso_src, now]);
+      const k = torsoSeen.get(t.id);
+      return k && now - k[2] < 1000 ? {...t, torso: k[0], torso_src: k[1]} : t;
+    });
+    for (const [id, v] of torsoSeen) if (now - v[2] > 5000) torsoSeen.delete(id);
+    trackT = m.t;
     if (root) $('#ws-n', root).textContent = m.people;
   } else if (m.type === 'socket' && m.state === 'reconnecting') tracks = [];
 }
@@ -243,7 +251,11 @@ function draw() {
     const [x1, y1] = P([p.box[0], p.box[1]]), [x2, y2] = P([p.box[2], p.box[3]]);
     const col = p.state === 'active' ? '#ff4d4f' : 'rgba(255,255,255,.75)';
     g.lineWidth = 1.5; g.strokeStyle = col; g.strokeRect(x1, y1, x2 - x1, y2 - y1);
-    if (p.anc) { const [ax, ay] = P(p.anc); g.beginPath(); g.arc(ax, ay, 4, 0, Math.PI * 2); g.fillStyle = col; g.fill(); }
+    // the points the backend tests: torso keypoints (filled) or, when pose found none, one box point (hollow)
+    for (const q of p.torso || []) {
+      const [ax, ay] = P(q); g.beginPath(); g.arc(ax, ay, 3.5, 0, Math.PI * 2);
+      if (p.torso_src === 'box') { g.strokeStyle = col; g.lineWidth = 1.5; g.stroke(); } else { g.fillStyle = col; g.fill(); }
+    }
   }
 }
 

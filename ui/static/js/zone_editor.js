@@ -16,11 +16,14 @@ const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const fmtT = t => new Date(t * 1000).toLocaleTimeString('en-GB', {timeZone: 'Asia/Tashkent'});
 
 // mode 'desk' (Workspaces page): only desk zones (one employee's workspace each), named by the desk / employee, no alert
-// settings; people are shown at their hip anchor - the point the backend tests (app/workspaces/tracker.py).
+// settings; people are shown with their torso points (shoulders + hips) - what the backend tests: at least half of
+// them inside the outline (app/workspaces/tracker.py).
 export function openZoneEditor({camera, cameras, zones, canEdit, onSave, mode = 'zones'}) {
   const desk = mode === 'desk';
   let cam = camera, snap = null, snapErr = null, work = clone(zones), sel = null, tool = 'select', draft = null, drag = null;
   let undo = [], dirty = false, showLive = true, tracks = [], liveT = 0, raf = 0, busy = false;
+  const torsoSeen = new Map();       // track id -> [points, time]: pose runs every 2nd frame, keep the last for display
+  const atDesk = (pts, poly) => { const n = pts.filter(p => pointInPolygon(p, poly)).length; return n > 0 && n * 2 >= pts.length; };
   const mine = () => work.filter(z => z.space === 'image' && (z.cameras || [])[0] === cam && ((z.zone_type === 'desk') === desk));
   const byId = id => work.find(z => z.id === id);
   const markDirty = () => { dirty = true; };
@@ -116,10 +119,11 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave, mode = 
     if (!showLive) { g.innerHTML = ''; return; }
     const [W, H] = snap.source_size, zs = mine().filter(z => z.enabled && !validatePoly(z.polygon));
     g.innerHTML = tracks.map(t => {
-      const b = t.box, foot = desk && t.anc ? t.anc : [(b[0] + b[2]) / 2, b[3]], inside = zs.some(z => pointInPolygon(foot, z.polygon));
+      const b = t.box, foot = [(b[0] + b[2]) / 2, b[3]], pts = desk && t.torso ? t.torso : [foot];
+      const inside = desk ? zs.some(z => atDesk(pts, z.polygon)) : zs.some(z => pointInPolygon(foot, z.polygon));
       const col = inside ? (desk ? '#caff33' : '#ff4d4f') : (desk ? '#9aa4b2' : '#3ddc84');
       return `<rect x="${b[0] * W}" y="${b[1] * H}" width="${(b[2] - b[0]) * W}" height="${(b[3] - b[1]) * H}" fill="none" stroke="${col}" stroke-width="2" vector-effect="non-scaling-stroke" style="pointer-events:none"/>
-        <circle cx="${foot[0] * W}" cy="${foot[1] * H}" r="${W / 200}" fill="${col}" style="pointer-events:none"/>
+        ${pts.map(p => `<circle cx="${p[0] * W}" cy="${p[1] * H}" r="${W / 260}" fill="${col}" stroke="#000" stroke-width="1" vector-effect="non-scaling-stroke" style="pointer-events:none"/>`).join('')}
         <text x="${b[0] * W + 6}" y="${b[1] * H + W / 55}" font-size="${W / 60}" fill="${col}" stroke="#000" stroke-width="${W / 400}" paint-order="stroke" style="pointer-events:none">#${t.id}${inside ? (desk ? ' at desk' : ' inside') : ''}</text>`;
     }).join('');
   }
@@ -287,8 +291,14 @@ export function openZoneEditor({camera, cameras, zones, canEdit, onSave, mode = 
   });
   const unsub = live.on(m => {
     if (m.type !== 'tracks' || m.camera !== cam) return;
-    tracks = (m.tracks || []).filter(t => t.box).map(t => ({id: t.id, box: t.box, anc: t.anc}));
-    const now = performance.now(); if (now - liveT > 200) { liveT = now; paintLive(); }
+    const now = performance.now();
+    tracks = (m.tracks || []).filter(t => t.box).map(t => {
+      if (t.torso) torsoSeen.set(t.id, [t.torso, now]);
+      const k = torsoSeen.get(t.id);
+      return {id: t.id, box: t.box, torso: k && now - k[1] < 1000 ? k[0] : null};
+    });
+    for (const [id, v] of torsoSeen) if (now - v[1] > 5000) torsoSeen.delete(id);
+    if (now - liveT > 200) { liveT = now; paintLive(); }
   });
 
   async function save() {

@@ -68,7 +68,7 @@ from app.zones.alerts import ZoneWorker, event_from_visit  # noqa: E402
 from app.zones.engine import ZoneEngine  # noqa: E402
 from app.zones.store import ZoneStore  # noqa: E402
 from app.workspaces.store import WorkspaceStore  # noqa: E402
-from app.workspaces.tracker import WorkspaceTracker, anchor  # noqa: E402
+from app.workspaces.tracker import WorkspaceTracker, torso_points  # noqa: E402
 from app.shifts.engine import ShiftEngine  # noqa: E402
 from app.coverage import (  # noqa: E402
     CameraCoverageTracker, CoverageStore, REASON_HEALTHY, REASON_CONFIG_CHANGED,
@@ -549,7 +549,7 @@ class App:
         # ---- overlay metadata, every processed frame
         auth = self.mgr if self.judge_mode == "vlm" else self.fpi
         kpc = self.cfg["pose"].get("kp_conf", 0.3)
-        anc = {tid: anchor(box, kp.get(tid), self.W, self.H, kpc)[0] for tid, box in judged.items()}
+        torso = {tid: torso_points(box, kp.get(tid), self.W, self.H, kpc) for tid, box in judged.items()}             if pose is not None else {}                 # pose not run on this frame: no desk evidence at all
         view = []
         for om, box in persons:
             tid = int(om.object_id)
@@ -569,13 +569,14 @@ class App:
                          "vlm": fresh[0] if fresh else None,
                          "vlm_age": round(mono - fresh[1], 1) if fresh else None,
                          "person": rlabels.get(tid), "zone": zview.get(tid),
-                         "anc": [round(anc[tid][0], 4), round(anc[tid][1], 4)] if tid in anc else None})
+                         "torso": [[round(x, 4), round(y, 4)] for x, y in torso[tid][0]] if tid in torso else None,
+                         "torso_src": torso[tid][1] if tid in torso else None})
         used = [e.phone_box for e in ev.values() if e.level == NEAR]
         for om, b in phone_objs:
             self._style_phone(om, any(u == b or u == tuple(float(x) for x in b) for u in used))
         cam.tracks_view, cam.people, cam.phones = view, len(persons), len(phone_objs)
-        if self.workspaces is not None:
-            self._workspace_frame(cam, view, anc, wall)
+        if self.workspaces is not None and pose is not None:
+            self._workspace_frame(cam, view, torso, wall)
         owners = {e.phone_box: tid for tid, e in ev.items() if e.phone_box is not None and e.has_phone}
         phones_view = []
         for om, b in phone_objs:
@@ -590,12 +591,12 @@ class App:
         if hasattr(cam, "coverage_tracker"):
             cam.coverage_tracker.update_module("phone", "healthy", REASON_HEALTHY, now_mono=mono, now_utc=wall)
 
-    def _workspace_frame(self, cam, view, anc, wall):
+    def _workspace_frame(self, cam, view, torso, wall):
         try:
             sleep = {t["id"] for m in (self.posture.view() if self.posture is not None else [])
                      if m.get("camera") == cam.name for t in m.get("tracks", [])
                      if t.get("state") == "possible_sleeping_posture"}
-            people = [(v["id"], anc[v["id"]], v["state"] == ACTIVE, v["id"] in sleep) for v in view if v["id"] in anc]
+            people = [(v["id"], torso[v["id"]][0], v["state"] == ACTIVE, v["id"] in sleep) for v in view if v["id"] in torso]
             self.workspaces.update(cam.name, people, wall)
         except Exception:
             self.counts["workspace_errors"] = self.counts.get("workspace_errors", 0) + 1

@@ -8,10 +8,10 @@ import numpy as np
 from app.shifts.engine import ShiftEngine
 from app.shifts.model import BreakInterval, Shift, ShiftSchedule
 from app.workspaces.store import counted, summarise, work_windows
-from app.workspaces.tracker import WorkspaceTracker, anchor
+from app.workspaces.tracker import WorkspaceTracker, at_desk, torso_points
 
 DESK = [[0.1, 0.1], [0.4, 0.1], [0.4, 0.4], [0.1, 0.4]]
-IN, OUT = (0.2, 0.2), (0.8, 0.8)
+IN, OUT = [(0.2, 0.2)], [(0.8, 0.8)]
 
 
 def desk(id="d1", poly=DESK, cam="office2", enabled=True):
@@ -111,16 +111,25 @@ def test_redrawn_desk_closes_segment_rename_does_not():
     assert "d1" not in tr.desks
 
 
-def test_anchor_prefers_hips_and_falls_back_to_box():
+def test_torso_points_use_pose_and_box_only_without_any_torso_point():
     box = (100, 100, 300, 500)
-    k = np.zeros((17, 3)); k[11] = (180, 380, 0.9); k[12] = (220, 380, 0.9)
-    (x, y), src = anchor(box, k, 1000, 1000)
-    assert src == "hip" and (x, y) == (0.2, 0.38)
-    k[11, 2] = k[12, 2] = 0.1
-    (x, y), src = anchor(box, k, 1000, 1000)
-    assert src == "box" and (x, y) == (0.2, 0.42)
-    k[11] = (900, 900, 0.9); k[12, 2] = 0.0         # a hip of SOMEONE ELSE is ignored
-    assert anchor(box, k, 1000, 1000)[1] == "box"
+    k = np.zeros((17, 3))
+    k[5] = (150, 200, 0.9); k[6] = (250, 200, 0.9); k[11] = (180, 380, 0.9); k[12] = (220, 380, 0.2)
+    pts, src = torso_points(box, k, 1000, 1000)
+    assert src == "pose" and pts == [(0.15, 0.2), (0.25, 0.2), (0.18, 0.38)]       # low-confidence hip dropped
+    k[[5, 6, 11, 12], 2] = 0.1
+    pts, src = torso_points(box, k, 1000, 1000)
+    assert src == "box" and pts == [(0.2, 0.42)]
+    k[5] = (900, 900, 0.9)                          # a keypoint of SOMEONE ELSE (outside this box) is ignored
+    assert torso_points(box, k, 1000, 1000)[1] == "box"
+    assert torso_points(box, None, 1000, 1000)[1] == "box"
+
+
+def test_at_desk_needs_half_of_the_torso_inside():
+    assert at_desk([(0.2, 0.2), (0.3, 0.2), (0.2, 0.3), (0.3, 0.3)], DESK)
+    assert at_desk([(0.2, 0.2), (0.3, 0.2), (0.8, 0.8), (0.9, 0.8)], DESK)        # 2 of 4: leaning over the edge
+    assert not at_desk([(0.2, 0.2), (0.8, 0.8), (0.9, 0.8), (0.7, 0.9)], DESK)    # 1 of 4: passing by / neighbour
+    assert not at_desk([(0.8, 0.8)], DESK)
 
 
 def test_shift_clipping_and_breaks():
