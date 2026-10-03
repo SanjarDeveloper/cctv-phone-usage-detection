@@ -18,6 +18,9 @@ const setPref = (k, v) => { try { localStorage.setItem('nm.ws.' + k, v); } catch
 
 let gen = 0, root = null, data = null, cam = null, day = '', player = null, unsub = null, poll = null, raf = 0;
 const torsoSeen = new Map();       // track id -> [points, time]; pose runs every 2nd frame, keep the last for display
+let sel = null, filter = pref('filter', 'all'), sortBy = pref('sort', 'name');
+let tlZoom = 1, tlScroll = null, tlDrag = null;                 // timeline: 1 = whole shift; scrollLeft kept across refreshes
+const ZOOMS = [1, 1.5, 2, 3, 4, 6, 9, 12, 18, 24, 36];
 let tracks = [], trackT = 0, skew = 0, showPeople = pref('people', '1') === '1', hover = null, loading = false;
 
 const today = () => new Date().toLocaleDateString('en-CA', {timeZone: 'Asia/Tashkent'});
@@ -52,12 +55,23 @@ export async function mount(el) {
               `<span><i style="background:${s.col}"></i>${s.text}</span>`).join('')}</span></div>
         </article>
         <section class="panel ws-side" aria-label="Workspaces">
-          <div class="ws-side-h"><h2>Workspaces</h2><span class="faint" id="ws-shift"></span></div>
-          <div id="ws-table"></div>
+          <div class="ws-side-h"><h2>Workspaces</h2>
+            <select class="input sm ws-sort" id="ws-sort" aria-label="Sort workspaces">
+              <option value="name">By name</option><option value="state">By state</option><option value="use">By use</option></select></div>
+          <div class="faint ws-shift" id="ws-shift"></div>
+          <div class="ws-sum" id="ws-sum" role="group" aria-label="Filter by state"></div>
+          <div class="ws-list" id="ws-table"></div>
         </section>
       </div>
       <section class="panel ws-tl-wrap" aria-label="Timeline">
-        <div class="ws-side-h"><h2>Timeline</h2><span class="faint" id="ws-tl-note"></span></div>
+        <div class="ws-side-h"><h2>Timeline</h2><span class="faint" id="ws-tl-note"></span>
+          <div class="ws-zoom" role="group" aria-label="Timeline zoom">
+            <button class="btn sm icon-only ghost" id="ws-zout" title="Zoom out (−)" aria-label="Zoom out">−</button>
+            <span class="mono ws-zlabel" id="ws-zlabel"></span>
+            <button class="btn sm icon-only ghost" id="ws-zin" title="Zoom in (+). Ctrl + mouse wheel zooms at the pointer" aria-label="Zoom in">+</button>
+            <button class="btn sm ghost" id="ws-zfit" title="Show the whole shift">Fit</button>
+            <button class="btn sm ghost" id="ws-znow" title="Jump to the current time">Now</button>
+          </div></div>
         <div id="ws-tl"></div>
       </section>
     </div>`;
@@ -65,9 +79,21 @@ export async function mount(el) {
   $('#ws-day', el).addEventListener('change', e => { day = e.target.value === today() ? '' : e.target.value; load(); });
   $('#ws-people', el).addEventListener('click', e => { showPeople = !showPeople; setPref('people', showPeople ? '1' : '0'); e.currentTarget.setAttribute('aria-pressed', showPeople); draw(); });
   $('#ws-edit', el).addEventListener('click', edit);
+  $('#ws-sort', el).value = sortBy;
+  $('#ws-sort', el).addEventListener('change', e => { sortBy = e.target.value; setPref('sort', sortBy); renderTable(); });
+  $('#ws-zin', el).addEventListener('click', () => zoomTo(nextZoom(1)));
+  $('#ws-zout', el).addEventListener('click', () => zoomTo(nextZoom(-1)));
+  $('#ws-zfit', el).addEventListener('click', () => zoomTo(1));
+  $('#ws-znow', el).addEventListener('click', () => { if (tlZoom === 1) zoomTo(6, nowFrac()); else centreOn(nowFrac()); });
+  $('#ws-stage', el).addEventListener('click', () => { if (hover) select(hover === sel ? null : hover); });
   const cv = $('#ws-stage canvas', el);
-  $('#ws-stage', el).addEventListener('mousemove', ev => { hover = hitDesk(ev); cv.style.cursor = hover ? 'pointer' : ''; draw(); });
-  $('#ws-stage', el).addEventListener('mouseleave', () => { hover = null; draw(); });
+  const syncHover = h => {                                  // video hover -> card + timeline row highlight
+    if (h === hover) return;
+    hover = h; cv.style.cursor = hover ? 'pointer' : '';
+    $$('.ws-card', root).forEach(c => c.classList.toggle('hl', c.dataset.desk === hover)); markTimeline(); draw();
+  };
+  $('#ws-stage', el).addEventListener('mousemove', ev => syncHover(hitDesk(ev)));
+  $('#ws-stage', el).addEventListener('mouseleave', () => syncHover(null));
   unsub = live.on(onMsg);
   document.addEventListener('visibilitychange', onVis);
   await load();
@@ -131,55 +157,157 @@ function labelOf(dk) {
   return dk.live ? dk.live.label : 'unknown';
 }
 
+const ORDER = {phone: 0, sleeping: 1, working: 2, away: 3, unknown: 4};
+const FILTERS = [['all', 'All'], ['working', 'At desk'], ['phone', 'Phone'], ['sleeping', 'Sleeping'], ['away', 'Away']];
+
+function select(id) {
+  sel = id; renderTable(); markTimeline(true); draw();
+}
+
 function renderTable() {
-  const el = $('#ws-table', root);
+  const el = $('#ws-table', root), sum = $('#ws-sum', root);
   if (!data.desks.length) {
+    sum.innerHTML = '';
     el.innerHTML = `<div class="ws-empty">${icon('scan')}<b>No workspaces on ${esc(cam)} yet</b>
       <span class="faint">${data.can_edit ? 'Use <b>Edit workspaces</b> to draw an outline around each employee’s desk and chair.' : 'An administrator can draw the workspaces.'}</span></div>`;
     return;
   }
-  const now = Date.now() / 1000 + skew;
-  el.innerHTML = `<table class="table ws-tbl"><thead><tr><th>Workspace</th>${isToday() ? '<th>Now</th>' : ''}
-      <th class="num" title="At desk, incl. phone and sleeping">Present</th><th class="num">Away</th><th class="num" title="Present ÷ (present + away), working hours only">Use</th></tr></thead><tbody>
-    ${data.desks.map(dk => {
-      const L = labelOf(dk), s = STATE[L] || STATE.unknown, t = dk.totals || {};
-      const since = dk.live && L !== 'unknown' ? `<div class="faint ws-sub0">for ${dur(now - dk.live.since)}</div>` : '';
-      const extra = [t.phone ? `phone ${dur(t.phone)}` : '', t.sleeping ? `sleeping ${dur(t.sleeping)}` : ''].filter(Boolean).join(' · ');
-      return `<tr data-desk="${esc(dk.id)}" class="${hover === dk.id ? 'hl' : ''}">
-        <td><span class="ws-dot" style="background:${isToday() ? s.col : 'var(--border-strong)'}"></span>${esc(dk.name)}${dk.enabled ? '' : ' <span class="faint">(off)</span>'}
-          ${extra ? `<div class="faint ws-sub">${extra}</div>` : ''}</td>
-        ${isToday() ? `<td><span class="ws-state" style="color:${s.col}">${s.text}</span>${since}</td>` : ''}
-        <td class="num mono">${dur(t.present)}</td><td class="num mono">${dur(t.away)}</td>
-        <td class="num"><div class="ws-bar-u"><i style="width:${Math.round((t.utilisation || 0) * 100)}%"></i></div><span class="mono">${pct(t.utilisation)}</span></td></tr>`;
-    }).join('')}</tbody></table>`;
-  $$('tr[data-desk]', el).forEach(r => {
-    r.addEventListener('mouseenter', () => { hover = r.dataset.desk; draw(); });
-    r.addEventListener('mouseleave', () => { hover = null; draw(); });
+  const now = Date.now() / 1000 + skew, live = isToday();
+  // summary chips double as filters (live states only make sense today)
+  const count = k => data.desks.filter(dk => labelOf(dk) === k).length;
+  const uses = data.desks.map(dk => dk.totals && dk.totals.utilisation).filter(v => v != null);
+  const avg = uses.length ? uses.reduce((a, b) => a + b, 0) / uses.length : null;
+  if (!live && filter !== 'all') filter = 'all';
+  sum.innerHTML = (live ? FILTERS.map(([k, t]) => {
+    const n = k === 'all' ? data.desks.length : count(k), col = k === 'all' ? 'var(--text-2)' : STATE[k].col;
+    return `<button class="ws-chip" data-f="${k}" aria-pressed="${filter === k}" ${n || k === 'all' || filter === k ? '' : 'disabled'}>
+      <i style="background:${col}"></i><b>${n}</b><span>${t}</span></button>`;
+  }).join('') : '') + `<span class="ws-avg" title="Average use: present ÷ (present + away), working hours only">Avg use <b>${pct(avg)}</b></span>`;
+  $$('[data-f]', sum).forEach(b => b.addEventListener('click', () => {
+    filter = filter === b.dataset.f ? 'all' : b.dataset.f; setPref('filter', filter); renderTable();
+  }));
+  let list = data.desks.filter(dk => filter === 'all' || labelOf(dk) === filter);
+  const nm = (a, b) => a.name.localeCompare(b.name, undefined, {numeric: true});
+  list = list.slice().sort(sortBy === 'use' ? (a, b) => ((b.totals || {}).utilisation ?? -1) - ((a.totals || {}).utilisation ?? -1) || nm(a, b)
+    : sortBy === 'state' ? (a, b) => (ORDER[labelOf(a)] ?? 9) - (ORDER[labelOf(b)] ?? 9) || nm(a, b) : nm);
+  el.innerHTML = list.length ? list.map(dk => {
+    const L = live ? labelOf(dk) : null, st = STATE[L] || STATE.unknown, t = dk.totals || {};
+    const parts = [['working', t.working], ['phone', t.phone], ['sleeping', t.sleeping], ['away', t.away]].filter(([, v]) => v > 0);
+    const total = parts.reduce((a, [, v]) => a + v, 0);
+    const since = live && dk.live && L !== 'unknown' ? `<span class="faint">for ${dur(now - dk.live.since)}</span>` : '';
+    return `<button class="ws-card${sel === dk.id ? ' sel' : ''}${hover === dk.id ? ' hl' : ''}" data-desk="${esc(dk.id)}"
+        style="--st:${live ? st.col : 'var(--border-strong)'}" aria-pressed="${sel === dk.id}">
+      <div class="ws-card-h"><span class="ws-card-n">${esc(dk.name)}${dk.enabled ? '' : ' <span class="faint">(off)</span>'}</span>
+        ${live ? `<span class="ws-pill" style="color:${st.col}">${st.text}</span>` : ''}${since}</div>
+      <div class="ws-split" title="Today, working hours">${total ? parts.map(([k, v]) =>
+        `<i style="flex:${v};background:${STATE[k].col}" title="${STATE[k].text} ${dur(v)}"></i>`).join('') : '<i class="none"></i>'}</div>
+      <div class="ws-card-f"><span>Present <b class="mono">${dur(t.present)}</b></span><span>Away <b class="mono">${dur(t.away)}</b></span>
+        ${t.phone ? `<span>Phone <b class="mono">${dur(t.phone)}</b></span>` : ''}${t.sleeping ? `<span>Sleeping <b class="mono">${dur(t.sleeping)}</b></span>` : ''}
+        <span class="ws-use" title="Use: present ÷ (present + away)">${pct(t.utilisation)}</span></div>
+    </button>`;
+  }).join('') : `<div class="faint ws-none">No workspace is “${esc((FILTERS.find(f => f[0] === filter) || ['', ''])[1])}” right now.</div>`;
+  $$('.ws-card', el).forEach(c => {
+    c.addEventListener('mouseenter', () => { hover = c.dataset.desk; markTimeline(); draw(); });
+    c.addEventListener('mouseleave', () => { hover = null; markTimeline(); draw(); });
+    c.addEventListener('click', () => select(sel === c.dataset.desk ? null : c.dataset.desk));
   });
 }
 
-// ------------------------------------------------------------------ timeline
+// ------------------------------------------------------------------ timeline (zoomable)
+const span = () => [Math.min(...data.work.map(w => w[0])), Math.max(...data.work.map(w => w[1]))];
+const nowFrac = () => { if (!data || !data.work.length) return 0.5; const [t0, t1] = span(); return (data.now - t0) / (t1 - t0); };
+function nextZoom(dir) {
+  let i = ZOOMS.findIndex(z => z >= tlZoom - 1e-6);
+  if (i < 0) i = ZOOMS.length - 1;
+  return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + dir))];
+}
+function viewport() { return root && $('.ws-tl-scroll', root); }
+function zoomTo(z, frac) {                                  // keep the time at `frac` (default: the view centre) in view
+  const vp = viewport();
+  const at = frac ?? (vp ? (vp.scrollLeft + vp.clientWidth / 2) / vp.scrollWidth : 0.5);
+  tlZoom = Math.max(1, Math.min(ZOOMS[ZOOMS.length - 1], z));
+  renderTimeline();
+  centreOn(at);
+}
+function centreOn(frac) { const vp = viewport(); if (vp) { vp.scrollLeft = frac * vp.scrollWidth - vp.clientWidth / 2; tlScroll = vp.scrollLeft; } }
+
+function tickStep(pxPerHour) {                              // minutes between labels, at least ~64 px apart
+  return [5, 10, 15, 30, 60, 120, 180, 240, 360].find(m => pxPerHour * m / 60 >= 64) || 720;
+}
+
+function markTimeline(scroll) {
+  if (!root) return;
+  $$('[data-tl]', root).forEach(r => {
+    r.classList.toggle('sel', r.dataset.tl === sel);
+    r.classList.toggle('hl', r.dataset.tl === hover);
+  });
+  if (scroll && sel) { const r = $(`.ws-tl-names [data-tl="${CSS.escape(sel)}"]`, root); if (r) r.scrollIntoView({block: 'nearest'}); }
+}
+
 function renderTimeline() {
-  const el = $('#ws-tl', root);
-  if (!data.work.length || !data.desks.length) { el.innerHTML = '<div class="faint">Nothing to show for this day.</div>'; $('#ws-tl-note', root).textContent = ''; return; }
-  const t0 = Math.min(...data.work.map(w => w[0])), t1 = Math.max(...data.work.map(w => w[1])), span = t1 - t0;
-  const x = t => `${((Math.min(Math.max(t, t0), t1) - t0) / span * 100).toFixed(3)}%`;
-  const w = (a, b) => `${((Math.min(b, t1) - Math.max(a, t0)) / span * 100).toFixed(3)}%`;
-  const trackW = Math.max(300, el.clientWidth - 170), step = [1, 2, 3, 4, 6, 12].find(k => trackW / (span / 3600 / k) >= 56) || 24;
-  const hours = [];
-  for (let h = Math.ceil(t0 / 3600) * 3600; h <= t1; h += 3600) if (Math.round((h - Math.ceil(t0 / 3600) * 3600) / 3600) % step === 0) hours.push(h);
+  const el = $('#ws-tl', root), zl = $('#ws-zlabel', root);
+  if (!data.work.length || !data.desks.length) {
+    el.innerHTML = '<div class="faint">Nothing to show for this day.</div>'; $('#ws-tl-note', root).textContent = '';
+    $$('.ws-zoom button', root).forEach(b => { b.disabled = true; }); zl.textContent = ''; return;
+  }
+  const old = viewport(); if (old) tlScroll = old.scrollLeft;
+  const [t0, t1] = span(), total = t1 - t0;
+  const pos = t => `${((Math.min(Math.max(t, t0), t1) - t0) / total * 100).toFixed(4)}%`;
+  const wid = (a, b) => `${((Math.min(b, t1) - Math.max(a, t0)) / total * 100).toFixed(4)}%`;
+  const vpW = Math.max(240, (el.clientWidth || 600) - 150), pxPerHour = vpW * tlZoom / (total / 3600);
+  const step = tickStep(pxPerHour) * 60, ticks = [];
+  for (let h = Math.ceil(t0 / step) * step; h <= t1; h += step) ticks.push(h);
+  const shown = total / tlZoom;
+  zl.textContent = shown >= 3600 ? `${+(shown / 3600).toFixed(shown >= 36000 ? 0 : 1)} h` : `${Math.round(shown / 60)} min`;
+  $('#ws-zin', root).disabled = tlZoom >= ZOOMS[ZOOMS.length - 1];
+  $('#ws-zout', root).disabled = $('#ws-zfit', root).disabled = tlZoom <= 1;
+  $('#ws-znow', root).disabled = !(isToday() && data.now > t0 && data.now < t1);
   const now = data.now;
-  const shade = data.breaks.map(([a, b]) => `<i class="ws-brk" style="left:${x(a)};width:${w(a, b)}" title="Break ${hhmm(a)}–${hhmm(b)}"></i>`).join('');
-  $('#ws-tl-note', root).textContent = 'Hover a bar for its times. Grey = no data (camera off or system restarting).';
-  el.innerHTML = `<div class="ws-tl">
-    <div class="ws-tl-row ws-tl-axis"><span></span><div class="ws-track">${hours.map(h => `<span class="ws-tick" style="left:${x(h)}">${hhmm(h)}</span>`).join('')}</div></div>
-    ${data.desks.map(dk => {
-      const segs = data.segments.filter(s => s.desk_id === dk.id && s.end > t0 && s.start < t1);
-      return `<div class="ws-tl-row" data-desk="${esc(dk.id)}"><span class="ws-tl-name" title="${esc(dk.name)}">${esc(dk.name)}</span>
-        <div class="ws-track">${shade}${segs.map(s => `<i class="ws-seg" style="left:${x(s.start)};width:${w(s.start, s.end)};background:${(STATE[s.label] || STATE.unknown).col}"
-          title="${esc((STATE[s.label] || STATE.unknown).text)} ${hhmm(s.start)}–${s.open ? 'now' : hhmm(s.end)} (${dur(Math.min(s.end, t1) - Math.max(s.start, t0))})"></i>`).join('')}
-          ${now > t0 && now < t1 && isToday() ? `<i class="ws-now" style="left:${x(now)}"></i>` : ''}</div></div>`;
-    }).join('')}</div>`;
+  const shade = data.breaks.map(([a, b]) => `<i class="ws-brk" style="left:${pos(a)};width:${wid(a, b)}" title="Break ${hhmm(a)}–${hhmm(b)}"></i>`).join('');
+  const nowMark = now > t0 && now < t1 && isToday() ? `<i class="ws-now" style="left:${pos(now)}"></i>` : '';
+  $('#ws-tl-note', root).textContent = 'Ctrl + wheel to zoom, drag to move. Grey = no data.';
+  el.innerHTML = `<div class="ws-tl2">
+    <div class="ws-tl-names"><div class="ws-tl-axisgap"></div>
+      ${data.desks.map(dk => `<button class="ws-tl-name" data-tl="${esc(dk.id)}" title="${esc(dk.name)}">${esc(dk.name)}</button>`).join('')}</div>
+    <div class="ws-tl-scroll${tlZoom > 1 ? ' pan' : ''}" tabindex="0" aria-label="Timeline. Plus and minus keys zoom, 0 shows the whole shift">
+      <div class="ws-tl-inner" style="width:${(tlZoom * 100).toFixed(2)}%">
+        <div class="ws-grid">${ticks.map(h => `<i style="left:${pos(h)}"></i>`).join('')}</div>
+        <div class="ws-tl-axis">${ticks.map(h => `<span class="ws-tick" style="left:${pos(h)}">${hhmm(h)}</span>`).join('')}</div>
+        ${data.desks.map(dk => {
+          const segs = data.segments.filter(s => s.desk_id === dk.id && s.end > t0 && s.start < t1);
+          return `<div class="ws-track" data-tl="${esc(dk.id)}">${shade}${segs.map(s => `<i class="ws-seg" style="left:${pos(s.start)};width:${wid(s.start, s.end)};background:${(STATE[s.label] || STATE.unknown).col}"
+            title="${esc(dk.name)} · ${esc((STATE[s.label] || STATE.unknown).text)} ${hhmm(s.start)}–${s.open ? 'now' : hhmm(s.end)} (${dur(Math.min(s.end, t1) - Math.max(s.start, t0))})"></i>`).join('')}${nowMark}</div>`;
+        }).join('')}
+      </div></div></div>`;
+  const vp = viewport();
+  if (tlScroll != null) vp.scrollLeft = tlScroll;
+  vp.addEventListener('scroll', () => { tlScroll = vp.scrollLeft; }, {passive: true});
+  vp.addEventListener('wheel', ev => {                      // Ctrl/⌘ + wheel zooms at the pointer; a plain wheel scrolls the page
+    if (!(ev.ctrlKey || ev.metaKey)) return;
+    ev.preventDefault();
+    const r = vp.getBoundingClientRect(), px = ev.clientX - r.left, frac = (vp.scrollLeft + px) / vp.scrollWidth;
+    const z = nextZoom(ev.deltaY < 0 ? 1 : -1); if (z === tlZoom) return;
+    tlZoom = z; renderTimeline();
+    const v2 = viewport(); v2.scrollLeft = frac * v2.scrollWidth - px; tlScroll = v2.scrollLeft;
+  }, {passive: false});
+  vp.addEventListener('pointerdown', ev => {                // drag to move along the day
+    if (ev.button !== 0 || tlZoom <= 1) return;
+    tlDrag = {x: ev.clientX, s: vp.scrollLeft}; vp.setPointerCapture(ev.pointerId); vp.classList.add('drag');
+  });
+  vp.addEventListener('pointermove', ev => { if (tlDrag) vp.scrollLeft = tlDrag.s - (ev.clientX - tlDrag.x); });
+  const end = () => { if (tlDrag) { tlDrag = null; vp.classList.remove('drag'); } };
+  vp.addEventListener('pointerup', end); vp.addEventListener('pointercancel', end);
+  vp.addEventListener('keydown', ev => {
+    if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); zoomTo(nextZoom(1)); }
+    else if (ev.key === '-') { ev.preventDefault(); zoomTo(nextZoom(-1)); }
+    else if (ev.key === '0') { ev.preventDefault(); zoomTo(1); }
+  });
+  $$('.ws-tl-name', el).forEach(b => {
+    b.addEventListener('click', () => select(sel === b.dataset.tl ? null : b.dataset.tl));
+    b.addEventListener('mouseenter', () => { hover = b.dataset.tl; markTimeline(); draw(); });
+    b.addEventListener('mouseleave', () => { hover = null; markTimeline(); draw(); });
+  });
+  markTimeline();
 }
 
 // ------------------------------------------------------------------ live overlay
@@ -239,9 +367,11 @@ function draw() {
     if (!dk.enabled) continue;
     const L = isToday() ? labelOf(dk) : 'unknown', st = STATE[L] || STATE.unknown, pts = dk.polygon.map(P);
     g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
-    g.globalAlpha = hover === dk.id ? 0.32 : 0.18; g.fillStyle = st.col; g.fill(); g.globalAlpha = 1;
-    g.lineWidth = hover === dk.id ? 3 : 2; g.strokeStyle = st.col;
-    g.setLineDash(dk.live && dk.live.pending ? [6, 4] : []); g.stroke(); g.setLineDash([]);
+    const focus = hover === dk.id || sel === dk.id, dim = sel && sel !== dk.id && hover !== dk.id;
+    g.globalAlpha = focus ? 0.34 : dim ? 0.07 : 0.18; g.fillStyle = st.col; g.fill(); g.globalAlpha = dim ? 0.45 : 1;
+    g.lineWidth = focus ? 3.5 : 2; g.strokeStyle = st.col;
+    g.setLineDash(dk.live && dk.live.pending ? [6, 4] : []); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    if (dim) continue;
     const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length, cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
     const t = dk.totals || {};
     tag(g, `${dk.name} · ${st.text}`, cx, cy - 10, st.col, box.width);

@@ -375,6 +375,12 @@ const D = {
   // navigation & factory modules
   'Zones': ['Зоны', 'Zonalar'],
   // workspaces
+  'By name': ['По имени', "Nomi bo'yicha"], 'By state': ['По состоянию', "Holati bo'yicha"], 'By use': ['По загрузке', "Bandligi bo'yicha"],
+  'Sort workspaces': ['Сортировка рабочих мест', "Ish o'rinlarini saralash"], 'Avg use': ['Средняя загрузка', "O'rtacha bandlik"],
+  'Fit': ['Целиком', "To'liq"], 'All': ['Все', 'Hammasi'], 'Zoom in': ['Приблизить', 'Yaqinlashtirish'], 'Zoom out': ['Отдалить', 'Uzoqlashtirish'],
+  'Show the whole shift': ['Показать всю смену', "Butun smenani ko'rsatish"], 'Jump to the current time': ['Перейти к текущему времени', "Hozirgi vaqtga o'tish"],
+  'Ctrl + wheel to zoom, drag to move. Grey = no data.': ['Ctrl + колесо — масштаб, перетаскивание — сдвиг. Серый = нет данных.', "Ctrl + g'ildirak — masshtab, sudrash — siljitish. Kulrang = ma'lumot yo'q."],
+  'Filter by state': ['Фильтр по состоянию', "Holat bo'yicha filtr"], 'Timeline zoom': ['Масштаб хронологии', "Vaqt chizig'i masshtabi"],
   'Workspaces': ['Рабочие места', "Ish o'rinlari"], 'Edit workspaces': ['Изменить рабочие места', "Ish o'rinlarini tahrirlash"],
   'Timeline': ['Хронология', "Vaqt chizig'i"], 'Day': ['День', 'Kun'],
   'Workspace': ['Рабочее место', "Ish o'rni"], 'Now': ['Сейчас', 'Hozir'], 'Present': ['На месте', 'Joyida'], 'Away': ['Отсутствует', "Yo'q"],
