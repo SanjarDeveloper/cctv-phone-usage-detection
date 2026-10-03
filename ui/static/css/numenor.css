@@ -702,7 +702,7 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
 .ws-chip:hover:not(:disabled) { border-color: var(--text-3); }
 .ws-chip[aria-pressed="true"] { border-color: var(--accent-line); background: var(--accent-soft); color: var(--text); }
 .ws-chip:disabled { opacity: .45; cursor: default; }
-.ws-chip:focus-visible, .ws-card:focus-visible, .ws-tl-name:focus-visible, .ws-tl-scroll:focus-visible { outline: none; box-shadow: var(--focus); }
+.ws-chip:focus-visible, .ws-card:focus-visible, .ws-tl-name:focus-visible { outline: none; box-shadow: var(--focus); }
 .ws-avg { margin-left: auto; font-size: 12px; color: var(--text-3); }
 .ws-avg b { color: var(--text); font-variant-numeric: tabular-nums; }
 .ws-list { display: flex; flex-direction: column; gap: 8px; max-height: min(62vh, 640px); overflow-y: auto; padding-right: 2px; }
@@ -723,9 +723,7 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
 .ws-use { margin-left: auto; font-size: 15px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
 
 /* timeline: names fixed on the left, tracks zoom + scroll horizontally */
-.ws-zoom { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
-.ws-zoom .icon-only { width: 30px; font-size: 16px; line-height: 1; }
-.ws-zlabel { min-width: 56px; text-align: center; font-size: 12px; color: var(--text-2); }
+.ws-zoom { margin-left: auto; min-width: 48px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); font-size: 12px; color: var(--text-2); text-align: center; }
 .ws-tl2 { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: var(--s3); }
 .ws-tl-names { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ws-tl-axisgap { height: 18px; }
@@ -734,8 +732,6 @@ dialog.modal::backdrop { background: rgba(0,0,0,.6); }
 .ws-tl-name:hover, .ws-tl-name.hl { color: var(--text); background: var(--surface-2); }
 .ws-tl-name.sel { color: var(--accent); background: var(--accent-soft); }
 .ws-tl-scroll { position: relative; overflow-x: auto; overflow-y: hidden; padding-bottom: 6px; border-radius: 4px; scrollbar-width: thin; }
-.ws-tl-scroll.pan { cursor: grab; }
-.ws-tl-scroll.drag { cursor: grabbing; user-select: none; }
 .ws-tl-inner { position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 100%; }
 .ws-tl-axis { position: relative; height: 18px; }
 .ws-tick { position: absolute; top: 0; transform: translateX(-50%); font-size: 11px; color: var(--text-3); font-family: var(--mono); white-space: nowrap; }

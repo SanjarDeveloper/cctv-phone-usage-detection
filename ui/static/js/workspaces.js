@@ -3,7 +3,7 @@
 // the camera picture (zone_editor.js, mode 'desk'); the backend decides every state (app/workspaces/tracker.py) -
 // the browser only draws. Totals count working hours from the shift schedule, breaks excluded.
 import {$, $$, api, esc, icon, live, toast, fmtDur} from './core.js';
-import {Player} from './live.js';
+import {Player} from './player.js';
 import {openZoneEditor} from './zone_editor.js';
 
 const STATE = {
@@ -19,8 +19,8 @@ const setPref = (k, v) => { try { localStorage.setItem('nm.ws.' + k, v); } catch
 let gen = 0, root = null, data = null, cam = null, day = '', player = null, unsub = null, poll = null, raf = 0;
 const torsoSeen = new Map();       // track id -> [points, time]; pose runs every 2nd frame, keep the last for display
 let sel = null, filter = pref('filter', 'all'), sortBy = pref('sort', 'name');
-let tlZoom = 1, tlScroll = null, tlDrag = null;                 // timeline: 1 = whole shift; scrollLeft kept across refreshes
-const ZOOMS = [1, 1.5, 2, 3, 4, 6, 9, 12, 18, 24, 36];
+let tlZoom = 1, tlLeft = 0;          // timeline: 1 = whole shift; tlLeft = left edge as a fraction of the shift (survives refresh + resize)
+const MAX_ZOOM = 36;                // whole shift / 36 (a 24 h day -> 40 min)
 let tracks = [], trackT = 0, skew = 0, showPeople = pref('people', '1') === '1', hover = null, loading = false;
 
 const today = () => new Date().toLocaleDateString('en-CA', {timeZone: 'Asia/Tashkent'});
@@ -65,13 +65,7 @@ export async function mount(el) {
       </div>
       <section class="panel ws-tl-wrap" aria-label="Timeline">
         <div class="ws-side-h"><h2>Timeline</h2><span class="faint" id="ws-tl-note"></span>
-          <div class="ws-zoom" role="group" aria-label="Timeline zoom">
-            <button class="btn sm icon-only ghost" id="ws-zout" title="Zoom out (−)" aria-label="Zoom out">−</button>
-            <span class="mono ws-zlabel" id="ws-zlabel"></span>
-            <button class="btn sm icon-only ghost" id="ws-zin" title="Zoom in (+). Ctrl + mouse wheel zooms at the pointer" aria-label="Zoom in">+</button>
-            <button class="btn sm ghost" id="ws-zfit" title="Show the whole shift">Fit</button>
-            <button class="btn sm ghost" id="ws-znow" title="Jump to the current time">Now</button>
-          </div></div>
+          <span class="ws-zoom mono" id="ws-zlabel" title="Visible time span" aria-live="polite"></span></div>
         <div id="ws-tl"></div>
       </section>
     </div>`;
@@ -81,10 +75,6 @@ export async function mount(el) {
   $('#ws-edit', el).addEventListener('click', edit);
   $('#ws-sort', el).value = sortBy;
   $('#ws-sort', el).addEventListener('change', e => { sortBy = e.target.value; setPref('sort', sortBy); renderTable(); });
-  $('#ws-zin', el).addEventListener('click', () => zoomTo(nextZoom(1)));
-  $('#ws-zout', el).addEventListener('click', () => zoomTo(nextZoom(-1)));
-  $('#ws-zfit', el).addEventListener('click', () => zoomTo(1));
-  $('#ws-znow', el).addEventListener('click', () => { if (tlZoom === 1) zoomTo(6, nowFrac()); else centreOn(nowFrac()); });
   $('#ws-stage', el).addEventListener('click', () => { if (hover) select(hover === sel ? null : hover); });
   const cv = $('#ws-stage canvas', el);
   const syncHover = h => {                                  // video hover -> card + timeline row highlight
@@ -96,6 +86,7 @@ export async function mount(el) {
   $('#ws-stage', el).addEventListener('mouseleave', () => syncHover(null));
   unsub = live.on(onMsg);
   document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('resize', onResize);
   await load();
   if (root && !player) restartVideo();
   poll = setInterval(() => { if (!document.hidden && isToday()) load(); }, 3000);
@@ -108,8 +99,12 @@ export function unmount() {
   if (unsub) unsub();
   if (player) player.stop();
   document.removeEventListener('visibilitychange', onVis);
+  window.removeEventListener('resize', onResize); clearTimeout(resizeT);
   player = null; root = null; data = null; gen++;
 }
+
+let resizeT = 0;
+function onResize() { clearTimeout(resizeT); resizeT = setTimeout(() => { if (root && data) renderTimeline(); }, 150); }
 
 function onVis() { if (!player) return; if (document.hidden) player.stop(); else player.start(); }
 
@@ -215,21 +210,7 @@ function renderTable() {
 
 // ------------------------------------------------------------------ timeline (zoomable)
 const span = () => [Math.min(...data.work.map(w => w[0])), Math.max(...data.work.map(w => w[1]))];
-const nowFrac = () => { if (!data || !data.work.length) return 0.5; const [t0, t1] = span(); return (data.now - t0) / (t1 - t0); };
-function nextZoom(dir) {
-  let i = ZOOMS.findIndex(z => z >= tlZoom - 1e-6);
-  if (i < 0) i = ZOOMS.length - 1;
-  return ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + dir))];
-}
 function viewport() { return root && $('.ws-tl-scroll', root); }
-function zoomTo(z, frac) {                                  // keep the time at `frac` (default: the view centre) in view
-  const vp = viewport();
-  const at = frac ?? (vp ? (vp.scrollLeft + vp.clientWidth / 2) / vp.scrollWidth : 0.5);
-  tlZoom = Math.max(1, Math.min(ZOOMS[ZOOMS.length - 1], z));
-  renderTimeline();
-  centreOn(at);
-}
-function centreOn(frac) { const vp = viewport(); if (vp) { vp.scrollLeft = frac * vp.scrollWidth - vp.clientWidth / 2; tlScroll = vp.scrollLeft; } }
 
 function tickStep(pxPerHour) {                              // minutes between labels, at least ~64 px apart
   return [5, 10, 15, 30, 60, 120, 180, 240, 360].find(m => pxPerHour * m / 60 >= 64) || 720;
@@ -248,9 +229,8 @@ function renderTimeline() {
   const el = $('#ws-tl', root), zl = $('#ws-zlabel', root);
   if (!data.work.length || !data.desks.length) {
     el.innerHTML = '<div class="faint">Nothing to show for this day.</div>'; $('#ws-tl-note', root).textContent = '';
-    $$('.ws-zoom button', root).forEach(b => { b.disabled = true; }); zl.textContent = ''; return;
+    zl.textContent = ''; return;
   }
-  const old = viewport(); if (old) tlScroll = old.scrollLeft;
   const [t0, t1] = span(), total = t1 - t0;
   const pos = t => `${((Math.min(Math.max(t, t0), t1) - t0) / total * 100).toFixed(4)}%`;
   const wid = (a, b) => `${((Math.min(b, t1) - Math.max(a, t0)) / total * 100).toFixed(4)}%`;
@@ -259,17 +239,14 @@ function renderTimeline() {
   for (let h = Math.ceil(t0 / step) * step; h <= t1; h += step) ticks.push(h);
   const shown = total / tlZoom;
   zl.textContent = shown >= 3600 ? `${+(shown / 3600).toFixed(shown >= 36000 ? 0 : 1)} h` : `${Math.round(shown / 60)} min`;
-  $('#ws-zin', root).disabled = tlZoom >= ZOOMS[ZOOMS.length - 1];
-  $('#ws-zout', root).disabled = $('#ws-zfit', root).disabled = tlZoom <= 1;
-  $('#ws-znow', root).disabled = !(isToday() && data.now > t0 && data.now < t1);
   const now = data.now;
   const shade = data.breaks.map(([a, b]) => `<i class="ws-brk" style="left:${pos(a)};width:${wid(a, b)}" title="Break ${hhmm(a)}–${hhmm(b)}"></i>`).join('');
   const nowMark = now > t0 && now < t1 && isToday() ? `<i class="ws-now" style="left:${pos(now)}"></i>` : '';
-  $('#ws-tl-note', root).textContent = 'Ctrl + wheel to zoom, drag to move. Grey = no data.';
+  $('#ws-tl-note', root).textContent = 'Scroll to zoom · Shift + scroll to move · grey = no data';
   el.innerHTML = `<div class="ws-tl2">
     <div class="ws-tl-names"><div class="ws-tl-axisgap"></div>
       ${data.desks.map(dk => `<button class="ws-tl-name" data-tl="${esc(dk.id)}" title="${esc(dk.name)}">${esc(dk.name)}</button>`).join('')}</div>
-    <div class="ws-tl-scroll${tlZoom > 1 ? ' pan' : ''}" tabindex="0" aria-label="Timeline. Plus and minus keys zoom, 0 shows the whole shift">
+    <div class="ws-tl-scroll" aria-label="Timeline. Scroll to zoom, Shift + scroll to move along the day">
       <div class="ws-tl-inner" style="width:${(tlZoom * 100).toFixed(2)}%">
         <div class="ws-grid">${ticks.map(h => `<i style="left:${pos(h)}"></i>`).join('')}</div>
         <div class="ws-tl-axis">${ticks.map(h => `<span class="ws-tick" style="left:${pos(h)}">${hhmm(h)}</span>`).join('')}</div>
@@ -280,28 +257,19 @@ function renderTimeline() {
         }).join('')}
       </div></div></div>`;
   const vp = viewport();
-  if (tlScroll != null) vp.scrollLeft = tlScroll;
-  vp.addEventListener('scroll', () => { tlScroll = vp.scrollLeft; }, {passive: true});
-  vp.addEventListener('wheel', ev => {                      // Ctrl/⌘ + wheel zooms at the pointer; a plain wheel scrolls the page
-    if (!(ev.ctrlKey || ev.metaKey)) return;
+  vp.scrollLeft = tlLeft * vp.scrollWidth;
+  vp.addEventListener('scroll', () => { if (vp.isConnected) tlLeft = vp.scrollLeft / vp.scrollWidth; }, {passive: true});
+  vp.addEventListener('wheel', ev => {
+    // Shift + wheel or a sideways trackpad swipe: the browser scrolls the timeline along the day by itself
+    if (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) return;
+    const dy = ev.deltaY * (ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1);   // lines / pages -> pixels
+    const z = Math.max(1, Math.min(MAX_ZOOM, tlZoom * Math.exp(-dy * 0.0025)));        // smooth: wheel notch ~ x1.3
+    if (Math.abs(z - tlZoom) < 1e-3) return;                // already fully in / out: let the page scroll on
     ev.preventDefault();
     const r = vp.getBoundingClientRect(), px = ev.clientX - r.left, frac = (vp.scrollLeft + px) / vp.scrollWidth;
-    const z = nextZoom(ev.deltaY < 0 ? 1 : -1); if (z === tlZoom) return;
     tlZoom = z; renderTimeline();
-    const v2 = viewport(); v2.scrollLeft = frac * v2.scrollWidth - px; tlScroll = v2.scrollLeft;
+    const v2 = viewport(); v2.scrollLeft = frac * v2.scrollWidth - px; tlLeft = v2.scrollLeft / v2.scrollWidth;   // zoom at the pointer
   }, {passive: false});
-  vp.addEventListener('pointerdown', ev => {                // drag to move along the day
-    if (ev.button !== 0 || tlZoom <= 1) return;
-    tlDrag = {x: ev.clientX, s: vp.scrollLeft}; vp.setPointerCapture(ev.pointerId); vp.classList.add('drag');
-  });
-  vp.addEventListener('pointermove', ev => { if (tlDrag) vp.scrollLeft = tlDrag.s - (ev.clientX - tlDrag.x); });
-  const end = () => { if (tlDrag) { tlDrag = null; vp.classList.remove('drag'); } };
-  vp.addEventListener('pointerup', end); vp.addEventListener('pointercancel', end);
-  vp.addEventListener('keydown', ev => {
-    if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); zoomTo(nextZoom(1)); }
-    else if (ev.key === '-') { ev.preventDefault(); zoomTo(nextZoom(-1)); }
-    else if (ev.key === '0') { ev.preventDefault(); zoomTo(1); }
-  });
   $$('.ws-tl-name', el).forEach(b => {
     b.addEventListener('click', () => select(sel === b.dataset.tl ? null : b.dataset.tl));
     b.addEventListener('mouseenter', () => { hover = b.dataset.tl; markTimeline(); draw(); });

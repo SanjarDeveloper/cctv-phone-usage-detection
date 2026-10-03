@@ -1,6 +1,6 @@
 // System status: every stage separately, what a failure means for monitoring, and the technical metrics.
 import {$, esc, icon, fmtDur} from './core.js';
-import {health, summarize} from './app.js';
+import {health, summarize} from './health.js';
 
 let root = null, off = null;
 
